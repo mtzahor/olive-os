@@ -162,11 +162,7 @@ static bool copy_to_user(Process *p, u64 user_va, const void *src, usize len) {
     return true;
 }
 
-i64 syscall_dispatch(SyscallFrame *f) {
-    Thread *cur = sched_current();
-    Process *proc = cur ? cur->proc : NULL;
-    if (!proc) return OLIVE_ERR_FAULT;
-
+static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
     u64 num = f->rax;
     u64 a0 = f->rdi, a1 = f->rsi, a2 = f->rdx, a3 = f->r10;
 
@@ -240,7 +236,7 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_CAP_STAT: {
         CapSlot s;
-        i64 rc = cap_table_lookup_any(&proc->caps, (u32)a0, &s);
+        i64 rc = cap_table_lookup_any_ref(&proc->caps, (u32)a0, &s);
         if (rc != OLIVE_OK) return rc;
         OliveCapStat st = {
             .type = (u32)s.obj->type,
@@ -248,6 +244,7 @@ i64 syscall_dispatch(SyscallFrame *f) {
             .refcount = s.obj->refcount,
             .reserved = 0,
         };
+        cap_obj_unref(s.obj);
         if (!copy_to_user(proc, a1, &st, sizeof(st))) return OLIVE_ERR_FAULT;
         return OLIVE_OK;
     }
@@ -274,18 +271,22 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_CHAN_SEND: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_CHANNEL, RIGHT_SEND, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_CHANNEL, RIGHT_SEND, &s);
         if (rc != OLIVE_OK) return rc;
         OliveMsg msg;
-        if (!copy_from_user(proc, &msg, a1, sizeof(msg))) return OLIVE_ERR_FAULT;
-        return channel_send((ChannelObj *)s.obj, proc, &msg);
+        if (!copy_from_user(proc, &msg, a1, sizeof(msg))) {
+            cap_obj_unref(s.obj);
+            return OLIVE_ERR_FAULT;
+        }
+        rc = channel_send((ChannelObj *)s.obj, proc, &msg);
+        cap_obj_unref(s.obj);
+        return rc;
     }
 
     case SYS_CHAN_RECV: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_CHANNEL, RIGHT_RECV, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_CHANNEL, RIGHT_RECV, &s);
         if (rc != OLIVE_OK) return rc;
-        cap_obj_ref(s.obj);
         OliveMsg msg;
         rc = channel_recv((ChannelObj *)s.obj, proc, &msg);
         cap_obj_unref(s.obj);
@@ -297,9 +298,8 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_CHAN_TRY_RECV: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_CHANNEL, RIGHT_RECV, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_CHANNEL, RIGHT_RECV, &s);
         if (rc != OLIVE_OK) return rc;
-        cap_obj_ref(s.obj);
         OliveMsg msg;
         rc = channel_try_recv((ChannelObj *)s.obj, proc, &msg);
         cap_obj_unref(s.obj);
@@ -322,17 +322,17 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_NOTIFY_SIGNAL: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_NOTIFICATION, RIGHT_SIGNAL, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_NOTIFICATION, RIGHT_SIGNAL, &s);
         if (rc != OLIVE_OK) return rc;
         notify_signal((NotifyObj *)s.obj, a1);
+        cap_obj_unref(s.obj);
         return OLIVE_OK;
     }
 
     case SYS_NOTIFY_WAIT: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_NOTIFICATION, RIGHT_WAIT, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_NOTIFICATION, RIGHT_WAIT, &s);
         if (rc != OLIVE_OK) return rc;
-        cap_obj_ref(s.obj);
         u64 bits = 0;
         rc = notify_wait((NotifyObj *)s.obj, &bits);
         cap_obj_unref(s.obj);
@@ -356,11 +356,13 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_EP_CALL: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_ENDPOINT, RIGHT_SEND, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_ENDPOINT, RIGHT_SEND, &s);
         if (rc != OLIVE_OK) return rc;
         OliveIpcMsg req, resp;
-        if (!copy_from_user(proc, &req, a1, sizeof(req))) return OLIVE_ERR_FAULT;
-        cap_obj_ref(s.obj);
+        if (!copy_from_user(proc, &req, a1, sizeof(req))) {
+            cap_obj_unref(s.obj);
+            return OLIVE_ERR_FAULT;
+        }
         rc = endpoint_call((EndpointObj *)s.obj, &req, &resp);
         cap_obj_unref(s.obj);
         if (cur->kill_pending) thread_exit_current(cur->exit_code);
@@ -371,10 +373,9 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_EP_RECV: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_ENDPOINT, RIGHT_RECV, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_ENDPOINT, RIGHT_RECV, &s);
         if (rc != OLIVE_OK) return rc;
         OliveIpcMsg req;
-        cap_obj_ref(s.obj);
         rc = endpoint_recv((EndpointObj *)s.obj, &req);
         cap_obj_unref(s.obj);
         if (cur->kill_pending) thread_exit_current(cur->exit_code);
@@ -385,11 +386,16 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_EP_REPLY: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_ENDPOINT, RIGHT_SEND, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_ENDPOINT, RIGHT_SEND, &s);
         if (rc != OLIVE_OK) return rc;
         OliveIpcMsg resp;
-        if (!copy_from_user(proc, &resp, a1, sizeof(resp))) return OLIVE_ERR_FAULT;
-        return endpoint_reply((EndpointObj *)s.obj, &resp);
+        if (!copy_from_user(proc, &resp, a1, sizeof(resp))) {
+            cap_obj_unref(s.obj);
+            return OLIVE_ERR_FAULT;
+        }
+        rc = endpoint_reply((EndpointObj *)s.obj, &resp);
+        cap_obj_unref(s.obj);
+        return rc;
     }
 
     case SYS_VMO_CREATE: {
@@ -410,23 +416,18 @@ i64 syscall_dispatch(SyscallFrame *f) {
         if (a2 & VMO_PROT_READ)  req_rights |= RIGHT_READ;
         if (a2 & VMO_PROT_WRITE) req_rights |= RIGHT_WRITE;
         if (a2 & VMO_PROT_EXEC)  req_rights |= RIGHT_EXEC;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_VMO, req_rights, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_VMO, req_rights, &s);
         if (rc != OLIVE_OK) return rc;
         u64 out_va = 0;
         rc = vmo_map((VmoObj *)s.obj, proc, a1, a2, &out_va);
+        cap_obj_unref(s.obj);
         if (rc != OLIVE_OK) return rc;
         if (!copy_to_user(proc, a3, &out_va, sizeof(out_va))) return OLIVE_ERR_FAULT;
         return OLIVE_OK;
     }
 
-    case SYS_VMO_UNMAP: {
-        if (a0 >= 0x0000800000000000ULL || !IS_ALIGNED(a0, PAGE_SIZE)) return OLIVE_ERR_INVAL;
-        usize pages = ALIGN_UP(a1, PAGE_SIZE) / PAGE_SIZE;
-        for (usize i = 0; i < pages; i++) {
-            vmm_unmap_page(proc->pml4_phys, a0 + i * PAGE_SIZE);
-        }
-        return OLIVE_OK;
-    }
+    case SYS_VMO_UNMAP:
+        return process_unmap_vma(proc, a0, (usize)a1);
 
     case SYS_THREAD_CREATE: {
         if (a0 == 0 || a0 >= 0x0000800000000000ULL) return OLIVE_ERR_INVAL;
@@ -444,9 +445,8 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_THREAD_JOIN: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_THREAD, RIGHT_WAIT, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_THREAD, RIGHT_WAIT, &s);
         if (rc != OLIVE_OK) return rc;
-        cap_obj_ref(s.obj);
         rc = thread_join((Thread *)s.obj);
         cap_obj_unref(s.obj);
         if (cur->kill_pending) thread_exit_current(cur->exit_code);
@@ -458,20 +458,22 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_PROC_KILL: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_WRITE, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_WRITE, &s);
         if (rc != OLIVE_OK) return rc;
         Process *target = (Process *)s.obj;
         if (target == proc) {
             process_kill(target, (i64)a1);
+            cap_obj_unref(s.obj);
             thread_exit_current((i64)a1);
         }
         process_kill(target, (i64)a1);
+        cap_obj_unref(s.obj);
         return OLIVE_OK;
     }
 
     case SYS_PROC_STATUS: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_READ, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_READ, &s);
         if (rc != OLIVE_OK) return rc;
         Process *target = (Process *)s.obj;
         OliveProcStatus pst = {
@@ -483,6 +485,7 @@ i64 syscall_dispatch(SyscallFrame *f) {
             .fault_rip = target->fault_rip,
             .fault_cr2 = target->fault_cr2,
         };
+        cap_obj_unref(s.obj);
         if (!copy_to_user(proc, a1, &pst, sizeof(pst))) return OLIVE_ERR_FAULT;
         return OLIVE_OK;
     }
@@ -508,18 +511,26 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_PROC_LOAD_ELF: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_WRITE, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_WRITE, &s);
         if (rc != OLIVE_OK) return rc;
-        if (a2 == 0 || a2 > (4 * 1024 * 1024)) return OLIVE_ERR_INVAL;
+        if (a2 == 0 || a2 > (4 * 1024 * 1024)) {
+            cap_obj_unref(s.obj);
+            return OLIVE_ERR_INVAL;
+        }
         u8 *tmp = (u8 *)kmalloc((usize)a2);
-        if (!tmp) return OLIVE_ERR_NOMEM;
+        if (!tmp) {
+            cap_obj_unref(s.obj);
+            return OLIVE_ERR_NOMEM;
+        }
         if (!copy_from_user(proc, tmp, a1, (usize)a2)) {
             kfree(tmp);
+            cap_obj_unref(s.obj);
             return OLIVE_ERR_FAULT;
         }
         u64 entry = 0;
         bool ok = elf_load_user((Process *)s.obj, tmp, (usize)a2, &entry);
         kfree(tmp);
+        cap_obj_unref(s.obj);
         if (!ok) return OLIVE_ERR_INVAL;
         if (!copy_to_user(proc, a3, &entry, sizeof(entry))) return OLIVE_ERR_FAULT;
         return OLIVE_OK;
@@ -527,31 +538,50 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_PROC_GRANT_CAP: {
         CapSlot ps, src;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_WRITE, &ps);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_WRITE, &ps);
         if (rc != OLIVE_OK) return rc;
-        rc = cap_table_lookup_any(&proc->caps, (u32)a1, &src);
-        if (rc != OLIVE_OK) return rc;
-        if (!(src.rights & RIGHT_GRANT)) return OLIVE_ERR_ACCESS;
+        rc = cap_table_lookup_any_ref(&proc->caps, (u32)a1, &src);
+        if (rc != OLIVE_OK) {
+            cap_obj_unref(ps.obj);
+            return rc;
+        }
+        if (!(src.rights & RIGHT_GRANT)) {
+            cap_obj_unref(src.obj);
+            cap_obj_unref(ps.obj);
+            return OLIVE_ERR_ACCESS;
+        }
         u32 req_rights = (u32)a3;
-        if ((req_rights & ~src.rights) != 0) return OLIVE_ERR_ACCESS;
-        cap_obj_ref(src.obj);
+        if ((req_rights & ~src.rights) != 0) {
+            cap_obj_unref(src.obj);
+            cap_obj_unref(ps.obj);
+            return OLIVE_ERR_ACCESS;
+        }
         bool inserted = cap_table_insert_at(&((Process *)ps.obj)->caps, (u32)a2, src.obj, req_rights);
         if (!inserted) {
             cap_obj_unref(src.obj);
+            cap_obj_unref(ps.obj);
             return OLIVE_ERR_BUSY;
         }
+        cap_obj_unref(ps.obj);
         return OLIVE_OK;
     }
 
     case SYS_PROC_START: {
         CapSlot ps;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_WRITE, &ps);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_WRITE, &ps);
         if (rc != OLIVE_OK) return rc;
         Process *child = (Process *)ps.obj;
-        if (a1 == 0 || a1 >= 0x0000800000000000ULL) return OLIVE_ERR_INVAL;
+        if (a1 == 0 || a1 >= 0x0000800000000000ULL) {
+            cap_obj_unref(ps.obj);
+            return OLIVE_ERR_INVAL;
+        }
         u64 stack_top = 0;
-        if (!process_alloc_user_stack(child, 16, &stack_top)) return OLIVE_ERR_NOMEM;
+        if (!process_alloc_user_stack(child, 16, &stack_top)) {
+            cap_obj_unref(ps.obj);
+            return OLIVE_ERR_NOMEM;
+        }
         Thread *t = thread_create_user(child->name, child, a1, stack_top, a2);
+        cap_obj_unref(ps.obj);
         if (!t) return OLIVE_ERR_NOMEM;
         u32 th = cap_table_insert(&proc->caps, &t->header, RIGHT_WAIT | RIGHT_READ | RIGHT_DUPLICATE);
         if (!th) return OLIVE_ERR_FULL;
@@ -665,10 +695,11 @@ i64 syscall_dispatch(SyscallFrame *f) {
         CapSlot sys_s, ntf_s;
         i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &sys_s);
         if (rc != OLIVE_OK) return rc;
-        rc = cap_table_lookup(&proc->caps, (u32)a3, CAP_NOTIFICATION, RIGHT_SIGNAL, &ntf_s);
+        rc = cap_table_lookup_ref(&proc->caps, (u32)a3, CAP_NOTIFICATION, RIGHT_SIGNAL, &ntf_s);
         if (rc != OLIVE_OK) return rc;
         u64 sig_bit = f->r8;
         IrqCapObj *ic = irq_cap_create((u32)a1, (u8)a2, (NotifyObj *)ntf_s.obj, sig_bit);
+        cap_obj_unref(ntf_s.obj);
         if (!ic) return OLIVE_ERR_INVAL;
         u32 h = cap_table_insert(&proc->caps, &ic->header, RIGHT_WAIT | RIGHT_WRITE | RIGHT_DUPLICATE);
         if (!h) {
@@ -680,9 +711,10 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_IRQ_ACK: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_IRQ, RIGHT_WRITE, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_IRQ, RIGHT_WRITE, &s);
         if (rc != OLIVE_OK) return rc;
         irq_cap_ack((IrqCapObj *)s.obj);
+        cap_obj_unref(s.obj);
         return OLIVE_OK;
     }
 
@@ -703,25 +735,51 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_MMIO_MAP: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_MMIO, RIGHT_MAP | RIGHT_READ | RIGHT_WRITE, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_MMIO, RIGHT_MAP | RIGHT_READ | RIGHT_WRITE, &s);
         if (rc != OLIVE_OK) return rc;
         MmioCapObj *m = (MmioCapObj *)s.obj;
         u64 flags = spin_lock_irqsave(&proc->lock);
         u64 va = a1 ? ALIGN_DOWN(a1, PAGE_SIZE) : proc->next_mmap_va;
-        if (va < 0x1000 || va >= 0x00007FFF00000000ULL || va + m->size_bytes > 0x00007FFF00000000ULL) {
+        if (va < 0x1000 || va >= 0x00007FFF00000000ULL || m->size_bytes > 0x00007FFF00000000ULL - va) {
             spin_unlock_irqrestore(&proc->lock, flags);
+            cap_obj_unref(s.obj);
             return OLIVE_ERR_INVAL;
         }
-        if (!a1) proc->next_mmap_va += m->size_bytes + PAGE_SIZE;
+        if (process_vma_overlaps_locked(proc, va, m->size_bytes)) {
+            spin_unlock_irqrestore(&proc->lock, flags);
+            cap_obj_unref(s.obj);
+            return OLIVE_ERR_BUSY;
+        }
+        i64 vma_rc = process_vma_add_locked(proc, va, m->size_bytes, &m->header,
+                                            VMO_PROT_READ | VMO_PROT_WRITE);
+        if (vma_rc != OLIVE_OK) {
+            spin_unlock_irqrestore(&proc->lock, flags);
+            cap_obj_unref(s.obj);
+            return vma_rc;
+        }
         u64 pte_flags = PTE_USER | PTE_RW | PTE_PCD | PTE_PWT | PTE_NX;
         for (usize off = 0; off < m->size_bytes; off += PAGE_SIZE) {
             if (!vmm_map_page(proc->pml4_phys, va + off, m->phys_base + off, pte_flags)) {
                 for (usize j = 0; j < off; j += PAGE_SIZE) vmm_unmap_page(proc->pml4_phys, va + j);
+                for (u32 k = 0; k < PROC_MAX_VMAS; k++) {
+                    if (proc->vmas[k].used && proc->vmas[k].va == va && proc->vmas[k].size == m->size_bytes) {
+                        proc->vmas[k].used = false;
+                        proc->vmas[k].va = 0;
+                        proc->vmas[k].size = 0;
+                        proc->vmas[k].obj = NULL;
+                        proc->vmas[k].prot = 0;
+                        break;
+                    }
+                }
                 spin_unlock_irqrestore(&proc->lock, flags);
+                cap_obj_unref(&m->header);
+                cap_obj_unref(s.obj);
                 return OLIVE_ERR_NOMEM;
             }
         }
+        if (!a1) proc->next_mmap_va += m->size_bytes + PAGE_SIZE;
         spin_unlock_irqrestore(&proc->lock, flags);
+        cap_obj_unref(s.obj);
         if (!copy_to_user(proc, a2, &va, sizeof(va))) return OLIVE_ERR_FAULT;
         return OLIVE_OK;
     }
@@ -1151,4 +1209,20 @@ i64 syscall_dispatch(SyscallFrame *f) {
     default:
         return OLIVE_ERR_NOSYS;
     }
+}
+
+i64 syscall_dispatch(SyscallFrame *f) {
+    Thread *cur = sched_current();
+    Process *proc = cur ? cur->proc : NULL;
+    if (!proc) return OLIVE_ERR_FAULT;
+
+    i64 ret = syscall_dispatch_inner(f, cur, proc);
+
+    /* Sanitize user RFLAGS (strip IOPL/NT/TF/AC/RF/VM, guarantee IF=1) */
+    f->r11 = (f->r11 & 0x0000000000000DD5ULL) | 0x202ULL;
+    /* Mitigate Intel SYSRET non-canonical RIP (CVE-2012-0217) */
+    if (f->rcx >= 0x0000800000000000ULL) {
+        process_fault_current(proc, 13, f->rcx, 0);
+    }
+    return ret;
 }

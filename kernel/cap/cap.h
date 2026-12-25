@@ -38,6 +38,8 @@ bool cap_table_insert_at(CapTable *tbl, u32 handle, CapObject *obj, u32 rights);
 
 i64 cap_table_lookup(CapTable *tbl, u32 handle, OliveCapType type, u32 req_rights, CapSlot *out);
 i64 cap_table_lookup_any(CapTable *tbl, u32 handle, CapSlot *out);
+i64 cap_table_lookup_ref(CapTable *tbl, u32 handle, OliveCapType type, u32 req_rights, CapSlot *out);
+i64 cap_table_lookup_any_ref(CapTable *tbl, u32 handle, CapSlot *out);
 i64 cap_table_dup(CapTable *tbl, u32 src_handle, u32 rights_mask, u32 *out_handle);
 i64 cap_table_close(CapTable *tbl, u32 handle);
 u32 cap_table_snapshot_text(CapTable *tbl, char *buf, usize max_len);

@@ -39,6 +39,7 @@ i64 channel_try_recv(ChannelObj *dst, struct Process *receiver, OliveMsg *out);
 typedef struct {
     CapObject header;
     Spinlock lock;
+    bool closed;
     u64 pending;
     struct Thread *waiters;
 } NotifyObj;
@@ -51,6 +52,7 @@ i64  notify_wait(NotifyObj *n, u64 *bits_out);
 typedef struct {
     CapObject header;
     Spinlock lock;
+    bool closed;
     struct Thread *callers;
     struct Thread *servers;
     struct Thread *active_caller;

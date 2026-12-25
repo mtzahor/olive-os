@@ -99,19 +99,27 @@ i64 channel_send(ChannelObj *src, Process *sender, const OliveMsg *msg) {
 
     CapSlot resolved[OLIVE_MSG_MAX_CAPS];
     for (u32 i = 0; i < msg->cap_count; i++) {
-        i64 rc = cap_table_lookup_any(&sender->caps, msg->caps[i], &resolved[i]);
-        if (rc != OLIVE_OK) return rc;
-        if (!(resolved[i].rights & RIGHT_GRANT)) return OLIVE_ERR_ACCESS;
+        i64 rc = cap_table_lookup_any_ref(&sender->caps, msg->caps[i], &resolved[i]);
+        if (rc != OLIVE_OK) {
+            for (u32 j = 0; j < i; j++) cap_obj_unref(resolved[j].obj);
+            return rc;
+        }
+        if (!(resolved[i].rights & RIGHT_GRANT)) {
+            for (u32 j = 0; j <= i; j++) cap_obj_unref(resolved[j].obj);
+            return OLIVE_ERR_ACCESS;
+        }
     }
 
     u64 flags = spin_lock_irqsave(&g_chan_lock);
     ChannelObj *peer = src->peer;
     if (!peer) {
         spin_unlock_irqrestore(&g_chan_lock, flags);
+        for (u32 i = 0; i < msg->cap_count; i++) cap_obj_unref(resolved[i].obj);
         return OLIVE_ERR_CLOSED;
     }
     if (peer->count >= CHAN_QUEUE_CAP) {
         spin_unlock_irqrestore(&g_chan_lock, flags);
+        for (u32 i = 0; i < msg->cap_count; i++) cap_obj_unref(resolved[i].obj);
         return OLIVE_ERR_FULL;
     }
 
@@ -121,7 +129,7 @@ i64 channel_send(ChannelObj *src, Process *sender, const OliveMsg *msg) {
     slot->cap_count = msg->cap_count;
     if (msg->data_len > 0) memcpy(slot->data, msg->data, msg->data_len);
     for (u32 i = 0; i < msg->cap_count; i++) {
-        cap_obj_ref(resolved[i].obj);
+        /* Transfer the ref acquired by cap_table_lookup_any_ref directly into slot */
         slot->caps[i] = resolved[i].obj;
         slot->cap_rights[i] = resolved[i].rights;
     }
@@ -199,7 +207,15 @@ i64 channel_recv(ChannelObj *dst, Process *receiver, OliveMsg *out) {
 
 /* ---- Notification ---- */
 static void notify_destroy(CapObject *obj) {
-    kfree(obj);
+    NotifyObj *n = (NotifyObj *)obj;
+    u64 flags = spin_lock_irqsave(&n->lock);
+    n->closed = true;
+    Thread *w;
+    while ((w = waitq_pop(&n->waiters)) != NULL) {
+        sched_wake(w);
+    }
+    spin_unlock_irqrestore(&n->lock, flags);
+    kfree(n);
 }
 
 NotifyObj *notify_create(void) {
@@ -228,13 +244,13 @@ i64 notify_wait(NotifyObj *n, u64 *bits_out) {
             return OLIVE_OK;
         }
         Thread *cur = sched_current();
-        if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
+        if (n->closed || (cur && (cur->kill_pending || (cur->proc && cur->proc->killed)))) {
             spin_unlock_irqrestore(&n->lock, flags);
             return OLIVE_ERR_CLOSED;
         }
         waitq_push(&n->waiters, cur);
         sched_block_release(&n->lock);
-        if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
+        if (n->closed || (cur && (cur->kill_pending || (cur->proc && cur->proc->killed)))) {
             spin_lock(&n->lock);
             waitq_remove(&n->waiters, cur);
             spin_unlock_irqrestore(&n->lock, flags);
@@ -246,7 +262,19 @@ i64 notify_wait(NotifyObj *n, u64 *bits_out) {
 
 /* ---- Synchronous Endpoint ---- */
 static void endpoint_destroy(CapObject *obj) {
-    kfree(obj);
+    EndpointObj *ep = (EndpointObj *)obj;
+    u64 flags = spin_lock_irqsave(&ep->lock);
+    ep->closed = true;
+    Thread *w;
+    while ((w = waitq_pop(&ep->callers)) != NULL) {
+        sched_wake(w);
+    }
+    while ((w = waitq_pop(&ep->servers)) != NULL) {
+        sched_wake(w);
+    }
+    ep->active_caller = NULL;
+    spin_unlock_irqrestore(&ep->lock, flags);
+    kfree(ep);
 }
 
 EndpointObj *endpoint_create(void) {
@@ -260,6 +288,10 @@ EndpointObj *endpoint_create(void) {
 i64 endpoint_call(EndpointObj *ep, const OliveIpcMsg *req, OliveIpcMsg *resp) {
     u64 flags = spin_lock_irqsave(&ep->lock);
     Thread *cur = sched_current();
+    if (ep->closed || (cur && (cur->kill_pending || (cur->proc && cur->proc->killed)))) {
+        spin_unlock_irqrestore(&ep->lock, flags);
+        return OLIVE_ERR_CLOSED;
+    }
     cur->ipc_req = *req;
     memset(&cur->ipc_resp, 0, sizeof(cur->ipc_resp));
     waitq_push(&ep->callers, cur);
@@ -268,6 +300,13 @@ i64 endpoint_call(EndpointObj *ep, const OliveIpcMsg *req, OliveIpcMsg *resp) {
     if (srv) sched_wake(srv);
 
     sched_block_release(&ep->lock);
+    if (ep->closed || (cur && (cur->kill_pending || (cur->proc && cur->proc->killed)))) {
+        spin_lock(&ep->lock);
+        waitq_remove(&ep->callers, cur);
+        if (ep->active_caller == cur) ep->active_caller = NULL;
+        spin_unlock_irqrestore(&ep->lock, flags);
+        return OLIVE_ERR_CLOSED;
+    }
     *resp = cur->ipc_resp;
     irq_restore(flags);
     return OLIVE_OK;
@@ -284,13 +323,13 @@ i64 endpoint_recv(EndpointObj *ep, OliveIpcMsg *out) {
             return OLIVE_OK;
         }
         Thread *cur = sched_current();
-        if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
+        if (ep->closed || (cur && (cur->kill_pending || (cur->proc && cur->proc->killed)))) {
             spin_unlock_irqrestore(&ep->lock, flags);
             return OLIVE_ERR_CLOSED;
         }
         waitq_push(&ep->servers, cur);
         sched_block_release(&ep->lock);
-        if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
+        if (ep->closed || (cur && (cur->kill_pending || (cur->proc && cur->proc->killed)))) {
             spin_lock(&ep->lock);
             waitq_remove(&ep->servers, cur);
             spin_unlock_irqrestore(&ep->lock, flags);
@@ -354,26 +393,51 @@ VmoObj *vmo_create(usize size_bytes) {
 }
 
 i64 vmo_map(VmoObj *vmo, Process *proc, u64 hint_va, u64 prot, u64 *out_va) {
-    u64 size = vmo->num_pages * PAGE_SIZE;
+    /* Enforce W^X on VMO mappings */
+    if ((prot & (VMO_PROT_WRITE | VMO_PROT_EXEC)) == (VMO_PROT_WRITE | VMO_PROT_EXEC)) {
+        return OLIVE_ERR_INVAL;
+    }
+    u64 size = (u64)vmo->num_pages * PAGE_SIZE;
     u64 flags = spin_lock_irqsave(&proc->lock);
     u64 va = hint_va ? ALIGN_DOWN(hint_va, PAGE_SIZE) : proc->next_mmap_va;
-    if (va < 0x1000 || va >= 0x00007FFF00000000ULL || va + size > 0x00007FFF00000000ULL) {
+    if (va < 0x1000 || va >= 0x00007FFF00000000ULL || size > 0x00007FFF00000000ULL - va) {
         spin_unlock_irqrestore(&proc->lock, flags);
         return OLIVE_ERR_INVAL;
     }
-    if (!hint_va) proc->next_mmap_va += size + PAGE_SIZE;
+    if (process_vma_overlaps_locked(proc, va, size)) {
+        spin_unlock_irqrestore(&proc->lock, flags);
+        return OLIVE_ERR_BUSY;
+    }
+    i64 vma_rc = process_vma_add_locked(proc, va, size, &vmo->header, (u32)prot);
+    if (vma_rc != OLIVE_OK) {
+        spin_unlock_irqrestore(&proc->lock, flags);
+        return vma_rc;
+    }
 
     u64 pte_flags = PTE_USER;
     if (prot & VMO_PROT_WRITE) pte_flags |= PTE_RW;
     if (!(prot & VMO_PROT_EXEC)) pte_flags |= PTE_NX;
 
     for (usize i = 0; i < vmo->num_pages; i++) {
-        if (!vmm_map_page(proc->pml4_phys, va + i * PAGE_SIZE, vmo->frames[i], pte_flags)) {
-            for (usize j = 0; j < i; j++) vmm_unmap_page(proc->pml4_phys, va + j * PAGE_SIZE);
+        if (!vmm_map_page(proc->pml4_phys, va + (u64)i * PAGE_SIZE, vmo->frames[i], pte_flags)) {
+            for (usize j = 0; j < i; j++) vmm_unmap_page(proc->pml4_phys, va + (u64)j * PAGE_SIZE);
+            /* Roll back newly added VMA entry */
+            for (u32 k = 0; k < PROC_MAX_VMAS; k++) {
+                if (proc->vmas[k].used && proc->vmas[k].va == va && proc->vmas[k].size == size) {
+                    proc->vmas[k].used = false;
+                    proc->vmas[k].va = 0;
+                    proc->vmas[k].size = 0;
+                    proc->vmas[k].obj = NULL;
+                    proc->vmas[k].prot = 0;
+                    break;
+                }
+            }
             spin_unlock_irqrestore(&proc->lock, flags);
+            cap_obj_unref(&vmo->header);
             return OLIVE_ERR_NOMEM;
         }
     }
+    if (!hint_va) proc->next_mmap_va += size + PAGE_SIZE;
     spin_unlock_irqrestore(&proc->lock, flags);
     *out_va = va;
     return OLIVE_OK;

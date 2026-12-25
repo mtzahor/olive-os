@@ -287,10 +287,16 @@ bool fat32_mount_ctx(BlkDevice *dev, u64 part_byte_off, u64 part_size_bytes, Fat
     if (cluster_bytes > 65536U) return false;
 
     u32 tot_sec = tot32 ? tot32 : tot16;
-    u32 data_start_sec = resv + nfats * fatsz32;
-    if (tot_sec <= data_start_sec) return false;
+    u64 fat_total_secs = (u64)nfats * (u64)fatsz32;
+    u64 data_start_sec64 = (u64)resv + fat_total_secs;
+    if (data_start_sec64 >= (u64)tot_sec) return false;
+    u32 data_start_sec = (u32)data_start_sec64;
     u32 data_secs = tot_sec - data_start_sec;
     u32 tot_clus = data_secs / spc;
+    u64 fat_entries = ((u64)fatsz32 * (u64)bps) / 4ULL;
+    if (fat_entries <= 2ULL) return false;
+    u64 max_fat_clus = fat_entries - 2ULL;
+    if ((u64)tot_clus > max_fat_clus) tot_clus = (u32)max_fat_clus;
     if (tot_clus == 0) return false;
 
     memset(out, 0, sizeof(*out));

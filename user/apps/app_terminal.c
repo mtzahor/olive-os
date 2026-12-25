@@ -511,6 +511,26 @@ static bool sec_expect(bool cond, const char *label, u32 *fails) {
     return cond;
 }
 
+static u8 g_sectest_stack[8192] __attribute__((aligned(16)));
+
+static void sectest_tlb_worker(u64 arg) {
+    (void)arg;
+    for (int i = 0; i < 64; i++) {
+        i64 v = sys_vmo_create(4096);
+        if (v <= 0) sys_exit(10);
+        u64 va = 0;
+        if (sys_vmo_map((u32)v, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK) {
+            sys_cap_close((u32)v);
+            sys_exit(11);
+        }
+        *(volatile u64 *)va = 0x51A70000ULL + (u64)i;
+        if (*(volatile u64 *)va != 0x51A70000ULL + (u64)i) sys_exit(12);
+        if (sys_vmo_unmap(va, 4096) != OLIVE_OK) sys_exit(13);
+        if (sys_cap_close((u32)v) != OLIVE_OK) sys_exit(14);
+    }
+    sys_exit(0);
+}
+
 static void cmd_sectest(void) {
     u32 fails = 0;
     term_println_c("Running Ring 3 adversarial security self-test...", 3);
@@ -601,6 +621,57 @@ static void cmd_sectest(void) {
                    "audio_ctl rejects unknown op", &fails);
         sec_expect(sys_storage_ctl(APP_CAP_SYSINFO, 999, 0) == OLIVE_ERR_INVAL,
                    "storage_ctl rejects unknown op", &fails);
+    }
+
+    /* 5. VMO UAF survival, hint_va clobber, W^X, arbitrary unmap, SMP TLB shootdown */
+    {
+        i64 uv = sys_vmo_create(4096);
+        if (sec_expect(uv > 0, "vmo_create for UAF/VMA tests", &fails)) {
+            u64 uva = 0;
+            u64 code_page = ((u64)(uintptr_t)&cmd_sectest) & ~0xFFFULL;
+            sec_expect(sys_vmo_map((u32)uv, code_page, VMO_PROT_READ | VMO_PROT_WRITE, &uva) < 0,
+                       "vmo_map rejects hint_va clobbering .text", &fails);
+            sec_expect(sys_vmo_map((u32)uv, 0, VMO_PROT_READ | VMO_PROT_WRITE | VMO_PROT_EXEC, &uva) < 0,
+                       "vmo_map rejects W+X mapping", &fails);
+            sec_expect(sys_vmo_unmap(code_page, 4096) == OLIVE_ERR_INVAL,
+                       "vmo_unmap rejects arbitrary .text page", &fails);
+
+            if (sec_expect(sys_vmo_map((u32)uv, 0, VMO_PROT_READ | VMO_PROT_WRITE, &uva) == OLIVE_OK,
+                           "vmo_map for UAF survival test", &fails)) {
+                *(volatile u64 *)uva = 0x0117E5AFE1234567ULL;
+                sec_expect(sys_cap_close((u32)uv) == OLIVE_OK,
+                           "close VMO cap while still mapped", &fails);
+                bool alive = (*(volatile u64 *)uva == 0x0117E5AFE1234567ULL);
+                *(volatile u64 *)uva = 0x0117E5AFE7654321ULL;
+                alive = alive && (*(volatile u64 *)uva == 0x0117E5AFE7654321ULL);
+                sec_expect(alive, "mapped VMO survives cap close (VMA refcount)", &fails);
+                sec_expect(sys_vmo_unmap(uva, 4096) == OLIVE_OK,
+                           "vmo_unmap releases closed VMO cleanly", &fails);
+            } else {
+                sys_cap_close((u32)uv);
+            }
+        }
+
+        u32 tcap = 0;
+        if (sec_expect(sys_thread_create(sectest_tlb_worker,
+                                         (u64)(uintptr_t)(g_sectest_stack + sizeof(g_sectest_stack)),
+                                         0, &tcap) == OLIVE_OK,
+                       "spawn SMP TLB shootdown worker thread", &fails)) {
+            i64 base_v = sys_vmo_create(4096);
+            bool dup_ok = (base_v > 0);
+            if (base_v > 0) {
+                for (int i = 0; i < 64; i++) {
+                    i64 d = sys_cap_dup((u32)base_v, RIGHT_READ | RIGHT_MAP);
+                    if (d <= 0) { dup_ok = false; break; }
+                    if (sys_cap_close((u32)d) != OLIVE_OK) { dup_ok = false; break; }
+                }
+                sys_cap_close((u32)base_v);
+            }
+            i64 wexit = sys_thread_join(tcap);
+            sys_cap_close(tcap);
+            sec_expect(dup_ok && wexit == 0,
+                       "SMP TLB shootdown + concurrent cap stress", &fails);
+        }
     }
 
     if (fails == 0) {

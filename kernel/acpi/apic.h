@@ -26,6 +26,7 @@ void apic_eoi(void);
 void apic_start_timer_periodic(u8 vector, u32 init_count, u32 div_config);
 void apic_send_init(u32 dest_apic_id);
 void apic_send_sipi(u32 dest_apic_id, u8 vector);
+void apic_broadcast_ipi(u8 vector);
 void apic_broadcast_halt(void);
 
 u32  ioapic_irq_to_gsi(u8 isa_irq);

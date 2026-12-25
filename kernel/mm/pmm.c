@@ -26,8 +26,12 @@ static inline bool bm_test(u64 frame) {
 
 static void mark_range_used(u64 start, u64 size) {
     if (size == 0) return;
+    if (size > (~0ULL) - start) size = (~0ULL) - start;
     u64 f_start = ALIGN_DOWN(start, PAGE_SIZE) / PAGE_SIZE;
-    u64 f_end   = ALIGN_UP(start + size, PAGE_SIZE) / PAGE_SIZE;
+    u64 end_addr = start + size;
+    u64 f_end = (end_addr > (~0ULL) - (PAGE_SIZE - 1))
+        ? g_total_frames
+        : (ALIGN_UP(end_addr, PAGE_SIZE) / PAGE_SIZE);
     if (f_end > g_total_frames) f_end = g_total_frames;
     for (u64 f = f_start; f < f_end; f++) {
         if (!bm_test(f)) {
@@ -38,9 +42,12 @@ static void mark_range_used(u64 start, u64 size) {
 }
 
 static void mark_range_free(u64 start, u64 num_pages) {
+    if (num_pages == 0) return;
+    if (start > (~0ULL) - (PAGE_SIZE - 1)) return;
     u64 f_start = ALIGN_UP(start, PAGE_SIZE) / PAGE_SIZE;
-    u64 f_end   = f_start + num_pages;
-    if (f_end > g_total_frames) f_end = g_total_frames;
+    if (f_start >= g_total_frames) return;
+    u64 avail = g_total_frames - f_start;
+    u64 f_end = (num_pages > avail) ? g_total_frames : (f_start + num_pages);
     for (u64 f = f_start; f < f_end; f++) {
         if (f < 256) continue; /* keep low 1 MiB permanently reserved */
         if (bm_test(f)) {
@@ -110,7 +117,15 @@ void pmm_init(const OliveBootInfo *bi) {
     if (bi->rtw_fw_phys_base != 0 && bi->rtw_fw_size != 0) {
         mark_range_used(bi->rtw_fw_phys_base, bi->rtw_fw_size);
     }
-    mark_range_used(bi->mmap_phys, 4 * PAGE_SIZE);
+    if (bi->wallpaper_phys_base != 0 && bi->wallpaper_size != 0) {
+        mark_range_used(bi->wallpaper_phys_base, bi->wallpaper_size);
+    }
+    if (bi->apps_phys_base != 0 && bi->apps_size != 0) {
+        mark_range_used(bi->apps_phys_base, bi->apps_size);
+    }
+    u64 mmap_bytes = ALIGN_UP((u64)bi->mmap_count * (u64)sizeof(OliveMemRegion), PAGE_SIZE);
+    if (mmap_bytes < 4 * PAGE_SIZE) mmap_bytes = 4 * PAGE_SIZE;
+    mark_range_used(bi->mmap_phys, mmap_bytes);
     mark_range_used((u64)bi - HHDM_BASE, PAGE_SIZE);
     mark_range_used(0, 0x100000ULL);
     if (bi->fb.phys_base != 0 && bi->fb.size_bytes != 0) {

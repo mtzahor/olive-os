@@ -1,6 +1,10 @@
 #include "vmm.h"
 #include "pmm.h"
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/idt.h"
+#include "acpi/apic.h"
+#include "smp/smp.h"
+#include "time/timer.h"
 #include "lib/string.h"
 #include "console/kprintf.h"
 #include "sync/spinlock.h"
@@ -8,6 +12,13 @@
 static Spinlock g_mmio_lock = SPINLOCK_INIT;
 static u64 g_kernel_pml4 = 0;
 static u64 g_mmio_next = MMIO_VIRT_BASE;
+
+/* Cross-core TLB shootdown rendezvous state */
+static volatile u32   g_tlb_busy = 0;
+static volatile u32   g_tlb_pending = 0;
+static volatile u64   g_tlb_pml4 = 0;
+static volatile u64   g_tlb_va = 0;
+static volatile usize g_tlb_pages = 0;
 
 static inline u64 *get_table(u64 phys) {
     return (u64 *)phys_to_virt(phys);
@@ -221,4 +232,71 @@ bool vmm_validate_user_range(u64 pml4_phys, u64 va, usize len, bool require_writ
         if (require_write && !(pte & PTE_RW)) return false;
     }
     return true;
+}
+
+static void local_flush_tlb_range(u64 va, usize num_pages) {
+    if (num_pages > 0 && num_pages <= 16) {
+        for (usize i = 0; i < num_pages; i++) {
+            vmm_invlpg(va + (u64)i * PAGE_SIZE);
+        }
+    } else {
+        write_cr3(read_cr3());
+    }
+}
+
+static void tlb_shootdown_isr(InterruptFrame *frame) {
+    (void)frame;
+    u64 pml4 = __atomic_load_n(&g_tlb_pml4, __ATOMIC_ACQUIRE);
+    u64 va = __atomic_load_n(&g_tlb_va, __ATOMIC_RELAXED);
+    usize pages = __atomic_load_n(&g_tlb_pages, __ATOMIC_RELAXED);
+    if (pml4 == 0 || (read_cr3() & PTE_ADDR_MASK) == pml4) {
+        local_flush_tlb_range(va, pages);
+    }
+    apic_eoi();
+    __atomic_fetch_sub(&g_tlb_pending, 1, __ATOMIC_ACQ_REL);
+}
+
+void vmm_init_tlb_shootdown(void) {
+    idt_register_handler(IRQ_VEC_TLB_SHOOTDOWN, tlb_shootdown_isr);
+}
+
+void vmm_tlb_shootdown(u64 pml4_phys, u64 va, usize num_pages) {
+    if (pml4_phys == 0 || (read_cr3() & PTE_ADDR_MASK) == pml4_phys) {
+        local_flush_tlb_range(va, num_pages);
+    }
+    if (smp_online_count() <= 1) return;
+
+    bool was_if = (read_rflags() & (1ULL << 9)) != 0;
+    for (;;) {
+        u32 expected = 0;
+        if (__atomic_compare_exchange_n(&g_tlb_busy, &expected, 1,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            break;
+        }
+        /* Keep interrupts enabled while waiting so incoming shootdown IPIs run immediately */
+        sti();
+        cpu_pause();
+    }
+    cli();
+
+    u32 online = smp_online_count();
+    if (online > 1) {
+        u32 others = online - 1;
+        __atomic_store_n(&g_tlb_pml4, pml4_phys, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_tlb_va, va, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_tlb_pages, num_pages, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_tlb_pending, others, __ATOMIC_RELEASE);
+
+        apic_broadcast_ipi(IRQ_VEC_TLB_SHOOTDOWN);
+
+        u64 deadline = timer_now_ns() + 50000000ULL; /* 50ms safety bound */
+        while (__atomic_load_n(&g_tlb_pending, __ATOMIC_ACQUIRE) != 0) {
+            if (timer_now_ns() >= deadline) break;
+            cpu_pause();
+        }
+    }
+
+    __atomic_store_n(&g_tlb_busy, 0, __ATOMIC_RELEASE);
+    if (was_if) sti();
+    else cli();
 }

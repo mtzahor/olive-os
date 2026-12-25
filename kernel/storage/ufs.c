@@ -181,6 +181,11 @@ static bool ufs_submit_slot0_locked(UfsCtrl *c, u32 timeout_ms, u8 *out_ocs) {
         timer_busy_wait_us(20);
     }
     ufs_w32(c->mmio, UFS_REG_UTRLCLR, ~1U);
+    u64 abort_dl = timer_now_ns() + 10000000ULL;
+    while (timer_now_ns() < abort_dl) {
+        if (!(ufs_r32(c->mmio, UFS_REG_UTRLDBR) & 1U)) break;
+        timer_busy_wait_us(50);
+    }
     if (out_ocs) *out_ocs = UFS_OCS_INVALID;
     return false;
 }

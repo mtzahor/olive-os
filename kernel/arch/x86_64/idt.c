@@ -73,6 +73,7 @@ void idt_register_handler(u8 vector, IrqHandler handler) {
 }
 
 void isr_dispatch(InterruptFrame *frame) {
+    if (cpu_features()->has_smap) clac();
     u8 vec = (u8)frame->vector;
     if (g_handlers[vec]) {
         g_handlers[vec](frame);
@@ -96,7 +97,7 @@ void isr_dispatch(InterruptFrame *frame) {
                 thread_exit_current(-(i64)(128U + vec));
             }
         }
-        u64 pml4_e = ((u64 *)(cr3 + HHDM_BASE))[(cr2 >> 39) & 0x1FF];
+        u64 pml4_e = ((u64 *)((cr3 & 0x000FFFFFFFFFF000ULL) + HHDM_BASE))[(cr2 >> 39) & 0x1FF];
         kprintf("\n[EXCEPTION] %s (vec=%u err=0x%lx cr2=0x%lx cr3=0x%lx pml4e=0x%lx user=%u)\n",
                 g_exc_names[vec], (u32)vec, frame->err_code, cr2, cr3, pml4_e, 0U);
         kprintf("  RIP=%p CS=0x%lx RFLAGS=0x%lx RSP=%p SS=0x%lx\n",

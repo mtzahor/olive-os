@@ -144,6 +144,9 @@ static bool nvme_admin_cmd(NvmeCtrl *c, const NvmeSqe *cmd, u32 timeout_ms) {
 static bool nvme_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
     NvmeNsCtx *ns = (NvmeNsCtx *)ctx;
     NvmeCtrl *c = ns->ctrl;
+    if (count == 0 || lba >= ns->sector_count || (u64)count > ns->sector_count - lba) {
+        return false;
+    }
     u32 max_per_cmd = PAGE_SIZE / ns->sector_size;
     if (max_per_cmd == 0) return false;
 

@@ -74,8 +74,11 @@ static void kernel_selftest(void) {
     kfree(c);
     kassert(heap_used_bytes() == used_before);
 
-    /* VMM test: kernel address rejected by user-range validator */
+    /* VMM & Heap bounds tests */
     kassert(!vmm_validate_user_range(vmm_kernel_pml4(), KERNEL_BASE, 8, false));
+    kassert(!vmm_validate_user_range(vmm_kernel_pml4(), 0x00007FFFFFFFF000ULL, 0x2000, false));
+    kassert(kmalloc(~(usize)0) == NULL);
+    kassert(kmalloc(256ULL * 1024ULL * 1024ULL) == NULL);
 
     /* HID Report Descriptor parser self-test (Mouse + Precision Touchpad) */
     kassert(hid_parse_selftest());
@@ -214,6 +217,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
 
     idt_init();
     idt_register_handler(IRQ_VEC_HALT, halt_ipi_handler);
+    vmm_init_tlb_shootdown();
     syscall_init();
     kprintf("[ARCH] IDT (256 vectors), PAT(WC), SYSCALL/SYSRET ready\n");
 

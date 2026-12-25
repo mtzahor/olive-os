@@ -10,6 +10,6 @@ void syscall_init(void) {
     u64 star = ((u64)SEL_KERNEL_CS << 32) | ((u64)0x10 << 48);
     wrmsr(MSR_IA32_STAR, star);
     wrmsr(MSR_IA32_LSTAR, (u64)syscall_entry);
-    /* Clear IF (bit 9) and DF (bit 10) and TF (bit 8) on syscall entry */
-    wrmsr(MSR_IA32_FMASK, (1ULL << 8) | (1ULL << 9) | (1ULL << 10));
+    /* Clear TF (8), IF (9), DF (10), and AC (18, SMAP bypass prevention) on syscall entry */
+    wrmsr(MSR_IA32_FMASK, (1ULL << 8) | (1ULL << 9) | (1ULL << 10) | (1ULL << 18));
 }

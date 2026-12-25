@@ -11,6 +11,7 @@ static void process_destroy(CapObject *obj) {
     Process *p = (Process *)obj;
     cap_table_destroy(&p->caps);
     vmm_destroy_user_pml4(p->pml4_phys);
+    process_release_all_vmas(p);
     kfree(p);
 }
 
@@ -54,6 +55,89 @@ bool process_alloc_user_stack(Process *proc, usize num_pages, u64 *out_top_va) {
     }
     *out_top_va = base + size;
     return true;
+}
+
+bool process_vma_overlaps_locked(Process *proc, u64 va, usize size) {
+    if (size == 0 || size > (~0ULL) - va) return true;
+    u64 end = va + size;
+    for (u32 i = 0; i < PROC_MAX_VMAS; i++) {
+        if (!proc->vmas[i].used) continue;
+        u64 vs = proc->vmas[i].va;
+        u64 ve = vs + proc->vmas[i].size;
+        if (va < ve && end > vs) return true;
+    }
+    for (usize off = 0; off < size; off += PAGE_SIZE) {
+        if (vmm_virt_to_phys(proc->pml4_phys, va + off) != 0) return true;
+    }
+    return false;
+}
+
+i64 process_vma_add_locked(Process *proc, u64 va, usize size, CapObject *obj, u32 prot) {
+    for (u32 i = 0; i < PROC_MAX_VMAS; i++) {
+        if (!proc->vmas[i].used) {
+            if (obj) cap_obj_ref(obj);
+            proc->vmas[i].va = va;
+            proc->vmas[i].size = size;
+            proc->vmas[i].obj = obj;
+            proc->vmas[i].prot = prot;
+            proc->vmas[i].used = true;
+            return OLIVE_OK;
+        }
+    }
+    return OLIVE_ERR_FULL;
+}
+
+i64 process_unmap_vma(Process *proc, u64 va, usize size) {
+    if (!proc || va == 0 || va >= 0x0000800000000000ULL || !IS_ALIGNED(va, PAGE_SIZE)) {
+        return OLIVE_ERR_INVAL;
+    }
+    if (size == 0 || size > (~0ULL) - (PAGE_SIZE - 1)) {
+        return OLIVE_ERR_INVAL;
+    }
+    usize aligned_sz = ALIGN_UP(size, PAGE_SIZE);
+
+    CapObject *obj = NULL;
+    u64 flags = spin_lock_irqsave(&proc->lock);
+    bool found = false;
+    for (u32 i = 0; i < PROC_MAX_VMAS; i++) {
+        if (proc->vmas[i].used && proc->vmas[i].va == va && proc->vmas[i].size == aligned_sz) {
+            obj = proc->vmas[i].obj;
+            proc->vmas[i].va = 0;
+            proc->vmas[i].size = 0;
+            proc->vmas[i].obj = NULL;
+            proc->vmas[i].prot = 0;
+            proc->vmas[i].used = false;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        spin_unlock_irqrestore(&proc->lock, flags);
+        return OLIVE_ERR_INVAL;
+    }
+    usize pages = aligned_sz / PAGE_SIZE;
+    for (usize i = 0; i < pages; i++) {
+        vmm_unmap_page(proc->pml4_phys, va + (u64)i * PAGE_SIZE);
+    }
+    spin_unlock_irqrestore(&proc->lock, flags);
+
+    vmm_tlb_shootdown(proc->pml4_phys, va, pages);
+    if (obj) cap_obj_unref(obj);
+    return OLIVE_OK;
+}
+
+void process_release_all_vmas(Process *proc) {
+    for (u32 i = 0; i < PROC_MAX_VMAS; i++) {
+        if (proc->vmas[i].used) {
+            CapObject *obj = proc->vmas[i].obj;
+            proc->vmas[i].va = 0;
+            proc->vmas[i].size = 0;
+            proc->vmas[i].obj = NULL;
+            proc->vmas[i].prot = 0;
+            proc->vmas[i].used = false;
+            if (obj) cap_obj_unref(obj);
+        }
+    }
 }
 
 void process_kill(Process *p, i64 exit_code) {

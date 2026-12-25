@@ -30,3 +30,5 @@ void  vmm_upgrade_fb_wc(u64 fb_virt, usize size);
 
 bool  vmm_validate_user_range(u64 pml4_phys, u64 va, usize len, bool require_write);
 void  vmm_invlpg(u64 virt);
+void  vmm_init_tlb_shootdown(void);
+void  vmm_tlb_shootdown(u64 pml4_phys, u64 va, usize num_pages);

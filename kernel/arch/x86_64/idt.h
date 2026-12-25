@@ -2,9 +2,10 @@
 
 #include <olive/types.h>
 
-#define IRQ_VEC_TIMER    32
-#define IRQ_VEC_HALT     0xFE
-#define IRQ_VEC_SPURIOUS 0xFF
+#define IRQ_VEC_TIMER          32
+#define IRQ_VEC_TLB_SHOOTDOWN  0xFD
+#define IRQ_VEC_HALT           0xFE
+#define IRQ_VEC_SPURIOUS       0xFF
 
 typedef struct {
     u64 r15, r14, r13, r12, r11, r10, r9, r8;

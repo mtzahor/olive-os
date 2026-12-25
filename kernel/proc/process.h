@@ -3,6 +3,16 @@
 #include "cap/cap.h"
 #include "sync/spinlock.h"
 
+#define PROC_MAX_VMAS 128
+
+typedef struct {
+    u64        va;
+    usize      size;
+    CapObject *obj; /* refcounted VmoObj or MmioCapObj */
+    u32        prot;
+    bool       used;
+} ProcessVma;
+
 typedef struct Process {
     CapObject header;
     Spinlock lock;
@@ -18,9 +28,14 @@ typedef struct Process {
     volatile u64  fault_rip;
     volatile u64  fault_cr2;
     CapTable caps;
+    ProcessVma vmas[PROC_MAX_VMAS];
 } Process;
 
 Process *process_create(const char *name);
 bool process_alloc_user_stack(Process *proc, usize num_pages, u64 *out_top_va);
+bool process_vma_overlaps_locked(Process *proc, u64 va, usize size);
+i64  process_vma_add_locked(Process *proc, u64 va, usize size, CapObject *obj, u32 prot);
+i64  process_unmap_vma(Process *proc, u64 va, usize size);
+void process_release_all_vmas(Process *proc);
 void process_kill(Process *p, i64 exit_code);
 NORETURN void process_fault_current(Process *p, u32 vec, u64 rip, u64 cr2);

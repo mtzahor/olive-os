@@ -238,11 +238,28 @@ i64 sched_join_thread(Thread *target) {
         return OLIVE_ERR_INVAL;
     }
     while (target->state != THREAD_ZOMBIE) {
+        if (cur->kill_pending || (cur->proc && cur->proc->killed)) {
+            spin_unlock_irqrestore(&g_sched_lock, flags);
+            return OLIVE_ERR_CLOSED;
+        }
         cur->wait_next = target->join_waiters;
         target->join_waiters = cur;
         cur->state = THREAD_BLOCKED;
         reschedule_locked(false);
         spin_lock(&g_sched_lock);
+        if (cur->kill_pending || (cur->proc && cur->proc->killed)) {
+            Thread **pp = &target->join_waiters;
+            while (*pp) {
+                if (*pp == cur) {
+                    *pp = cur->wait_next;
+                    cur->wait_next = NULL;
+                    break;
+                }
+                pp = &(*pp)->wait_next;
+            }
+            spin_unlock_irqrestore(&g_sched_lock, flags);
+            return OLIVE_ERR_CLOSED;
+        }
     }
     i64 code = target->exit_code;
     spin_unlock_irqrestore(&g_sched_lock, flags);

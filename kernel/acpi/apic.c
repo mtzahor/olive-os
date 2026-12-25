@@ -89,18 +89,22 @@ void apic_send_sipi(u32 dest_apic_id, u8 vector) {
     apic_wait_icr_idle();
 }
 
-void apic_broadcast_halt(void) {
+void apic_broadcast_ipi(u8 vector) {
     /* Fixed delivery, physical, assert, shorthand = all-excluding-self (0x3 << 18 = 0xC0000) */
     if (g_x2apic) {
         wrmsr(MSR_X2APIC_BASE + (LAPIC_REG_ICR_LO >> 4),
-              0x000C4000ULL | (u64)IRQ_VEC_HALT);
+              0x000C4000ULL | (u64)vector);
         return;
     }
     if (!g_lapic_mmio) return;
     apic_wait_icr_idle();
     apic_write(LAPIC_REG_ICR_HI, 0);
-    apic_write(LAPIC_REG_ICR_LO, 0x000C4000U | (u32)IRQ_VEC_HALT);
+    apic_write(LAPIC_REG_ICR_LO, 0x000C4000U | (u32)vector);
     apic_wait_icr_idle();
+}
+
+void apic_broadcast_halt(void) {
+    apic_broadcast_ipi(IRQ_VEC_HALT);
 }
 
 static inline u32 ioapic_read_reg(u32 reg) {
