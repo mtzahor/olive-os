@@ -1,5 +1,6 @@
 #define OLIVE_DEFINE_THEMES
 #include "gui.h"
+#include "../olive.h"
 
 u32 *g_backbuf = NULL;
 u32 *g_wallpaper = NULL;
@@ -12,6 +13,10 @@ u32  g_fb_format = OLIVE_FB_BGRX;
 volatile u32 *g_fb_hw = NULL;
 
 static Rect g_clip = { 0, 0, 0, 0 };
+static volatile u32 *g_fb_hw_buf[2] = { NULL, NULL };
+static bool g_hw_flip_active = false;
+static u32  g_front_buf = 0;
+static Rect g_buf_dirty[2] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
 
 ThemeId g_theme_id = THEME_OBSIDIAN;
 const Theme *g_th = &g_themes[THEME_OBSIDIAN];
@@ -175,6 +180,12 @@ void gfx_init(u32 *backbuf, u32 *wallpaper, u32 *wp_prev, u32 *wall_blur, volati
     g_wp_prev = wp_prev;
     g_wallblur = wall_blur;
     g_fb_hw = hw;
+    g_fb_hw_buf[0] = hw;
+    g_fb_hw_buf[1] = NULL;
+    g_hw_flip_active = false;
+    g_front_buf = 0;
+    g_buf_dirty[0] = (Rect){ 0, 0, 0, 0 };
+    g_buf_dirty[1] = (Rect){ 0, 0, 0, 0 };
     g_fb_w = w;
     g_fb_h = h;
     g_fb_stride = stride;
@@ -499,12 +510,13 @@ void gfx_blit_premul_surface(i32 dx, i32 dy, i32 w, i32 h, const u32 *src, i32 s
     }
 }
 
-void gfx_present(Rect dirty) {
+static void blit_rect_to_hw(volatile u32 *dst_fb, Rect dirty) {
+    if (!dst_fb) return;
     Rect c = rect_intersect(dirty, (Rect){ 0, 0, (i32)g_fb_w, (i32)g_fb_h });
     if (c.w <= 0 || c.h <= 0) return;
     if (g_fb_format == OLIVE_FB_BGRX) {
         for (i32 y = c.y; y < c.y + c.h; y++) {
-            volatile u32 *dst = g_fb_hw + (usize)y * g_fb_stride + c.x;
+            volatile u32 *dst = dst_fb + (usize)y * g_fb_stride + c.x;
             const u32 *src = g_backbuf + (usize)y * g_fb_w + c.x;
             i32 n = c.w;
             /* 128-bit SSE2 streaming copy into WC GOP framebuffer */
@@ -522,13 +534,51 @@ void gfx_present(Rect dirty) {
         }
     } else {
         for (i32 y = c.y; y < c.y + c.h; y++) {
-            volatile u32 *dst = g_fb_hw + (usize)y * g_fb_stride + c.x;
+            volatile u32 *dst = dst_fb + (usize)y * g_fb_stride + c.x;
             const u32 *src = g_backbuf + (usize)y * g_fb_w + c.x;
             for (i32 i = 0; i < c.w; i++) {
                 u32 p = src[i];
                 dst[i] = (p & 0xFF00FF00U) | ((p & 0x00FF0000U) >> 16) | ((p & 0x000000FFU) << 16);
             }
         }
+    }
+}
+
+void gfx_present(Rect dirty) {
+    blit_rect_to_hw(g_fb_hw_buf[g_front_buf], dirty);
+}
+
+void gfx_enable_hw_flip(volatile u32 *fb1_hw) {
+    g_fb_hw_buf[1] = fb1_hw;
+    g_hw_flip_active = (fb1_hw != NULL);
+    g_front_buf = 0;
+    Rect full = { 0, 0, (i32)g_fb_w, (i32)g_fb_h };
+    g_buf_dirty[0] = full;
+    g_buf_dirty[1] = full;
+}
+
+bool gfx_hw_flip_active(void) {
+    return g_hw_flip_active;
+}
+
+void gfx_present_frame(Rect dirty) {
+    if (!g_hw_flip_active) {
+        blit_rect_to_hw(g_fb_hw_buf[0], dirty);
+        return;
+    }
+    g_buf_dirty[0] = rect_union(g_buf_dirty[0], dirty);
+    g_buf_dirty[1] = rect_union(g_buf_dirty[1], dirty);
+    u32 back = 1U - g_front_buf;
+    blit_rect_to_hw(g_fb_hw_buf[back], g_buf_dirty[back]);
+    g_buf_dirty[back] = (Rect){ 0, 0, 0, 0 };
+    if (syscall4(SYS_GPU_CTL, INIT_CAP_SYSINFO, OLIVE_GPU_OP_FLIP, back, 0) == OLIVE_OK) {
+        g_front_buf = back;
+        g_fb_hw = g_fb_hw_buf[back];
+    } else {
+        g_hw_flip_active = false;
+        g_front_buf = 0;
+        g_fb_hw = g_fb_hw_buf[0];
+        blit_rect_to_hw(g_fb_hw_buf[0], (Rect){ 0, 0, (i32)g_fb_w, (i32)g_fb_h });
     }
 }
 
@@ -1576,4 +1626,65 @@ void gfx_draw_cursor(i32 x, i32 y, u32 accent) {
     gfx_fill_polygon_aa(outer_x, outer_y, 7, x + 1, y + 2, ARGB(72, 0, 0, 0));
     gfx_fill_polygon_aa(outer_x, outer_y, 7, x, y, RGB(252, 252, 250));
     gfx_fill_polygon_aa(inner_x, inner_y, 7, x, y, RGB(18, 20, 22));
+}
+
+static bool pt_in_poly_f(const float *px, const float *py, int n, float x, float y) {
+    bool inside = false;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        if (((py[i] > y) != (py[j] > y)) &&
+            (x < (px[j] - px[i]) * (y - py[i]) / (py[j] - py[i] + 1e-6f) + px[i])) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+static u32 premul_over(u32 dst, u32 src_rgb, u32 a) {
+    if (a == 0) return dst;
+    u32 da = (dst >> 24) & 0xFFU;
+    u32 dr = (dst >> 16) & 0xFFU;
+    u32 dg = (dst >> 8)  & 0xFFU;
+    u32 db =  dst        & 0xFFU;
+    u32 sr = (((src_rgb >> 16) & 0xFFU) * a + 127U) / 255U;
+    u32 sg = (((src_rgb >> 8)  & 0xFFU) * a + 127U) / 255U;
+    u32 sb = (( src_rgb        & 0xFFU) * a + 127U) / 255U;
+    u32 inv = 255U - a;
+    u32 oa = a  + (da * inv + 127U) / 255U;
+    u32 or = sr + (dr * inv + 127U) / 255U;
+    u32 og = sg + (dg * inv + 127U) / 255U;
+    u32 ob = sb + (db * inv + 127U) / 255U;
+    if (oa > 255U) oa = 255U;
+    if (or > 255U) or = 255U;
+    if (og > 255U) og = 255U;
+    if (ob > 255U) ob = 255U;
+    return (oa << 24) | (or << 16) | (og << 8) | ob;
+}
+
+void gfx_build_hw_cursor_64(u32 out_argb[OLIVE_GPU_CURSOR_SZ * OLIVE_GPU_CURSOR_SZ]) {
+    static const float outer_x[7] = { 0.0f, 0.0f, 4.6f, 7.6f, 10.5f, 7.6f, 13.6f };
+    static const float outer_y[7] = { 0.0f, 18.5f, 14.4f, 21.0f, 19.8f, 13.3f, 13.3f };
+    static const float inner_x[7] = { 1.3f, 1.3f, 5.0f, 8.2f, 9.0f, 5.8f, 10.7f };
+    static const float inner_y[7] = { 3.1f, 15.6f, 12.3f, 19.3f, 18.9f, 12.0f, 12.0f };
+
+    g_memset(out_argb, 0, OLIVE_GPU_CURSOR_SZ * OLIVE_GPU_CURSOR_SZ * sizeof(u32));
+    /* 4x4 supersampled AA into 64x64 premultiplied ARGB for Intel Xe cursor plane */
+    for (u32 y = 0; y < 28U; y++) {
+        for (u32 x = 0; x < 24U; x++) {
+            u32 s_sh = 0, s_out = 0, s_in = 0;
+            for (u32 sy = 0; sy < 4U; sy++) {
+                float fy = (float)y + ((float)sy + 0.5f) * 0.25f;
+                for (u32 sx = 0; sx < 4U; sx++) {
+                    float fx = (float)x + ((float)sx + 0.5f) * 0.25f;
+                    if (pt_in_poly_f(outer_x, outer_y, 7, fx - 1.0f, fy - 2.0f)) s_sh++;
+                    if (pt_in_poly_f(outer_x, outer_y, 7, fx, fy)) s_out++;
+                    if (pt_in_poly_f(inner_x, inner_y, 7, fx, fy)) s_in++;
+                }
+            }
+            u32 px = 0;
+            if (s_sh)  px = premul_over(px, 0x000000U, (72U * s_sh) / 16U);
+            if (s_out) px = premul_over(px, 0xFCFCFAU, (255U * s_out) / 16U);
+            if (s_in)  px = premul_over(px, 0x121416U, (255U * s_in) / 16U);
+            out_argb[y * OLIVE_GPU_CURSOR_SZ + x] = px;
+        }
+    }
 }

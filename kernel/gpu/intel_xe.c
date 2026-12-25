@@ -1,0 +1,1105 @@
+#include "gpu/intel_xe.h"
+#include "pci/pci.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
+#include "mm/heap.h"
+#include "time/timer.h"
+#include "sched/sched.h"
+#include "console/kprintf.h"
+#include "sync/spinlock.h"
+#include "arch/x86_64/cpu.h"
+#include "lib/string.h"
+
+/* --------------------------------------------------------------------------
+ * Intel Gen12 Xe-LP / Display Ver 12 & 13 Register Offsets (BAR0 GTTMMADR)
+ * -------------------------------------------------------------------------- */
+#define XE_PCI_VENDOR_INTEL         0x8086U
+#define XE_PCI_CFG_MGGC0            0x50U
+#define XE_PCI_CFG_GEN11_BDSM_LO    0xC0U
+#define XE_PCI_CFG_GEN11_BDSM_HI    0xC4U
+
+#define XE_MMIO_SIZE                (2U * 1024U * 1024U)
+#define XE_GGTT_BAR0_OFF            0x800000ULL
+
+/* Forcewake & GT */
+#define XE_REG_FORCEWAKE_GT_GEN9     0x00A188U
+#define XE_REG_FORCEWAKE_ACK_GT_GEN9 0x130044U
+#define XE_REG_MIRROR_FUSE3          0x009118U
+#define XE_REG_EU_DISABLE0           0x009134U
+#define XE_REG_RP_STATE_CAP          0x138000U
+#define XE_REG_RPSTAT1               0x1381B4U
+#define XE_REG_GFX_FLSH_CNTL_GEN6    0x101008U
+
+/* Pipe / Transcoder (per pipe 0..3, stride 0x1000) */
+#define XE_REG_TRANS_HTOTAL(p)      (0x60000U + ((u32)(p) * 0x1000U))
+#define XE_REG_TRANS_VTOTAL(p)      (0x6000CU + ((u32)(p) * 0x1000U))
+#define XE_REG_PIPEDSL(p)           (0x70000U + ((u32)(p) * 0x1000U))
+#define XE_REG_TRANSCONF(p)         (0x70008U + ((u32)(p) * 0x1000U))
+#define XE_REG_PIPE_FRMCOUNT(p)     (0x70040U + ((u32)(p) * 0x1000U))
+
+#define XE_TRANSCONF_ENABLE         (1U << 31)
+#define XE_TRANSCONF_STATE_ENABLE   (1U << 30)
+#define XE_PIPEDSL_LINE_MASK        0x00001FFFU
+
+/* Universal Primary Plane 1 (per pipe 0..3, stride 0x1000) */
+#define XE_REG_PLANE_CTL_1(p)       (0x70180U + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_STRIDE_1(p)    (0x70188U + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_SIZE_1(p)      (0x70190U + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_SURF_1(p)      (0x7019CU + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_SURFLIVE_1(p)  (0x701ACU + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_WM_1(p, lvl)   (0x70240U + ((u32)(p) * 0x1000U) + ((u32)(lvl) * 4U))
+#define XE_REG_PLANE_BUF_CFG_1(p)   (0x7027CU + ((u32)(p) * 0x1000U))
+
+#define XE_PLANE_CTL_ENABLE         (1U << 31)
+#define XE_PLANE_CTL_TILED_MASK     (0x7U << 10)
+#define XE_PLANE_SURF_ADDR_MASK     0xFFFFF000U
+#define XE_PLANE_STRIDE_MASK        0x000003FFU
+
+/* Hardware Cursor Plane (per pipe 0..3, stride 0x1000) */
+#define XE_REG_CUR_CTL(p)           (0x70080U + ((u32)(p) * 0x1000U))
+#define XE_REG_CUR_BASE(p)          (0x70084U + ((u32)(p) * 0x1000U))
+#define XE_REG_CUR_POS(p)           (0x70088U + ((u32)(p) * 0x1000U))
+#define XE_REG_CUR_WM(p, lvl)       (0x70140U + ((u32)(p) * 0x1000U) + ((u32)(lvl) * 4U))
+#define XE_REG_CUR_WM_TRANS(p)      (0x70168U + ((u32)(p) * 0x1000U))
+#define XE_REG_CUR_BUF_CFG(p)       (0x7017CU + ((u32)(p) * 0x1000U))
+
+#define XE_CUR_MODE_64_ARGB_AX      0x00000027U
+#define XE_CUR_GAMMA_ENABLE         (1U << 26)
+#define XE_CUR_PIPE_CSC_ENABLE      (1U << 24)
+#define XE_CUR_POS_X_SIGN           (1U << 15)
+#define XE_CUR_POS_Y_SIGN           (1U << 31)
+#define XE_CUR_POS_COORD_MASK       0x00001FFFU
+
+/* Backlight PWM (BXT / CNP / TGL / ADL / TWL) */
+#define XE_REG_BLC_PWM_CTL0         0x0C8250U
+#define XE_REG_BLC_PWM_CTL1         0x0C8350U
+#define XE_BLC_OFF_CTL              0x00U
+#define XE_BLC_OFF_FREQ             0x04U
+#define XE_BLC_OFF_DUTY             0x08U
+#define XE_BLC_PWM_ENABLE           (1U << 31)
+#define XE_BLC_PWM_POLARITY         (1U << 29)
+
+#define XE_GGTT_PAGE_PRESENT        1ULL
+#define XE_GGTT_PHYS_MASK           0x000FFFFFFFFFF000ULL
+#define XE_MAX_FLIP_BYTES           (32U * 1024U * 1024U)
+#define XE_CUR_PAGES                4U /* 64 * 64 * 4 = 16 KiB */
+#define XE_CUR_DDB_BLOCKS           16U
+
+/* --------------------------------------------------------------------------
+ * PCI Device Table (Twin Lake N150, Alder Lake-N/P/S, Raptor Lake, Tiger Lake)
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    u16 dev_id;
+    u16 eu_count;
+    const char *name;
+} XeDevEntry;
+
+static const XeDevEntry g_xe_devs[] = {
+    /* Twin Lake (Intel N150) */
+    { 0x46D4, 24, "Intel UHD Graphics (Twin Lake N150 Xe-LP)" },
+    { 0x46D3, 32, "Intel UHD Graphics (Twin Lake Xe-LP)" },
+    { 0x46D5, 24, "Intel UHD Graphics (Twin Lake Xe-LP)" },
+    /* Alder Lake-N */
+    { 0x46D0, 32, "Intel UHD Graphics (Alder Lake-N Xe-LP)" },
+    { 0x46D1, 24, "Intel UHD Graphics (Alder Lake-N N100)" },
+    { 0x46D2, 16, "Intel UHD Graphics (Alder Lake-N Xe-LP)" },
+    /* Alder Lake-P / U / S */
+    { 0x4626, 96, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x4628, 96, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x462A, 64, "Intel UHD Graphics (Alder Lake-P)" },
+    { 0x4680, 32, "Intel UHD Graphics 770 (Alder Lake-S)" },
+    { 0x4682, 24, "Intel UHD Graphics 730 (Alder Lake-S)" },
+    { 0x4688, 32, "Intel UHD Graphics (Alder Lake-S)" },
+    { 0x468A, 16, "Intel UHD Graphics (Alder Lake-S)" },
+    { 0x468B, 16, "Intel UHD Graphics (Alder Lake-S)" },
+    { 0x4690, 32, "Intel UHD Graphics 770 (Alder Lake-S)" },
+    { 0x4692, 24, "Intel UHD Graphics 730 (Alder Lake-S)" },
+    { 0x4693, 16, "Intel UHD Graphics 710 (Alder Lake-S)" },
+    { 0x46A0, 96, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x46A1, 96, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x46A2, 96, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x46A3, 48, "Intel UHD Graphics (Alder Lake-P)" },
+    { 0x46A6, 96, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x46A8, 80, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x46AA, 64, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x46B0, 96, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x46B1, 80, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x46B2, 96, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x46B3, 48, "Intel UHD Graphics (Alder Lake-P)" },
+    { 0x46C0, 96, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x46C1, 80, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x46C2, 96, "Intel Iris Xe Graphics (Alder Lake-P)" },
+    { 0x46C3, 48, "Intel UHD Graphics (Alder Lake-P)" },
+    /* Raptor Lake-P / U / S */
+    { 0xA720, 96, "Intel Iris Xe Graphics (Raptor Lake-P)" },
+    { 0xA721, 64, "Intel UHD Graphics (Raptor Lake-U)" },
+    { 0xA780, 32, "Intel UHD Graphics 770 (Raptor Lake-S)" },
+    { 0xA782, 24, "Intel UHD Graphics 730 (Raptor Lake-S)" },
+    { 0xA783, 16, "Intel UHD Graphics 710 (Raptor Lake-S)" },
+    { 0xA788, 32, "Intel UHD Graphics (Raptor Lake-S)" },
+    { 0xA78B, 32, "Intel UHD Graphics (Raptor Lake-S)" },
+    { 0xA7A0, 96, "Intel Iris Xe Graphics (Raptor Lake-P)" },
+    { 0xA7A1, 96, "Intel Iris Xe Graphics (Raptor Lake-U)" },
+    { 0xA7A8, 64, "Intel UHD Graphics (Raptor Lake-P)" },
+    { 0xA7A9, 64, "Intel UHD Graphics (Raptor Lake-U)" },
+    { 0xA7AA, 80, "Intel Iris Xe Graphics (Raptor Lake-P)" },
+    { 0xA7AB, 96, "Intel Iris Xe Graphics (Raptor Lake-P)" },
+    { 0xA7AC, 80, "Intel Iris Xe Graphics (Raptor Lake-P)" },
+    { 0xA7AD, 64, "Intel UHD Graphics (Raptor Lake-U)" },
+    /* Tiger Lake / Rocket Lake */
+    { 0x9A40, 80, "Intel Iris Xe Graphics (Tiger Lake)" },
+    { 0x9A49, 96, "Intel Iris Xe Graphics (Tiger Lake)" },
+    { 0x9A59, 48, "Intel UHD Graphics (Tiger Lake)" },
+    { 0x9A60, 32, "Intel UHD Graphics (Tiger Lake)" },
+    { 0x9A68, 16, "Intel UHD Graphics (Tiger Lake)" },
+    { 0x9A70, 32, "Intel UHD Graphics (Tiger Lake)" },
+    { 0x9A78, 48, "Intel UHD Graphics (Tiger Lake)" },
+    { 0x4C8A, 32, "Intel UHD Graphics 750 (Rocket Lake)" },
+    { 0x4C8B, 24, "Intel UHD Graphics 730 (Rocket Lake)" },
+    { 0x4C8C, 16, "Intel UHD Graphics (Rocket Lake)" },
+    { 0x4C90, 32, "Intel UHD Graphics (Rocket Lake)" },
+    { 0x4C9A, 32, "Intel UHD Graphics (Rocket Lake)" },
+};
+
+static const XeDevEntry *xe_lookup_device(u16 dev_id) {
+    for (usize i = 0; i < sizeof(g_xe_devs) / sizeof(g_xe_devs[0]); i++) {
+        if (g_xe_devs[i].dev_id == dev_id) return &g_xe_devs[i];
+    }
+    return NULL;
+}
+
+static bool xe_is_gen12_prefix(u16 dev_id) {
+    u8 hi = (u8)(dev_id >> 8);
+    return (hi == 0x46U || hi == 0xA7U || hi == 0x9AU || hi == 0x4CU);
+}
+
+/* --------------------------------------------------------------------------
+ * Pure Helpers (shared with deterministic self-test)
+ * -------------------------------------------------------------------------- */
+static inline u64 xe_encode_ggtt_pte(u64 phys) {
+    return (phys & XE_GGTT_PHYS_MASK) | XE_GGTT_PAGE_PRESENT;
+}
+
+static void xe_decode_mggc0(u16 mggc0, u32 *out_ggtt_table_mb, u32 *out_stolen_mb) {
+    u32 ggms = (u32)((mggc0 >> 6) & 0x3U);
+    u32 ggtt_mb = 0;
+    if (ggms == 1U) ggtt_mb = 2U;
+    else if (ggms == 2U) ggtt_mb = 4U;
+    else if (ggms == 3U) ggtt_mb = 8U;
+
+    u32 gms = (u32)((mggc0 >> 8) & 0xFFU);
+    u32 stolen_mb = 0;
+    if (gms >= 1U && gms <= 0x10U) stolen_mb = gms * 32U;
+    else if (gms >= 0xF0U && gms <= 0xFEU) stolen_mb = (gms - 0xEFU) * 4U;
+
+    if (out_ggtt_table_mb) *out_ggtt_table_mb = ggtt_mb;
+    if (out_stolen_mb) *out_stolen_mb = stolen_mb;
+}
+
+static bool xe_plane_stride_linear(u32 stride_bytes, u32 *out_units) {
+    if (stride_bytes == 0 || (stride_bytes & 63U) != 0) return false;
+    u32 units = stride_bytes / 64U;
+    if (units > XE_PLANE_STRIDE_MASK) return false;
+    if (out_units) *out_units = units;
+    return true;
+}
+
+static u32 xe_encode_cur_pos(i32 x, i32 y) {
+    u32 reg = 0;
+    if (x < 0) {
+        u32 ax = (u32)(-x);
+        if (ax > XE_CUR_POS_COORD_MASK) ax = XE_CUR_POS_COORD_MASK;
+        reg |= XE_CUR_POS_X_SIGN | ax;
+    } else {
+        u32 ax = (u32)x;
+        if (ax > XE_CUR_POS_COORD_MASK) ax = XE_CUR_POS_COORD_MASK;
+        reg |= ax;
+    }
+    if (y < 0) {
+        u32 ay = (u32)(-y);
+        if (ay > XE_CUR_POS_COORD_MASK) ay = XE_CUR_POS_COORD_MASK;
+        reg |= XE_CUR_POS_Y_SIGN | (ay << 16);
+    } else {
+        u32 ay = (u32)y;
+        if (ay > XE_CUR_POS_COORD_MASK) ay = XE_CUR_POS_COORD_MASK;
+        reg |= (ay << 16);
+    }
+    return reg;
+}
+
+static bool xe_calc_cursor_ddb(u32 plane_buf_cfg, u32 plane_wm0_reg,
+                               u32 *out_new_plane_cfg, u32 *out_cur_cfg) {
+    u32 p_start = plane_buf_cfg & 0xFFFU;
+    u32 p_end = (plane_buf_cfg >> 16) & 0xFFFU;
+    if (p_end <= p_start) return false;
+    u32 total = p_end - p_start + 1U;
+    if (total < 64U) return false;
+
+    u32 wm0_blocks = (plane_wm0_reg & (1U << 31)) ? (plane_wm0_reg & 0x7FFU) : 0U;
+    u32 new_p_end = p_end - XE_CUR_DDB_BLOCKS;
+    if (new_p_end <= p_start) return false;
+    u32 new_total = new_p_end - p_start + 1U;
+    if (new_total <= wm0_blocks + 8U) return false;
+
+    if (out_new_plane_cfg) *out_new_plane_cfg = (new_p_end << 16) | p_start;
+    if (out_cur_cfg) *out_cur_cfg = (p_end << 16) | (new_p_end + 1U);
+    return true;
+}
+
+static u32 xe_calc_backlight_duty(u32 freq, u32 pct, bool inverted) {
+    if (pct < 5U) pct = 5U;
+    if (pct > 100U) pct = 100U;
+    u32 raw = (u32)(((u64)freq * (u64)pct + 50ULL) / 100ULL);
+    if (raw > freq) raw = freq;
+    return inverted ? (freq > raw ? freq - raw : 0U) : raw;
+}
+
+static u32 xe_calc_backlight_pct(u32 freq, u32 duty, bool inverted) {
+    if (freq == 0) return 100U;
+    if (duty > freq) duty = freq;
+    u32 eff = inverted ? (freq - duty) : duty;
+    u32 pct = (u32)(((u64)eff * 100ULL + (u64)(freq / 2U)) / (u64)freq);
+    if (pct < 5U) pct = 5U;
+    if (pct > 100U) pct = 100U;
+    return pct;
+}
+
+static u32 xe_popcount32(u32 v) {
+    u32 c = 0;
+    while (v) {
+        c += v & 1U;
+        v >>= 1;
+    }
+    return c;
+}
+
+/* --------------------------------------------------------------------------
+ * Driver Runtime State
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    Spinlock lock;
+    OliveGpuInfo info;
+
+    volatile u8  *mmio;
+    volatile u64 *ggtt;
+    usize ggtt_entries;
+    u32   ggtt_table_mb;
+
+    u32   pipe;
+    u32   vtotal;
+    u32   orig_surf_reg;
+    u32   surf0_ggtt;
+    u32   surf1_ggtt;
+    u64   bdsm_phys;
+
+    /* Flip backbuffer pages (non-contiguous 4 KiB frames) */
+    u64  *fb1_pages;
+    usize fb1_page_count;
+
+    /* Hardware cursor 64x64 ARGB pages (4 frames) */
+    u32   cur_ggtt;
+    u64   cur_pages[XE_CUR_PAGES];
+    u32   cur_ctl_saved;
+    bool  cur_enabled;
+    i32   cur_x;
+    i32   cur_y;
+
+    /* Backlight PWM */
+    u32   blc_base;
+    u32   blc_freq;
+    bool  blc_inverted;
+
+    /* Last observed hardware frame counter */
+    u32   last_hw_frmcnt;
+} IntelXeState;
+
+static IntelXeState g_xe = {
+    .lock = SPINLOCK_INIT,
+};
+
+static inline u32 xe_r32(u32 reg) {
+    return *(volatile u32 *)(g_xe.mmio + reg);
+}
+
+static inline void xe_w32(u32 reg, u32 val) {
+    *(volatile u32 *)(g_xe.mmio + reg) = val;
+}
+
+static inline void xe_mfence(void) {
+    __asm__ volatile("mfence" ::: "memory");
+}
+
+static inline void xe_sfence(void) {
+    __asm__ volatile("sfence" ::: "memory");
+}
+
+static void xe_clflush_range(void *va, usize len) {
+    u8 *p = (u8 *)ALIGN_DOWN((u64)va, 64ULL);
+    u8 *end = (u8 *)va + len;
+    xe_mfence();
+    for (; p < end; p += 64) {
+        __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
+    }
+    xe_mfence();
+}
+
+static void xe_ggtt_flush(void) {
+    if (!g_xe.mmio) return;
+    xe_mfence();
+    xe_w32(XE_REG_GFX_FLSH_CNTL_GEN6, 1U);
+    (void)xe_r32(XE_REG_GFX_FLSH_CNTL_GEN6);
+    xe_mfence();
+}
+
+static bool xe_fw_gt_get(void) {
+    if (!g_xe.mmio) return false;
+    xe_w32(XE_REG_FORCEWAKE_GT_GEN9, (1U << 16) | 1U);
+    for (int i = 0; i < 500; i++) {
+        u32 ack = xe_r32(XE_REG_FORCEWAKE_ACK_GT_GEN9);
+        if (ack != 0xFFFFFFFFU && (ack & 1U)) return true;
+        timer_busy_wait_us(10);
+    }
+    return false;
+}
+
+static void xe_fw_gt_put(void) {
+    if (!g_xe.mmio) return;
+    xe_w32(XE_REG_FORCEWAKE_GT_GEN9, (1U << 16));
+    (void)xe_r32(XE_REG_FORCEWAKE_ACK_GT_GEN9);
+}
+
+static bool xe_ggtt_range_free(usize start_idx, usize count, u64 scratch_pte) {
+    if (!g_xe.ggtt || start_idx + count > g_xe.ggtt_entries) return false;
+    for (usize i = 0; i < count; i++) {
+        u64 e = g_xe.ggtt[start_idx + i];
+        if (e != 0 && (scratch_pte == 0 || e != scratch_pte)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static usize xe_find_free_ggtt(usize start_idx, usize count) {
+    if (!g_xe.ggtt || count == 0 || start_idx >= g_xe.ggtt_entries) return 0;
+    u64 scratch_pte = 0;
+    if (g_xe.ggtt_entries > 64) {
+        u64 s0 = g_xe.ggtt[g_xe.ggtt_entries - 1];
+        u64 s1 = g_xe.ggtt[g_xe.ggtt_entries - 2];
+        u64 s2 = g_xe.ggtt[g_xe.ggtt_entries - 16];
+        if (s0 != 0 && s0 == s1 && s0 == s2) scratch_pte = s0;
+    }
+    usize limit = g_xe.ggtt_entries > 64 ? g_xe.ggtt_entries - 64 : g_xe.ggtt_entries;
+    for (usize idx = start_idx; idx + count + 16 <= limit; idx += 256) {
+        if (xe_ggtt_range_free(idx, count + 16, scratch_pte)) {
+            return idx;
+        }
+    }
+    return 0;
+}
+
+static void xe_update_vblank_counter(void) {
+    if (!g_xe.mmio || !(g_xe.info.flags & OLIVE_GPU_FLAG_VBLANK)) return;
+    u32 cur = xe_r32(XE_REG_PIPE_FRMCOUNT(g_xe.pipe));
+    if (cur != 0xFFFFFFFFU) {
+        u32 delta = cur - g_xe.last_hw_frmcnt;
+        if (delta > 0 && delta < 100000U) {
+            g_xe.info.vblank_count += delta;
+        }
+        g_xe.last_hw_frmcnt = cur;
+    }
+    u32 dsl = xe_r32(XE_REG_PIPEDSL(g_xe.pipe));
+    if (dsl != 0xFFFFFFFFU) {
+        g_xe.info.scanline = dsl & XE_PIPEDSL_LINE_MASK;
+    }
+}
+
+static bool xe_wait_vblank_locked(u32 timeout_ms) {
+    if (!g_xe.mmio || !(g_xe.info.flags & OLIVE_GPU_FLAG_VBLANK)) return false;
+    u32 start_frm = xe_r32(XE_REG_PIPE_FRMCOUNT(g_xe.pipe));
+    u32 start_dsl = xe_r32(XE_REG_PIPEDSL(g_xe.pipe)) & XE_PIPEDSL_LINE_MASK;
+    u64 t0 = timer_now_ns();
+    u64 limit_ns = (u64)timeout_ms * 1000000ULL;
+    bool saw_dsl_wrap = false;
+    u32 prev_dsl = start_dsl;
+
+    for (;;) {
+        u32 frm = xe_r32(XE_REG_PIPE_FRMCOUNT(g_xe.pipe));
+        u32 dsl = xe_r32(XE_REG_PIPEDSL(g_xe.pipe)) & XE_PIPEDSL_LINE_MASK;
+        if (frm != 0xFFFFFFFFU && frm != start_frm) {
+            u32 delta = frm - g_xe.last_hw_frmcnt;
+            if (delta > 0 && delta < 100000U) g_xe.info.vblank_count += delta;
+            else g_xe.info.vblank_count++;
+            g_xe.last_hw_frmcnt = frm;
+            g_xe.info.scanline = dsl;
+            return true;
+        }
+        if (dsl < prev_dsl && prev_dsl >= g_xe.info.height / 2U) {
+            saw_dsl_wrap = true;
+        }
+        prev_dsl = dsl;
+        if (saw_dsl_wrap) {
+            g_xe.info.vblank_count++;
+            g_xe.info.scanline = dsl;
+            return true;
+        }
+        if (timer_now_ns() - t0 >= limit_ns) {
+            g_xe.info.scanline = dsl;
+            return false;
+        }
+        cpu_pause();
+    }
+}
+
+static bool xe_wait_vblank_init(u32 timeout_ms) {
+    u32 start_frm = xe_r32(XE_REG_PIPE_FRMCOUNT(g_xe.pipe));
+    u32 start_dsl = xe_r32(XE_REG_PIPEDSL(g_xe.pipe)) & XE_PIPEDSL_LINE_MASK;
+    u64 t0 = timer_now_ns();
+    u64 limit_ns = (u64)timeout_ms * 1000000ULL;
+    bool advanced = false;
+
+    for (;;) {
+        u32 frm = xe_r32(XE_REG_PIPE_FRMCOUNT(g_xe.pipe));
+        u32 dsl = xe_r32(XE_REG_PIPEDSL(g_xe.pipe)) & XE_PIPEDSL_LINE_MASK;
+        if (frm != 0xFFFFFFFFU && frm != start_frm) {
+            g_xe.last_hw_frmcnt = frm;
+            g_xe.info.scanline = dsl;
+            advanced = true;
+            break;
+        }
+        if (dsl != 0x1FFFU && dsl != start_dsl) {
+            g_xe.info.scanline = dsl;
+            advanced = true;
+            break;
+        }
+        if (timer_now_ns() - t0 >= limit_ns) break;
+        timer_busy_wait_us(100);
+    }
+    return advanced;
+}
+
+static void xe_probe_backlight(void) {
+    static const u32 bases[2] = { XE_REG_BLC_PWM_CTL0, XE_REG_BLC_PWM_CTL1 };
+    for (int i = 0; i < 2; i++) {
+        u32 b = bases[i];
+        u32 ctl = xe_r32(b + XE_BLC_OFF_CTL);
+        u32 freq = xe_r32(b + XE_BLC_OFF_FREQ);
+        u32 duty = xe_r32(b + XE_BLC_OFF_DUTY);
+        if (ctl == 0xFFFFFFFFU || freq == 0xFFFFFFFFU || duty == 0xFFFFFFFFU) continue;
+        if ((ctl & XE_BLC_PWM_ENABLE) != 0 && freq >= 16U && duty <= freq) {
+            g_xe.blc_base = b;
+            g_xe.blc_freq = freq;
+            g_xe.blc_inverted = (ctl & XE_BLC_PWM_POLARITY) != 0;
+            g_xe.info.brightness_pct = xe_calc_backlight_pct(freq, duty, g_xe.blc_inverted);
+            g_xe.info.flags |= OLIVE_GPU_FLAG_BACKLIGHT;
+            return;
+        }
+    }
+}
+
+static void xe_init_hw_flip(const OliveFramebuffer *fb) {
+    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_VBLANK) || !g_xe.ggtt) return;
+    if (fb->width == 0 || fb->height == 0 || fb->pixels_per_scanline == 0) return;
+
+    u32 plane_ctl = xe_r32(XE_REG_PLANE_CTL_1(g_xe.pipe));
+    if (plane_ctl == 0xFFFFFFFFU || !(plane_ctl & XE_PLANE_CTL_ENABLE)) return;
+    /* Only fastboot-flip linear (untiled) GOP framebuffers */
+    if ((plane_ctl & XE_PLANE_CTL_TILED_MASK) != 0) return;
+
+    u32 stride_bytes = fb->pixels_per_scanline * 4U;
+    u32 hw_stride_units = xe_r32(XE_REG_PLANE_STRIDE_1(g_xe.pipe)) & XE_PLANE_STRIDE_MASK;
+    u32 expect_units = 0;
+    if (!xe_plane_stride_linear(stride_bytes, &expect_units) || hw_stride_units != expect_units) {
+        return;
+    }
+
+    u64 fb_bytes_64 = ALIGN_UP((u64)fb->height * (u64)stride_bytes, PAGE_SIZE);
+    if (fb_bytes_64 == 0 || fb_bytes_64 > XE_MAX_FLIP_BYTES) return;
+    usize fb_bytes = (usize)fb_bytes_64;
+    usize fb_pages = fb_bytes / PAGE_SIZE;
+
+    u32 surflive = xe_r32(XE_REG_PLANE_SURFLIVE_1(g_xe.pipe));
+    u32 surf0_ggtt = surflive & XE_PLANE_SURF_ADDR_MASK;
+    if (g_xe.info.gmadr_phys == 0 || fb->phys_base < g_xe.info.gmadr_phys) return;
+    u64 fb_gmadr_off = fb->phys_base - g_xe.info.gmadr_phys;
+    if (fb_gmadr_off >= (1ULL << 32) || (u32)fb_gmadr_off != surf0_ggtt) {
+        return;
+    }
+
+    g_xe.orig_surf_reg = xe_r32(XE_REG_PLANE_SURF_1(g_xe.pipe));
+    g_xe.surf0_ggtt = surf0_ggtt;
+
+    /* Choose safe free GGTT window above both GOP FB and stolen memory (min 16 MiB) */
+    u64 min_off = (u64)surf0_ggtt + fb_bytes_64;
+    u64 stolen_bytes = (u64)g_xe.info.stolen_mb * 1024ULL * 1024ULL;
+    if (stolen_bytes > min_off) min_off = stolen_bytes;
+    min_off = ALIGN_UP(min_off, 16ULL * 1024ULL * 1024ULL);
+    usize start_pte = (usize)(min_off / PAGE_SIZE);
+    usize free_pte = xe_find_free_ggtt(start_pte, fb_pages);
+    if (free_pte == 0) return;
+
+    u64 *pages = (u64 *)kzalloc(fb_pages * sizeof(u64));
+    if (!pages) return;
+
+    const u8 *front_src = (fb->virt_base != 0) ? (const u8 *)fb->virt_base : NULL;
+    for (usize i = 0; i < fb_pages; i++) {
+        u64 pa = pmm_alloc_zero();
+        if (pa == 0) {
+            for (usize j = 0; j < i; j++) pmm_free_frame(pages[j]);
+            kfree(pages);
+            return;
+        }
+        void *kva = phys_to_virt(pa);
+        if (front_src && (i * PAGE_SIZE) < fb->size_bytes) {
+            usize copy = fb->size_bytes - i * PAGE_SIZE;
+            if (copy > PAGE_SIZE) copy = PAGE_SIZE;
+            memcpy(kva, front_src + i * PAGE_SIZE, copy);
+        }
+        xe_clflush_range(kva, PAGE_SIZE);
+        pages[i] = pa;
+    }
+
+    for (usize i = 0; i < fb_pages; i++) {
+        g_xe.ggtt[free_pte + i] = xe_encode_ggtt_pte(pages[i]);
+    }
+    (void)g_xe.ggtt[free_pte + fb_pages - 1];
+    xe_ggtt_flush();
+
+    g_xe.fb1_pages = pages;
+    g_xe.fb1_page_count = fb_pages;
+    g_xe.surf1_ggtt = (u32)(free_pte * PAGE_SIZE);
+    g_xe.info.active_buf = 0;
+    g_xe.info.flags |= OLIVE_GPU_FLAG_HW_FLIP;
+}
+
+static void xe_init_hw_cursor(void) {
+    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_VBLANK) || !g_xe.ggtt) return;
+
+    u32 cur_cfg = xe_r32(XE_REG_CUR_BUF_CFG(g_xe.pipe));
+    if (cur_cfg == 0xFFFFFFFFU) return;
+
+    u32 c_start = cur_cfg & 0xFFFU;
+    u32 c_end = (cur_cfg >> 16) & 0xFFFU;
+    bool cur_has_ddb = (c_end > c_start) && ((c_end - c_start + 1U) >= 8U);
+
+    if (!cur_has_ddb) {
+        u32 p_cfg = xe_r32(XE_REG_PLANE_BUF_CFG_1(g_xe.pipe));
+        u32 p_wm0 = xe_r32(XE_REG_PLANE_WM_1(g_xe.pipe, 0));
+        u32 new_p_cfg = 0, new_c_cfg = 0;
+        if (!xe_calc_cursor_ddb(p_cfg, p_wm0, &new_p_cfg, &new_c_cfg)) return;
+
+        /* Shrink primary plane DDB first, arm SURF, wait 1 VBlank barrier */
+        xe_w32(XE_REG_PLANE_BUF_CFG_1(g_xe.pipe), new_p_cfg);
+        u32 surf_cur = xe_r32(XE_REG_PLANE_SURF_1(g_xe.pipe));
+        xe_w32(XE_REG_PLANE_SURF_1(g_xe.pipe), surf_cur);
+        (void)xe_wait_vblank_locked(25);
+
+        /* Assign carved 16 blocks to cursor plane & program minimal level-0 WM */
+        xe_w32(XE_REG_CUR_BUF_CFG(g_xe.pipe), new_c_cfg);
+        xe_w32(XE_REG_CUR_WM(g_xe.pipe, 0), (1U << 31) | (2U << 14) | 4U);
+        for (u32 lvl = 1; lvl <= 7; lvl++) {
+            xe_w32(XE_REG_CUR_WM(g_xe.pipe, lvl), 0);
+        }
+        xe_w32(XE_REG_CUR_WM_TRANS(g_xe.pipe), 0);
+    }
+
+    usize cur_pte = 0;
+    if (g_xe.surf1_ggtt != 0 && g_xe.fb1_page_count > 0) {
+        cur_pte = (usize)(g_xe.surf1_ggtt / PAGE_SIZE) + g_xe.fb1_page_count;
+        if (!xe_ggtt_range_free(cur_pte, XE_CUR_PAGES, 0)) {
+            cur_pte = xe_find_free_ggtt(cur_pte + 16, XE_CUR_PAGES);
+        }
+    } else {
+        u64 min_off = (u64)g_xe.info.stolen_mb * 1024ULL * 1024ULL;
+        if (min_off < 16ULL * 1024ULL * 1024ULL) min_off = 16ULL * 1024ULL * 1024ULL;
+        cur_pte = xe_find_free_ggtt((usize)(min_off / PAGE_SIZE), XE_CUR_PAGES);
+    }
+    if (cur_pte == 0) return;
+
+    for (u32 i = 0; i < XE_CUR_PAGES; i++) {
+        u64 pa = pmm_alloc_zero();
+        if (pa == 0) {
+            for (u32 j = 0; j < i; j++) {
+                pmm_free_frame(g_xe.cur_pages[j]);
+                g_xe.cur_pages[j] = 0;
+            }
+            return;
+        }
+        xe_clflush_range(phys_to_virt(pa), PAGE_SIZE);
+        g_xe.cur_pages[i] = pa;
+        g_xe.ggtt[cur_pte + i] = xe_encode_ggtt_pte(pa);
+    }
+    (void)g_xe.ggtt[cur_pte + XE_CUR_PAGES - 1];
+    xe_ggtt_flush();
+
+    g_xe.cur_ggtt = (u32)(cur_pte * PAGE_SIZE);
+    u32 old_ctl = xe_r32(XE_REG_CUR_CTL(g_xe.pipe));
+    g_xe.cur_ctl_saved = (old_ctl != 0xFFFFFFFFU) ? (old_ctl & (XE_CUR_GAMMA_ENABLE | XE_CUR_PIPE_CSC_ENABLE)) : 0U;
+    xe_w32(XE_REG_CUR_CTL(g_xe.pipe), 0);
+    g_xe.cur_enabled = false;
+    g_xe.info.flags |= OLIVE_GPU_FLAG_HW_CURSOR;
+}
+
+/* --------------------------------------------------------------------------
+ * Public API
+ * -------------------------------------------------------------------------- */
+void intel_xe_init(const OliveFramebuffer *fb) {
+    memset(&g_xe, 0, sizeof(g_xe));
+    spin_init(&g_xe.lock);
+    g_xe.info.active_pipe = 0xFFU;
+    g_xe.info.refresh_hz = 60U;
+
+    if (fb) {
+        g_xe.info.width = fb->width;
+        g_xe.info.height = fb->height;
+        g_xe.info.stride_pixels = fb->pixels_per_scanline;
+    }
+
+    /* Search PCI devices for Intel Gen12 display controller; never toggle PCI CMD */
+    const PciDevice *xe_dev = NULL;
+    const PciDevice *any_gpu = NULL;
+    u32 count = pci_device_count();
+    for (u32 i = 0; i < count; i++) {
+        const PciDevice *d = pci_device(i);
+        if (!d || d->class_code != 0x03U) continue;
+        if (!any_gpu) any_gpu = d;
+        if (d->vendor_id == XE_PCI_VENDOR_INTEL &&
+            (xe_lookup_device(d->device_id) != NULL || xe_is_gen12_prefix(d->device_id))) {
+            xe_dev = d;
+            break;
+        }
+    }
+
+    if (!xe_dev) {
+        strncpy(g_xe.info.name, "UEFI GOP Framebuffer", sizeof(g_xe.info.name) - 1);
+        strncpy(g_xe.info.driver, "uefi-gop", sizeof(g_xe.info.driver) - 1);
+        if (any_gpu) {
+            g_xe.info.vendor_id = any_gpu->vendor_id;
+            g_xe.info.device_id = any_gpu->device_id;
+            g_xe.info.pci_bus = any_gpu->bus;
+            g_xe.info.pci_dev = any_gpu->dev;
+            g_xe.info.pci_func = any_gpu->func;
+        }
+        kprintf("[GPU]  No Intel Xe GPU found (using UEFI GOP %ux%u)\n",
+                g_xe.info.width, g_xe.info.height);
+        return;
+    }
+
+    const XeDevEntry *entry = xe_lookup_device(xe_dev->device_id);
+    strncpy(g_xe.info.name, entry ? entry->name : "Intel Gen12 Xe-LP Graphics",
+            sizeof(g_xe.info.name) - 1);
+    strncpy(g_xe.info.driver, "intel-xe", sizeof(g_xe.info.driver) - 1);
+    g_xe.info.vendor_id = xe_dev->vendor_id;
+    g_xe.info.device_id = xe_dev->device_id;
+    g_xe.info.pci_bus = xe_dev->bus;
+    g_xe.info.pci_dev = xe_dev->dev;
+    g_xe.info.pci_func = xe_dev->func;
+    g_xe.info.eu_count = entry ? entry->eu_count : 0U;
+    g_xe.info.gttmmadr_phys = xe_dev->bar[0];
+    g_xe.info.gmadr_phys = xe_dev->bar[2];
+    g_xe.info.flags |= OLIVE_GPU_FLAG_INTEL_XE;
+
+    if (xe_dev->bar[0] == 0 || xe_dev->bar[2] == 0) {
+        kprintf("[GPU]  Intel Xe %04x:%04x missing BAR0/BAR2 (falling back to GOP)\n",
+                xe_dev->vendor_id, xe_dev->device_id);
+        return;
+    }
+
+    u16 mggc0 = pci_cfg_read16(xe_dev->bus, xe_dev->dev, xe_dev->func, XE_PCI_CFG_MGGC0);
+    u32 bdsm_lo = pci_cfg_read32(xe_dev->bus, xe_dev->dev, xe_dev->func, XE_PCI_CFG_GEN11_BDSM_LO);
+    u32 bdsm_hi = pci_cfg_read32(xe_dev->bus, xe_dev->dev, xe_dev->func, XE_PCI_CFG_GEN11_BDSM_HI);
+    g_xe.bdsm_phys = (((u64)bdsm_hi << 32) | (u64)bdsm_lo) & ~0xFFFFFULL;
+
+    u32 ggtt_tbl_mb = 0, stolen_mb = 0;
+    xe_decode_mggc0(mggc0, &ggtt_tbl_mb, &stolen_mb);
+    if (ggtt_tbl_mb < 2U) ggtt_tbl_mb = 4U;
+    if (ggtt_tbl_mb > 8U) ggtt_tbl_mb = 8U;
+    g_xe.ggtt_table_mb = ggtt_tbl_mb;
+    g_xe.info.ggtt_mb = ggtt_tbl_mb * 512U; /* 8 bytes per PTE -> 1 MiB table covers 512 MiB VA */
+    g_xe.info.stolen_mb = stolen_mb;
+
+    g_xe.mmio = (volatile u8 *)vmm_map_mmio(xe_dev->bar[0], XE_MMIO_SIZE);
+    g_xe.ggtt = (volatile u64 *)vmm_map_mmio(xe_dev->bar[0] + XE_GGTT_BAR0_OFF,
+                                             (usize)ggtt_tbl_mb * 1024U * 1024U);
+    g_xe.ggtt_entries = ((usize)ggtt_tbl_mb * 1024U * 1024U) / sizeof(u64);
+
+    /* Probe GT fuses and frequencies under bounded forcewake */
+    if (xe_fw_gt_get()) {
+        g_xe.info.flags |= OLIVE_GPU_FLAG_FORCEWAKE;
+        u32 fuse3 = xe_r32(XE_REG_MIRROR_FUSE3);
+        u32 eu_dis = xe_r32(XE_REG_EU_DISABLE0);
+        if (fuse3 != 0 && fuse3 != 0xFFFFFFFFU && eu_dis != 0xFFFFFFFFU) {
+            u32 active_eu_per_dss = 16U - xe_popcount32(eu_dis & 0xFFFFU);
+            u32 dss_en = xe_popcount32((~fuse3) & 0xFFU);
+            if (dss_en > 0 && active_eu_per_dss > 0) {
+                u32 probed_eu = active_eu_per_dss * dss_en;
+                if (probed_eu >= 8U && probed_eu <= 128U && g_xe.info.eu_count == 0) {
+                    g_xe.info.eu_count = probed_eu;
+                }
+            }
+        }
+        u32 rpstat = xe_r32(XE_REG_RPSTAT1);
+        if (rpstat != 0xFFFFFFFFU) {
+            u32 cagf = (rpstat >> 11) & 0x1FFU;
+            u32 cur_mhz = (cagf * 50U) / 3U;
+            if (cur_mhz >= 50U && cur_mhz <= 3000U) g_xe.info.gt_mhz_cur = cur_mhz;
+        }
+        u32 rpcap = xe_r32(XE_REG_RP_STATE_CAP);
+        if (rpcap != 0xFFFFFFFFU) {
+            u32 rp0 = rpcap & 0xFFU;
+            u32 max_mhz = (rp0 * 50U) / 3U;
+            if (max_mhz >= 100U && max_mhz <= 3000U) g_xe.info.gt_mhz_max = max_mhz;
+        }
+        xe_fw_gt_put();
+    }
+
+    /* Detect active UEFI GOP display pipe without disturbing transcoder/DDI/PLL */
+    u32 best_pipe = 0xFFU;
+    for (u32 p = 0; p < 4U; p++) {
+        u32 tconf = xe_r32(XE_REG_TRANSCONF(p));
+        u32 pctl = xe_r32(XE_REG_PLANE_CTL_1(p));
+        if (tconf == 0xFFFFFFFFU || pctl == 0xFFFFFFFFU) continue;
+        if (!(tconf & XE_TRANSCONF_ENABLE) || !(tconf & XE_TRANSCONF_STATE_ENABLE)) continue;
+        if (!(pctl & XE_PLANE_CTL_ENABLE)) continue;
+
+        u32 psize = xe_r32(XE_REG_PLANE_SIZE_1(p));
+        u32 pw = (psize & 0x1FFFU) + 1U;
+        u32 ph = ((psize >> 16) & 0x1FFFU) + 1U;
+        if (fb && pw == fb->width && ph == fb->height) {
+            best_pipe = p;
+            break;
+        }
+        if (best_pipe == 0xFFU) best_pipe = p;
+    }
+
+    if (best_pipe < 4U) {
+        g_xe.pipe = best_pipe;
+        g_xe.info.active_pipe = (u8)best_pipe;
+        u32 vtot = xe_r32(XE_REG_TRANS_VTOTAL(best_pipe));
+        if (vtot != 0xFFFFFFFFU) {
+            g_xe.vtotal = ((vtot >> 16) & 0x1FFFU) + 1U;
+        }
+        if (xe_wait_vblank_init(25)) {
+            g_xe.info.flags |= OLIVE_GPU_FLAG_VBLANK;
+        }
+        if (fb) {
+            xe_init_hw_flip(fb);
+        }
+        xe_init_hw_cursor();
+    }
+
+    xe_probe_backlight();
+
+    kprintf("[GPU]  %s (%04x:%04x) Pipe=%c %ux%u GGTT=%uMiB Stolen=%uMiB EU=%u FLIP=%u CUR=%u VBL=%u BLC=%u%%\n",
+            g_xe.info.name,
+            g_xe.info.vendor_id, g_xe.info.device_id,
+            g_xe.info.active_pipe < 4U ? (char)('A' + g_xe.info.active_pipe) : '-',
+            g_xe.info.width, g_xe.info.height,
+            g_xe.info.ggtt_mb, g_xe.info.stolen_mb, g_xe.info.eu_count,
+            (g_xe.info.flags & OLIVE_GPU_FLAG_HW_FLIP) ? 1U : 0U,
+            (g_xe.info.flags & OLIVE_GPU_FLAG_HW_CURSOR) ? 1U : 0U,
+            (g_xe.info.flags & OLIVE_GPU_FLAG_VBLANK) ? 1U : 0U,
+            g_xe.info.brightness_pct);
+}
+
+bool intel_xe_selftest(void) {
+    /* 1. PCI ID table lookup (Twin Lake N150 & Alder Lake-N) */
+    const XeDevEntry *n150 = xe_lookup_device(0x46D4);
+    if (!n150 || n150->eu_count != 24U) return false;
+    const XeDevEntry *n100 = xe_lookup_device(0x46D1);
+    if (!n100 || n100->eu_count != 24U) return false;
+    if (xe_lookup_device(0x1111) != NULL) return false;
+    if (!xe_is_gen12_prefix(0x46D4) || !xe_is_gen12_prefix(0xA7A0) || xe_is_gen12_prefix(0x1234)) {
+        return false;
+    }
+
+    /* 2. GGTT PTE encoder */
+    u64 pte = xe_encode_ggtt_pte(0x0000000123456000ULL | 0xFFFULL);
+    if (pte != (0x0000000123456000ULL | XE_GGTT_PAGE_PRESENT)) return false;
+
+    /* 3. MGGC0 decode (GGMS=3 -> 8 MiB table, GMS=2 -> 64 MiB stolen) */
+    u32 ggtt_mb = 0, stolen_mb = 0;
+    xe_decode_mggc0((u16)((2U << 8) | (3U << 6)), &ggtt_mb, &stolen_mb);
+    if (ggtt_mb != 8U || stolen_mb != 64U) return false;
+    xe_decode_mggc0((u16)((0xF1U << 8) | (1U << 6)), &ggtt_mb, &stolen_mb);
+    if (ggtt_mb != 2U || stolen_mb != 8U) return false;
+
+    /* 4. Linear PLANE_STRIDE alignment (64-byte chunks) */
+    u32 su = 0;
+    if (!xe_plane_stride_linear(1920U * 4U, &su) || su != 120U) return false;
+    if (xe_plane_stride_linear(1920U * 4U + 4U, &su)) return false;
+    if (xe_plane_stride_linear(0, &su)) return false;
+
+    /* 5. CUR_POS sign-magnitude encoding */
+    if (xe_encode_cur_pos(100, 200) != ((200U << 16) | 100U)) return false;
+    if (xe_encode_cur_pos(-12, -7) != (XE_CUR_POS_Y_SIGN | (7U << 16) | XE_CUR_POS_X_SIGN | 12U)) {
+        return false;
+    }
+
+    /* 6. Safe cursor DDB carve */
+    u32 np = 0, nc = 0;
+    if (!xe_calc_cursor_ddb((511U << 16) | 0U, (1U << 31) | 40U, &np, &nc)) return false;
+    if (np != (495U << 16) || nc != ((511U << 16) | 496U)) return false;
+    if (xe_calc_cursor_ddb((31U << 16) | 0U, 0, &np, &nc)) return false; /* too small */
+
+    /* 7. Backlight PWM duty math + safe [5%, 100%] clamp */
+    if (xe_calc_backlight_duty(1000U, 0U, false) != 50U) return false;
+    if (xe_calc_backlight_duty(1000U, 150U, false) != 1000U) return false;
+    if (xe_calc_backlight_duty(1000U, 75U, false) != 750U) return false;
+    if (xe_calc_backlight_duty(1000U, 75U, true) != 250U) return false;
+    if (xe_calc_backlight_pct(1000U, 250U, true) != 75U) return false;
+    if (xe_calc_backlight_pct(1000U, 600U, false) != 60U) return false;
+
+    return true;
+}
+
+void intel_xe_get_info(OliveGpuInfo *out) {
+    if (!out) return;
+    u64 flags = spin_lock_irqsave(&g_xe.lock);
+    xe_update_vblank_counter();
+    if ((g_xe.info.flags & OLIVE_GPU_FLAG_FORCEWAKE) && g_xe.mmio) {
+        u32 rpstat = xe_r32(XE_REG_RPSTAT1);
+        if (rpstat != 0xFFFFFFFFU) {
+            u32 cagf = (rpstat >> 11) & 0x1FFU;
+            u32 cur_mhz = (cagf * 50U) / 3U;
+            if (cur_mhz >= 50U && cur_mhz <= 3000U) g_xe.info.gt_mhz_cur = cur_mhz;
+        }
+    }
+    *out = g_xe.info;
+    spin_unlock_irqrestore(&g_xe.lock, flags);
+}
+
+static void sb_append(char *buf, usize *pos, usize cap, const char *s) {
+    while (*s && *pos + 1 < cap) buf[(*pos)++] = *s++;
+    if (cap) buf[*pos] = 0;
+}
+
+static void sb_u64(char *buf, usize *pos, usize cap, u64 v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    else while (v > 0) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n > 0 && *pos + 1 < cap) buf[(*pos)++] = tmp[--n];
+    if (cap) buf[*pos] = 0;
+}
+
+static void sb_hex(char *buf, usize *pos, usize cap, u64 v, int width) {
+    static const char h[] = "0123456789abcdef";
+    for (int i = width - 1; i >= 0 && *pos + 1 < cap; i--) {
+        buf[(*pos)++] = h[(v >> (i * 4)) & 0xFU];
+    }
+    if (cap) buf[*pos] = 0;
+}
+
+usize intel_xe_status_text(char *buf, usize cap) {
+    if (!buf || cap < 2) return 0;
+    OliveGpuInfo gi;
+    intel_xe_get_info(&gi);
+    usize p = 0;
+    buf[0] = 0;
+
+    sb_append(buf, &p, cap, "  Adapter:   ");
+    sb_append(buf, &p, cap, gi.name);
+    sb_append(buf, &p, cap, "\n  Driver:    ");
+    sb_append(buf, &p, cap, gi.driver);
+    sb_append(buf, &p, cap, "\n  PCI ID:    ");
+    sb_hex(buf, &p, cap, gi.vendor_id, 4);
+    sb_append(buf, &p, cap, ":");
+    sb_hex(buf, &p, cap, gi.device_id, 4);
+    sb_append(buf, &p, cap, "  (BDF ");
+    sb_hex(buf, &p, cap, gi.pci_bus, 2);
+    sb_append(buf, &p, cap, ":");
+    sb_hex(buf, &p, cap, gi.pci_dev, 2);
+    sb_append(buf, &p, cap, ".");
+    sb_u64(buf, &p, cap, gi.pci_func);
+    sb_append(buf, &p, cap, ")\n  Mode:      ");
+    sb_u64(buf, &p, cap, gi.width);
+    sb_append(buf, &p, cap, "x");
+    sb_u64(buf, &p, cap, gi.height);
+    sb_append(buf, &p, cap, " @ ");
+    sb_u64(buf, &p, cap, gi.refresh_hz);
+    sb_append(buf, &p, cap, " Hz  stride=");
+    sb_u64(buf, &p, cap, gi.stride_pixels);
+    sb_append(buf, &p, cap, " px  Pipe=");
+    if (gi.active_pipe < 4U) {
+        char pstr[2] = { (char)('A' + gi.active_pipe), 0 };
+        sb_append(buf, &p, cap, pstr);
+    } else {
+        sb_append(buf, &p, cap, "GOP");
+    }
+    sb_append(buf, &p, cap, "\n  Features:  VBlank=");
+    sb_append(buf, &p, cap, (gi.flags & OLIVE_GPU_FLAG_VBLANK) ? "HW" : "off");
+    sb_append(buf, &p, cap, "  PageFlip=");
+    sb_append(buf, &p, cap, (gi.flags & OLIVE_GPU_FLAG_HW_FLIP) ? "HW" : "SW");
+    sb_append(buf, &p, cap, "  Cursor=");
+    sb_append(buf, &p, cap, (gi.flags & OLIVE_GPU_FLAG_HW_CURSOR) ? "HW-64x64" : "SW");
+    sb_append(buf, &p, cap, "  Backlight=");
+    if (gi.flags & OLIVE_GPU_FLAG_BACKLIGHT) {
+        sb_u64(buf, &p, cap, gi.brightness_pct);
+        sb_append(buf, &p, cap, "%");
+    } else {
+        sb_append(buf, &p, cap, "n/a");
+    }
+    sb_append(buf, &p, cap, "\n  Counters:  vblanks=");
+    sb_u64(buf, &p, cap, gi.vblank_count);
+    sb_append(buf, &p, cap, "  flips=");
+    sb_u64(buf, &p, cap, gi.flip_count);
+    sb_append(buf, &p, cap, "  scanline=");
+    sb_u64(buf, &p, cap, gi.scanline);
+    sb_append(buf, &p, cap, "\n");
+
+    if (gi.flags & OLIVE_GPU_FLAG_INTEL_XE) {
+        sb_append(buf, &p, cap, "  GT/Mem:    EU=");
+        sb_u64(buf, &p, cap, gi.eu_count);
+        sb_append(buf, &p, cap, "  GT=");
+        sb_u64(buf, &p, cap, gi.gt_mhz_cur);
+        sb_append(buf, &p, cap, "/");
+        sb_u64(buf, &p, cap, gi.gt_mhz_max);
+        sb_append(buf, &p, cap, " MHz  GGTT=");
+        sb_u64(buf, &p, cap, gi.ggtt_mb);
+        sb_append(buf, &p, cap, " MiB  Stolen=");
+        sb_u64(buf, &p, cap, gi.stolen_mb);
+        sb_append(buf, &p, cap, " MiB\n  BAR0:      0x");
+        sb_hex(buf, &p, cap, gi.gttmmadr_phys, 16);
+        sb_append(buf, &p, cap, "\n  BAR2:      0x");
+        sb_hex(buf, &p, cap, gi.gmadr_phys, 16);
+        sb_append(buf, &p, cap, "\n");
+    }
+    return p;
+}
+
+i64 intel_xe_wait_vblank(void) {
+    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_VBLANK)) {
+        sched_sleep_ms(16);
+        return OLIVE_OK;
+    }
+    u32 start_frm = xe_r32(XE_REG_PIPE_FRMCOUNT(g_xe.pipe));
+    u64 t0 = timer_now_ns();
+    while (timer_now_ns() - t0 < 25000000ULL) {
+        u32 frm = xe_r32(XE_REG_PIPE_FRMCOUNT(g_xe.pipe));
+        if (frm != 0xFFFFFFFFU && frm != start_frm) {
+            u64 flags = spin_lock_irqsave(&g_xe.lock);
+            u32 delta = frm - g_xe.last_hw_frmcnt;
+            if (delta > 0 && delta < 100000U) g_xe.info.vblank_count += delta;
+            else g_xe.info.vblank_count++;
+            g_xe.last_hw_frmcnt = frm;
+            u32 dsl = xe_r32(XE_REG_PIPEDSL(g_xe.pipe));
+            if (dsl != 0xFFFFFFFFU) g_xe.info.scanline = dsl & XE_PIPEDSL_LINE_MASK;
+            spin_unlock_irqrestore(&g_xe.lock, flags);
+            return OLIVE_OK;
+        }
+        if (timer_now_ns() - t0 < 12000000ULL) sched_sleep_ms(1);
+        else cpu_pause();
+    }
+    return OLIVE_ERR_AGAIN;
+}
+
+bool intel_xe_flip_buf_pages(const u64 **out_pages, usize *out_page_count) {
+    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_HW_FLIP) || !g_xe.fb1_pages || g_xe.fb1_page_count == 0) {
+        return false;
+    }
+    if (out_pages) *out_pages = g_xe.fb1_pages;
+    if (out_page_count) *out_page_count = g_xe.fb1_page_count;
+    return true;
+}
+
+i64 intel_xe_page_flip(u32 buf_idx) {
+    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_HW_FLIP)) return OLIVE_ERR_NOTFOUND;
+    if (buf_idx > 1U) return OLIVE_ERR_INVAL;
+
+    u64 flags = spin_lock_irqsave(&g_xe.lock);
+    u32 target = (buf_idx == 0U) ? g_xe.surf0_ggtt : g_xe.surf1_ggtt;
+    u32 low_bits = g_xe.orig_surf_reg & ~XE_PLANE_SURF_ADDR_MASK;
+    xe_sfence();
+    xe_w32(XE_REG_PLANE_SURF_1(g_xe.pipe), target | low_bits);
+    (void)xe_r32(XE_REG_PLANE_SURF_1(g_xe.pipe));
+
+    u64 t0 = timer_now_ns();
+    bool flipped = false;
+    for (;;) {
+        u32 live = xe_r32(XE_REG_PLANE_SURFLIVE_1(g_xe.pipe)) & XE_PLANE_SURF_ADDR_MASK;
+        if (live == target) {
+            flipped = true;
+            break;
+        }
+        if (timer_now_ns() - t0 >= 25000000ULL) break;
+        cpu_pause();
+    }
+
+    if (!flipped) {
+        /* Fail-safe: revert immediately to GOP front buffer and disable HW flip */
+        xe_w32(XE_REG_PLANE_SURF_1(g_xe.pipe), g_xe.surf0_ggtt | low_bits);
+        (void)xe_r32(XE_REG_PLANE_SURF_1(g_xe.pipe));
+        g_xe.info.flags &= ~OLIVE_GPU_FLAG_HW_FLIP;
+        g_xe.info.active_buf = 0;
+        spin_unlock_irqrestore(&g_xe.lock, flags);
+        kprintf("[GPU]  WARNING: page-flip timeout, reverted to GOP front buffer\n");
+        return OLIVE_ERR_AGAIN;
+    }
+
+    g_xe.info.active_buf = buf_idx;
+    g_xe.info.flip_count++;
+    xe_update_vblank_counter();
+    spin_unlock_irqrestore(&g_xe.lock, flags);
+    return OLIVE_OK;
+}
+
+i64 intel_xe_cursor_set_image(const u32 argb[OLIVE_GPU_CURSOR_SZ * OLIVE_GPU_CURSOR_SZ]) {
+    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_HW_CURSOR) || !argb) return OLIVE_ERR_NOTFOUND;
+    u64 flags = spin_lock_irqsave(&g_xe.lock);
+    const u8 *src = (const u8 *)argb;
+    for (u32 i = 0; i < XE_CUR_PAGES; i++) {
+        void *dst = phys_to_virt(g_xe.cur_pages[i]);
+        memcpy(dst, src + i * PAGE_SIZE, PAGE_SIZE);
+        xe_clflush_range(dst, PAGE_SIZE);
+    }
+    xe_sfence();
+    if (g_xe.cur_enabled) {
+        xe_w32(XE_REG_CUR_CTL(g_xe.pipe), XE_CUR_MODE_64_ARGB_AX | g_xe.cur_ctl_saved);
+        xe_w32(XE_REG_CUR_POS(g_xe.pipe), xe_encode_cur_pos(g_xe.cur_x, g_xe.cur_y));
+        xe_w32(XE_REG_CUR_BASE(g_xe.pipe), g_xe.cur_ggtt);
+    }
+    spin_unlock_irqrestore(&g_xe.lock, flags);
+    return OLIVE_OK;
+}
+
+i64 intel_xe_cursor_move(i32 x, i32 y) {
+    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_HW_CURSOR)) return OLIVE_ERR_NOTFOUND;
+    u64 flags = spin_lock_irqsave(&g_xe.lock);
+    g_xe.cur_x = x;
+    g_xe.cur_y = y;
+    xe_w32(XE_REG_CUR_POS(g_xe.pipe), xe_encode_cur_pos(x, y));
+    if (g_xe.cur_enabled) {
+        xe_w32(XE_REG_CUR_BASE(g_xe.pipe), g_xe.cur_ggtt);
+    }
+    spin_unlock_irqrestore(&g_xe.lock, flags);
+    return OLIVE_OK;
+}
+
+i64 intel_xe_cursor_enable(bool enable) {
+    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_HW_CURSOR)) return OLIVE_ERR_NOTFOUND;
+    u64 flags = spin_lock_irqsave(&g_xe.lock);
+    g_xe.cur_enabled = enable;
+    if (enable) {
+        xe_w32(XE_REG_CUR_CTL(g_xe.pipe), XE_CUR_MODE_64_ARGB_AX | g_xe.cur_ctl_saved);
+        xe_w32(XE_REG_CUR_POS(g_xe.pipe), xe_encode_cur_pos(g_xe.cur_x, g_xe.cur_y));
+        xe_w32(XE_REG_CUR_BASE(g_xe.pipe), g_xe.cur_ggtt);
+    } else {
+        xe_w32(XE_REG_CUR_CTL(g_xe.pipe), 0);
+        xe_w32(XE_REG_CUR_BASE(g_xe.pipe), g_xe.cur_ggtt);
+    }
+    spin_unlock_irqrestore(&g_xe.lock, flags);
+    return OLIVE_OK;
+}
+
+i64 intel_xe_set_brightness(u32 pct) {
+    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_BACKLIGHT) || !g_xe.mmio) return OLIVE_ERR_NOTFOUND;
+    if (pct < 5U) pct = 5U;
+    if (pct > 100U) pct = 100U;
+    u64 flags = spin_lock_irqsave(&g_xe.lock);
+    u32 duty = xe_calc_backlight_duty(g_xe.blc_freq, pct, g_xe.blc_inverted);
+    xe_w32(g_xe.blc_base + XE_BLC_OFF_DUTY, duty);
+    (void)xe_r32(g_xe.blc_base + XE_BLC_OFF_DUTY);
+    g_xe.info.brightness_pct = pct;
+    spin_unlock_irqrestore(&g_xe.lock, flags);
+    return OLIVE_OK;
+}

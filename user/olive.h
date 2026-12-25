@@ -3,6 +3,7 @@
 #include <olive/syscall.h>
 #include <olive/input.h>
 #include <olive/net.h>
+#include <olive/gpu.h>
 
 static inline i64 syscall4(u64 num, u64 a0, u64 a1, u64 a2, u64 a3) {
     i64 ret;
@@ -181,6 +182,12 @@ static inline i64 sys_entropy(u8 *buf, usize len) {
 }
 static inline i64 sys_wifi_ctl(u32 sysinfo_cap, OliveWifiCtl *ctl) {
     return syscall4(SYS_WIFI_CTL, sysinfo_cap, (u64)ctl, 0, 0);
+}
+static inline i64 sys_gpu_info(u32 sysinfo_cap, OliveGpuInfo *out) {
+    return syscall4(SYS_GPU_INFO, sysinfo_cap, (u64)out, 0, 0);
+}
+static inline i64 sys_gpu_ctl(u32 sysinfo_cap, u32 op, u64 arg1, u64 arg2) {
+    return syscall4(SYS_GPU_CTL, sysinfo_cap, op, arg1, arg2);
 }
 
 static inline int u_strcmp(const char *a, const char *b) {

@@ -14,7 +14,8 @@ import time
 REQUIRED_MARKERS = [
     "[TEST] WiFi crypto (PBKDF2, PRF-384, AES-KW, AES-CCMP): PASS",
     "[TEST] rtw89 self-tests: PASS",
-    "[TEST] Kernel self-tests passed (PMM, VMM, Heap, HID, WiFiCrypto, RTW89)",
+    "[TEST] Intel Xe GPU self-tests: PASS",
+    "[TEST] Kernel self-tests passed (PMM, VMM, Heap, HID, WiFiCrypto, RTW89, IntelXe)",
     "S5=1(",
     "[SMP]  Brought up 3/3 APs (4 total cores online)",
     "[PCI]  Enumerated",
@@ -54,6 +55,8 @@ REQUIRED_MARKERS = [
     "desktop/desktop",
     "app-terminal/app-terminal",
     "200 round-trips:",
+    "Graphics & Display Engine:",
+    "Driver:",
     "SSE2/FPU PASS",
     "olive-gui-ok",
     "Shutting down...",
@@ -98,7 +101,7 @@ def main() -> int:
     sent_cmds = False
     shutdown_sent_at: float | None = None
     commands = [
-        "help", "cpus", "lspci", "lsusb", "input", "net", "ping 10.0.2.2", "caps",
+        "help", "cpus", "lspci", "gpu", "lsusb", "input", "net", "ping 10.0.2.2", "caps",
         "ls", "write NOTE.TXT hello-microkernel", "cat NOTE.TXT", "rm NOTE.TXT",
         "ps", "ipcbench", "fputest", "echo olive-gui-ok", "shutdown",
     ]

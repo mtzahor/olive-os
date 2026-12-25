@@ -110,8 +110,10 @@ typedef enum {
 #define SYS_NET_RX         85  /* (cap_sysinfo, u8 *frame, max_len, timeout_ms) -> bytes read */
 #define SYS_ENTROPY        86  /* (u8 *buf, len) -> bytes written */
 #define SYS_WIFI_CTL       87  /* (cap_sysinfo, OliveWifiCtl *ctl) -> 0 or err */
+#define SYS_GPU_INFO       88  /* (cap_sysinfo, OliveGpuInfo *out) -> 0 */
+#define SYS_GPU_CTL        89  /* (cap_sysinfo, op, arg1, arg2) -> 0 or err */
 
-#define SYS_MAX            90
+#define SYS_MAX            92
 
 /* Diagnostic snapshot kinds for SYS_DIAG_TEXT */
 #define OLIVE_DIAG_KLOG    0
@@ -123,6 +125,7 @@ typedef enum {
 #define OLIVE_DIAG_INPUT   6
 #define OLIVE_DIAG_NET       7
 #define OLIVE_DIAG_WIFI_SCAN 8
+#define OLIVE_DIAG_GPU       9
 
 /* Boot module indices */
 #define OLIVE_MOD_SHELL      0

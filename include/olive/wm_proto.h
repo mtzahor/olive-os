@@ -121,6 +121,7 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define ACT_RESTART_APP     7U
 #define ACT_SET_MONITOR_TAB 8U
 #define ACT_SET_SUBTITLE    9U
+#define ACT_SET_BRIGHTNESS  10U
 
 /* RPC ops for APP_MSG_RPC_REQ (brokered by desktop compositor to ramfs/netd) */
 #define RPC_FS_LIST    1U

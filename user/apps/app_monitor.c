@@ -2,24 +2,28 @@
 
 #define HIST_SAMPLES 32
 
-static int g_tab = 0; /* 0=Overview, 1=Processes, 2=PCIe, 3=Input/Net, 4=Caps */
+static int g_tab = 0; /* 0=Overview, 1=GPU, 2=Processes, 3=PCIe, 4=Input/Net, 5=Caps */
 static u32 g_mem_hist[HIST_SAMPLES];
 static u32 g_core_hist[4][HIST_SAMPLES];
 static u32 g_sample_idx = 0;
 static u32 g_tick_phase = 0;
 static OliveSysInfo g_si;
+static OliveGpuInfo g_gpu;
 static char g_diag_buf[4096];
 static i32  g_diag_tab = -1;
 static u64  g_diag_ts = 0;
 
 static void refresh_diag(u64 now_ns) {
     if (!g_shm->has_sysinfo) return;
-    if (g_tab == 0 || g_tab == 1) return;
+    if (g_tab == 0 || g_tab == 2) return;
     if (g_diag_tab == g_tab && (now_ns - g_diag_ts) < 900000000ULL) return;
-    u32 kind = (g_tab == 2) ? OLIVE_DIAG_PCI : (g_tab == 3 ? OLIVE_DIAG_INPUT : OLIVE_DIAG_CAPS);
+    u32 kind = OLIVE_DIAG_CAPS;
+    if (g_tab == 1) kind = OLIVE_DIAG_GPU;
+    else if (g_tab == 3) kind = OLIVE_DIAG_PCI;
+    else if (g_tab == 4) kind = OLIVE_DIAG_INPUT;
     a_memset(g_diag_buf, 0, sizeof(g_diag_buf));
     sys_diag_text(APP_CAP_SYSINFO, kind, g_diag_buf, sizeof(g_diag_buf));
-    if (g_tab == 3) {
+    if (g_tab == 4) {
         usize len = u_strlen(g_diag_buf);
         if (len + 64 < sizeof(g_diag_buf)) {
             a_append(g_diag_buf, &len, sizeof(g_diag_buf), "\nNetwork & WiFi (RTL8851BE):\n");
@@ -33,13 +37,20 @@ static void refresh_diag(u64 now_ns) {
 static void mon_init(void) {
     g_tab = 0;
     a_memset(&g_si, 0, sizeof(g_si));
-    if (g_shm->has_sysinfo) sys_sysinfo(APP_CAP_SYSINFO, &g_si);
+    a_memset(&g_gpu, 0, sizeof(g_gpu));
+    if (g_shm->has_sysinfo) {
+        sys_sysinfo(APP_CAP_SYSINFO, &g_si);
+        sys_gpu_info(APP_CAP_SYSINFO, &g_gpu);
+    }
     app_set_tick(500);
 }
 
 static void mon_tick(u64 now_ns) {
     g_tick_phase++;
-    if (g_shm->has_sysinfo) sys_sysinfo(APP_CAP_SYSINFO, &g_si);
+    if (g_shm->has_sysinfo) {
+        sys_sysinfo(APP_CAP_SYSINFO, &g_si);
+        sys_gpu_info(APP_CAP_SYSINFO, &g_gpu);
+    }
     u64 tot = g_si.total_mem_bytes ? g_si.total_mem_bytes : 1;
     u64 used = g_si.total_mem_bytes > g_si.free_mem_bytes ? g_si.total_mem_bytes - g_si.free_mem_bytes : 0;
     g_mem_hist[g_sample_idx] = (u32)((used * 100ULL) / tot);
@@ -69,14 +80,21 @@ static void draw_spark(ARect r, const u32 *samples, u32 col) {
     }
 }
 
+static void draw_badge(i32 x, i32 y, i32 w, const char *label, bool active) {
+    ARect r = { x, y, w, 24 };
+    agfx_fill_rrect(r.x, r.y, r.w, r.h, 7, active ? g_th->accent_soft : g_th->term_bg);
+    agfx_stroke_rrect(r.x, r.y, r.w, r.h, 7, active ? g_th->accent : g_th->border_subtle);
+    agfx_draw_text_center(&g_font_ui12, r, label, active ? g_th->accent : g_th->text_muted);
+}
+
 static ARect tab_r(i32 w, int i) {
-    i32 tw = (w - 32 - 24) / 5;
+    i32 tw = (w - 32 - 30) / 6;
     return (ARect){ 16 + i * (tw + 6), 12, tw, 28 };
 }
 
 static void mon_draw(i32 w, i32 h) {
-    static const char *tabs[5] = { "Overview", "Processes", "PCIe", "Input/Net", "Caps" };
-    for (int i = 0; i < 5; i++) {
+    static const char *tabs[6] = { "Overview", "GPU", "Processes", "PCIe", "Input/Net", "Caps" };
+    for (int i = 0; i < 6; i++) {
         ARect tr = tab_r(w, i);
         bool act = (g_tab == i);
         agfx_fill_rrect(tr.x, tr.y, tr.w, tr.h, 8, act ? g_th->accent : g_th->pill_bg);
@@ -126,29 +144,111 @@ static void mon_draw(i32 w, i32 h) {
         a_append(iso, &ip, sizeof(iso), "   RAMFS + NETD isolated");
         agfx_draw_text(&g_font_ui14, 28, 214, iso, g_th->ok);
 
-        /* Compositor telemetry */
-        aui_card(16, 268, w - 32, 78);
-        agfx_draw_text(&g_font_ui12, 28, 278, "DISPLAY SERVER COMPOSITOR", g_th->text_muted);
-        char perf[96]; usize pp = 0;
-        a_append(perf, &pp, sizeof(perf), "FPS: ");
+        /* Graphics & Display Engine card */
+        aui_card(16, 268, w - 32, 82);
+        agfx_draw_text(&g_font_ui12, 28, 278, "GRAPHICS & DISPLAY ENGINE", g_th->text_muted);
+        agfx_draw_text_trunc(&g_font_ui14, 28, 297, w - 56,
+                             g_gpu.name[0] ? g_gpu.name : "UEFI GOP Framebuffer",
+                             g_th->text_primary);
+        char perf[112]; usize pp = 0;
+        pp += a_fmt_u64(perf + pp, sizeof(perf) - pp, g_gpu.width);
+        a_append(perf, &pp, sizeof(perf), "x");
+        pp += a_fmt_u64(perf + pp, sizeof(perf) - pp, g_gpu.height);
+        a_append(perf, &pp, sizeof(perf), "  ");
+        a_append(perf, &pp, sizeof(perf),
+                 (g_gpu.flags & OLIVE_GPU_FLAG_HW_FLIP) ? "HW-Flip" : "GOP-WC");
+        if (g_gpu.flags & OLIVE_GPU_FLAG_HW_CURSOR) a_append(perf, &pp, sizeof(perf), "+Cur");
+        a_append(perf, &pp, sizeof(perf), "   FPS:");
         pp += a_fmt_u64(perf + pp, sizeof(perf) - pp, g_shm->wm_fps);
-        a_append(perf, &pp, sizeof(perf), "   Frame: ");
+        a_append(perf, &pp, sizeof(perf), "  ");
         pp += a_fmt_u64(perf + pp, sizeof(perf) - pp, g_shm->wm_frame_us / 1000);
-        a_append(perf, &pp, sizeof(perf), "ms   Dirty: ");
+        a_append(perf, &pp, sizeof(perf), "ms  Dirty:");
         pp += a_fmt_u64(perf + pp, sizeof(perf) - pp, g_shm->wm_dirty_pct);
         a_append(perf, &pp, sizeof(perf), "%");
-        agfx_draw_text(&g_font_mono13, 28, 302, perf, g_th->text_primary);
+        agfx_draw_text_trunc(&g_font_mono13, 28, 320, w - 56, perf, g_th->text_secondary);
 
         /* Core sparklines */
         i32 sw = (w - 32 - 18) / 4;
         for (int i = 0; i < 4; i++) {
-            draw_spark((ARect){ 16 + i * (sw + 6), 358, sw, h - 372 }, g_core_hist[i],
+            draw_spark((ARect){ 16 + i * (sw + 6), 362, sw, h - 376 }, g_core_hist[i],
                        i == 0 ? g_th->accent : (i == 1 ? g_th->info : (i == 2 ? g_th->ok : g_th->warn)));
         }
         return;
     }
 
     if (g_tab == 1) {
+        /* Dedicated GPU & Intel Xe Telemetry tab */
+        aui_card(16, 52, w - 32, 108);
+        agfx_draw_text(&g_font_ui12, 28, 62, "DISPLAY ADAPTER & ACCELERATION", g_th->text_muted);
+        agfx_draw_text_trunc(&g_font_ui15b, 28, 80, w - 56,
+                             g_gpu.name[0] ? g_gpu.name : "UEFI GOP Framebuffer",
+                             g_th->text_primary);
+        char meta[96]; usize mp = 0;
+        a_append(meta, &mp, sizeof(meta), "Driver: ");
+        a_append(meta, &mp, sizeof(meta), g_gpu.driver[0] ? g_gpu.driver : "uefi-gop");
+        a_append(meta, &mp, sizeof(meta), "   PCI ");
+        mp += a_fmt_hex(meta + mp, sizeof(meta) - mp, g_gpu.vendor_id, 4);
+        a_append(meta, &mp, sizeof(meta), ":");
+        mp += a_fmt_hex(meta + mp, sizeof(meta) - mp, g_gpu.device_id, 4);
+        a_append(meta, &mp, sizeof(meta), "   Pipe: ");
+        if (g_gpu.active_pipe < 4U) {
+            char ps[2] = { (char)('A' + g_gpu.active_pipe), 0 };
+            a_append(meta, &mp, sizeof(meta), ps);
+        } else {
+            a_append(meta, &mp, sizeof(meta), "GOP");
+        }
+        agfx_draw_text_trunc(&g_font_mono13, 28, 103, w - 56, meta, g_th->text_secondary);
+
+        i32 bw = (w - 56 - 18) / 4;
+        if (bw > 118) bw = 118;
+        draw_badge(28, 126, bw, "VBlank Sync", (g_gpu.flags & OLIVE_GPU_FLAG_VBLANK) != 0);
+        draw_badge(28 + (bw + 6), 126, bw, "HW Page Flip", (g_gpu.flags & OLIVE_GPU_FLAG_HW_FLIP) != 0);
+        draw_badge(28 + (bw + 6) * 2, 126, bw, "HW Cursor", (g_gpu.flags & OLIVE_GPU_FLAG_HW_CURSOR) != 0);
+        draw_badge(28 + (bw + 6) * 3, 126, bw, "Backlight PWM", (g_gpu.flags & OLIVE_GPU_FLAG_BACKLIGHT) != 0);
+
+        /* Counters & GT Memory row */
+        i32 cw = (w - 32 - 12) / 2;
+        aui_card(16, 170, cw, 64);
+        agfx_draw_text(&g_font_ui12, 28, 178, "VBLANKS / FLIPS", g_th->text_muted);
+        char vstr[64]; usize vp = 0;
+        vp += a_fmt_u64(vstr + vp, sizeof(vstr) - vp, g_gpu.vblank_count);
+        a_append(vstr, &vp, sizeof(vstr), " / ");
+        vp += a_fmt_u64(vstr + vp, sizeof(vstr) - vp, g_gpu.flip_count);
+        agfx_draw_text(&g_font_ui15b, 28, 198, vstr, g_th->accent);
+
+        aui_card(16 + cw + 12, 170, cw, 64);
+        agfx_draw_text(&g_font_ui12, 28 + cw + 12, 178, "GT / GGTT MEMORY", g_th->text_muted);
+        char gstr[64]; usize gp = 0;
+        if (g_gpu.flags & OLIVE_GPU_FLAG_INTEL_XE) {
+            gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_gpu.eu_count);
+            a_append(gstr, &gp, sizeof(gstr), " EU  ");
+            gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_gpu.ggtt_mb);
+            a_append(gstr, &gp, sizeof(gstr), " MiB");
+        } else {
+            gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_gpu.width);
+            a_append(gstr, &gp, sizeof(gstr), "x");
+            gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_gpu.height);
+            a_append(gstr, &gp, sizeof(gstr), " WC");
+        }
+        agfx_draw_text(&g_font_ui15b, 28 + cw + 12, 198, gstr, g_th->info);
+
+        /* Kernel diagnostic dump */
+        aui_card(16, 244, w - 32, h - 258);
+        agfx_set_clip((ARect){ 26, 252, w - 52, h - 274 });
+        i32 y = 256;
+        const char *p = g_diag_buf;
+        while (*p && y + 16 < h - 18) {
+            const char *nl = p;
+            while (*nl && *nl != '\n') nl++;
+            agfx_draw_textn(&g_font_mono13, 28, y, p, (usize)(nl - p), g_th->text_primary);
+            y += 16;
+            p = (*nl == '\n') ? nl + 1 : nl;
+        }
+        agfx_reset_clip();
+        return;
+    }
+
+    if (g_tab == 2) {
         /* Live Isolated App Processes list with Kill / Restart controls */
         agfx_draw_text(&g_font_ui12, 18, 50, "ISOLATED GUI PROCESSES  (click Kill or Restart)", g_th->text_muted);
         i32 y = 72;
@@ -179,7 +279,7 @@ static void mon_draw(i32 w, i32 h) {
         return;
     }
 
-    /* Diagnostic text tabs */
+    /* Diagnostic text tabs (PCIe, Input/Net, Caps) */
     aui_card(16, 52, w - 32, h - 66);
     agfx_set_clip((ARect){ 26, 62, w - 52, h - 86 });
     i32 y = 64;
@@ -197,10 +297,10 @@ static void mon_draw(i32 w, i32 h) {
 static void mon_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u32 btn_code, bool pressed) {
     (void)dx; (void)dy; (void)buttons; (void)btn_code;
     if (evt_type != OLIVE_EVT_MOUSE_BTN || !pressed) return;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         if (apt_in(x, y, tab_r(g_w, i))) { g_tab = i; g_diag_tab = -1; refresh_diag(sys_get_time_ns()); return; }
     }
-    if (g_tab == 1) {
+    if (g_tab == 2) {
         i32 ry = 72;
         for (int i = 0; i < APP_COUNT; i++) {
             const OliveAppSummary *as = &g_shm->apps[i];

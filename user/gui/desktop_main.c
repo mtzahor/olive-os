@@ -3,6 +3,7 @@
 #include <olive/ramfs.h>
 
 OliveSysInfo g_sysinfo;
+OliveGpuInfo g_gpu_info;
 bool g_has_ramfs = false;
 bool g_has_netd = false;
 OliveNetStatus g_net_status;
@@ -11,8 +12,10 @@ u64  g_boot_ns = 0;
 int main(void) {
     u_print("[DESKTOP] Olive GUI compositor starting...\n");
     g_memset(&g_sysinfo, 0, sizeof(g_sysinfo));
+    g_memset(&g_gpu_info, 0, sizeof(g_gpu_info));
     g_memset(&g_net_status, 0, sizeof(g_net_status));
     sys_sysinfo(INIT_CAP_SYSINFO, &g_sysinfo);
+    sys_gpu_info(INIT_CAP_SYSINFO, &g_gpu_info);
     g_boot_ns = sys_get_time_ns();
 
     OliveCapStat st;
@@ -59,6 +62,13 @@ int main(void) {
 
     gfx_init((u32 *)bb_va, wp_cur, wp_prev, wp_blur, (volatile u32 *)fb.virt_base,
              fb.width, fb.height, fb.pixels_per_scanline, fb.format);
+    if (g_gpu_info.flags & OLIVE_GPU_FLAG_HW_FLIP) {
+        u64 fb1_va = 0;
+        if (sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_MAP_FLIP_BUF, (u64)&fb1_va, 0) == OLIVE_OK &&
+            fb1_va != 0) {
+            gfx_enable_hw_flip((volatile u32 *)fb1_va);
+        }
+    }
     wm_init();
 
     if (wp_prev) {
@@ -74,6 +84,10 @@ int main(void) {
     u_print_u64(fb.width);
     u_print("x");
     u_print_u64(fb.height);
+    u_print(", gpu=");
+    u_print(g_gpu_info.driver[0] ? g_gpu_info.driver : "gop");
+    u_print(gfx_hw_flip_active() ? "+flip" : "");
+    u_print((g_gpu_info.flags & OLIVE_GPU_FLAG_HW_CURSOR) ? "+hwcur" : "");
     u_print(", ramfs=");
     u_print(g_has_ramfs ? "yes" : "no");
     u_print(", multi-proc=15)\n");

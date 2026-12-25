@@ -4,6 +4,7 @@
 #include <olive/bootinfo.h>
 #include <olive/input.h>
 #include <olive/net.h>
+#include <olive/gpu.h>
 #include <olive/syscall.h>
 #include <olive/wp_pak.h>
 #include <olive/wm_proto.h>
@@ -91,6 +92,10 @@ void gfx_blend_wallpapers(u32 *dst, const u32 *a, const u32 *b, u32 t256, usize 
 void gfx_blit_rgb565_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, const u16 *src, i32 sw, i32 sh);
 void gfx_blit_premul_surface(i32 dx, i32 dy, i32 w, i32 h, const u32 *src, i32 src_stride);
 void gfx_present(Rect dirty);
+void gfx_enable_hw_flip(volatile u32 *fb1_hw);
+bool gfx_hw_flip_active(void);
+void gfx_present_frame(Rect dirty);
+void gfx_build_hw_cursor_64(u32 out_argb[OLIVE_GPU_CURSOR_SZ * OLIVE_GPU_CURSOR_SZ]);
 
 void gfx_blend_px(i32 x, i32 y, u32 col, u8 alpha);
 void gfx_fill_rect(i32 x, i32 y, i32 w, i32 h, u32 argb);
@@ -175,6 +180,7 @@ void wm_get_perf_stats(WmPerfStats *out);
 void wm_show_toast(const char *msg);
 void wm_open_power_menu(bool open);
 void wm_open_theme_menu(bool open);
+void wm_set_brightness(u32 pct);
 void wm_toggle_launcher(void);
 void wm_set_subtitle(AppId id, const char *sub);
 void wm_on_app_crashed(AppId id, const OliveProcStatus *pst);
@@ -209,6 +215,7 @@ const char *wm_fault_name(u32 vec);
 
 /* Shared system state */
 extern OliveSysInfo g_sysinfo;
+extern OliveGpuInfo g_gpu_info;
 extern bool g_has_ramfs;
 extern bool g_has_netd;
 extern OliveNetStatus g_net_status;

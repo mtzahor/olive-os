@@ -13,6 +13,7 @@
 #include "acpi/acpi.h"
 #include "acpi/apic.h"
 #include "pci/pci.h"
+#include "gpu/intel_xe.h"
 #include "input/kbd.h"
 #include "input/hid_parse.h"
 #include "input/pointer.h"
@@ -83,7 +84,11 @@ static void kernel_selftest(void) {
     kassert(rtw89_selftest());
     kprintf("[TEST] rtw89 self-tests: PASS\n");
 
-    kprintf("[TEST] Kernel self-tests passed (PMM, VMM, Heap, HID, WiFiCrypto, RTW89)\n");
+    /* Intel Xe-LP / Display 13 register & GGTT self-test */
+    kassert(intel_xe_selftest());
+    kprintf("[TEST] Intel Xe GPU self-tests: PASS\n");
+
+    kprintf("[TEST] Kernel self-tests passed (PMM, VMM, Heap, HID, WiFiCrypto, RTW89, IntelXe)\n");
 }
 
 static void format_uptime(u64 secs, char *buf, usize cap) {
@@ -255,6 +260,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
 
     pci_set_fb_range(bi->fb.phys_base, bi->fb.size_bytes);
     pci_init();
+    intel_xe_init(&bi->fb);
     net_hw_init(bi->rtw_fw_phys_base, bi->rtw_fw_size);
     kbd_init();
     input_init(bi->fb.width, bi->fb.height);

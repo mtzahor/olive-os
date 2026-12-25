@@ -1,6 +1,7 @@
 #include <olive/syscall.h>
 #include <olive/input.h>
 #include <olive/net.h>
+#include <olive/gpu.h>
 #include "cap/cap.h"
 #include "cap/ipc.h"
 #include "cap/irq.h"
@@ -19,6 +20,7 @@
 #include "input/kbd.h"
 #include "input/pointer.h"
 #include "pci/pci.h"
+#include "gpu/intel_xe.h"
 #include "usb/xhci.h"
 #include "net/rtw89.h"
 #include "net/rtw89_probe.h"
@@ -641,6 +643,7 @@ i64 syscall_dispatch(SyscallFrame *f) {
         case OLIVE_DIAG_INPUT: n = input_status_text(tmp, (usize)a3); break;
         case OLIVE_DIAG_NET:       n = net_hw_status_text(tmp, (usize)a3); break;
         case OLIVE_DIAG_WIFI_SCAN: n = rtw89_wifi_scan_text(tmp, (usize)a3); break;
+        case OLIVE_DIAG_GPU:       n = intel_xe_status_text(tmp, (usize)a3); break;
         default:
             kfree(tmp);
             return OLIVE_ERR_INVAL;
@@ -850,6 +853,82 @@ i64 syscall_dispatch(SyscallFrame *f) {
         memset(ctl.pass, 0, sizeof(ctl.pass));
         if (!copy_to_user(proc, a1, &ctl, sizeof(ctl))) return OLIVE_ERR_FAULT;
         return ret;
+    }
+
+    case SYS_GPU_INFO: {
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        if (rc != OLIVE_OK) return rc;
+        OliveGpuInfo gi;
+        intel_xe_get_info(&gi);
+        if (!copy_to_user(proc, a1, &gi, sizeof(gi))) return OLIVE_ERR_FAULT;
+        return OLIVE_OK;
+    }
+
+    case SYS_GPU_CTL: {
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        if (rc != OLIVE_OK) return rc;
+        switch ((u32)a1) {
+        case OLIVE_GPU_OP_WAIT_VBLANK:
+            return intel_xe_wait_vblank();
+
+        case OLIVE_GPU_OP_MAP_FLIP_BUF: {
+            const u64 *pages = NULL;
+            usize page_count = 0;
+            if (!intel_xe_flip_buf_pages(&pages, &page_count)) return OLIVE_ERR_NOTFOUND;
+            usize map_size = page_count * PAGE_SIZE;
+            u64 flags = spin_lock_irqsave(&proc->lock);
+            u64 va = proc->next_mmap_va;
+            if (va + map_size > 0x00007FFF00000000ULL) {
+                spin_unlock_irqrestore(&proc->lock, flags);
+                return OLIVE_ERR_NOMEM;
+            }
+            proc->next_mmap_va += map_size + PAGE_SIZE;
+            u64 pte_flags = PTE_USER | PTE_RW | PTE_PAT4K | PTE_NX; /* NOT PTE_OWNED */
+            for (usize i = 0; i < page_count; i++) {
+                if (!vmm_map_page(proc->pml4_phys, va + i * PAGE_SIZE, pages[i], pte_flags)) {
+                    for (usize j = 0; j < i; j++) vmm_unmap_page(proc->pml4_phys, va + j * PAGE_SIZE);
+                    spin_unlock_irqrestore(&proc->lock, flags);
+                    return OLIVE_ERR_NOMEM;
+                }
+            }
+            spin_unlock_irqrestore(&proc->lock, flags);
+            if (!copy_to_user(proc, a2, &va, sizeof(va))) return OLIVE_ERR_FAULT;
+            return OLIVE_OK;
+        }
+
+        case OLIVE_GPU_OP_FLIP:
+            return intel_xe_page_flip((u32)a2);
+
+        case OLIVE_GPU_OP_CURSOR_IMG: {
+            usize bytes = OLIVE_GPU_CURSOR_SZ * OLIVE_GPU_CURSOR_SZ * sizeof(u32);
+            u32 *tmp = (u32 *)kmalloc(bytes);
+            if (!tmp) return OLIVE_ERR_NOMEM;
+            if (!copy_from_user(proc, tmp, a2, bytes)) {
+                kfree(tmp);
+                return OLIVE_ERR_FAULT;
+            }
+            i64 r = intel_xe_cursor_set_image(tmp);
+            kfree(tmp);
+            return r;
+        }
+
+        case OLIVE_GPU_OP_CURSOR_POS: {
+            i32 cx = (i32)(u32)(a2 & 0xFFFFFFFFULL);
+            i32 cy = (i32)(u32)(a2 >> 32);
+            return intel_xe_cursor_move(cx, cy);
+        }
+
+        case OLIVE_GPU_OP_CURSOR_ENABLE:
+            return intel_xe_cursor_enable(a2 != 0);
+
+        case OLIVE_GPU_OP_SET_BRIGHTNESS:
+            return intel_xe_set_brightness((u32)a2);
+
+        default:
+            return OLIVE_ERR_INVAL;
+        }
     }
 
     case SYS_POWEROFF: {

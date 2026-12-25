@@ -104,6 +104,7 @@ KERNEL_C_SRCS := \
 	kernel/acpi/acpi.c \
 	kernel/acpi/apic.c \
 	kernel/pci/pci.c \
+	kernel/gpu/intel_xe.c \
 	kernel/input/kbd.c \
 	kernel/input/hid_parse.c \
 	kernel/input/pointer.c \
@@ -241,15 +242,15 @@ $(KERNEL_OUT): $(KERNEL_OBJS) kernel/linker.ld
 	@mkdir -p $(dir $@)
 	$(LD) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS)
 
-$(BUILD)/user/shell.o: user/shell.c user/olive.h include/olive/syscall.h include/olive/types.h
+$(BUILD)/user/shell.o: user/shell.c user/olive.h include/olive/syscall.h include/olive/gpu.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -c $< -o $@
 
-$(BUILD)/user/gui/%.o: user/gui/%.c user/gui/gui.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/types.h
+$(BUILD)/user/gui/%.o: user/gui/%.c user/gui/gui.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(GUI_CFLAGS) -c $< -o $@
 
-$(BUILD)/user/apps/%.o: user/apps/%.c user/apps/app_sdk.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/types.h
+$(BUILD)/user/apps/%.o: user/apps/%.c user/apps/app_sdk.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(APPS_CFLAGS) -c $< -o $@
 

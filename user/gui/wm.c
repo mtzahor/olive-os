@@ -46,6 +46,7 @@ static i32    g_cur_y = 400;
 static i32    g_drawn_cur_x = -100;
 static i32    g_drawn_cur_y = -100;
 static bool   g_cur_saved = false;
+static bool   g_hw_cursor_active = false;
 static u32    g_cur_under[CUR_SAVE_SZ * CUR_SAVE_SZ];
 static u32    g_cur_btns = 0;
 static u64    g_evt_moves = 0;
@@ -200,7 +201,10 @@ static Rect menubar_net_pill_rect(void) {
     return (Rect){ ix - 140, 4, 132, 22 };
 }
 static Rect power_menu_rect(void) { return (Rect){ (i32)g_fb_w - 180, MENUBAR_H + 6, 170, 12 + 2 * 36 }; }
-static Rect theme_menu_rect(void) { return (Rect){ (i32)g_fb_w - 252, MENUBAR_H + 6, 212, 12 + (THEME_COUNT + 1) * 34 }; }
+static Rect theme_menu_rect(void) {
+    i32 extra = (g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT) ? 44 : 0;
+    return (Rect){ (i32)g_fb_w - 252, MENUBAR_H + 6, 212, 12 + (THEME_COUNT + 1) * 34 + extra };
+}
 static Rect ctx_menu_rect(void)   { return (Rect){ g_ctx_x, g_ctx_y, 228, 12 + 6 * 32 }; }
 static Rect launcher_rect(void) {
     i32 w = g_fb_w >= 860 ? 760 : (i32)g_fb_w - 48;
@@ -249,6 +253,22 @@ void wm_open_power_menu(bool open) {
 void wm_open_theme_menu(bool open) {
     g_theme_menu = open;
     if (open) { g_power_menu = false; g_ctx_menu = false; g_launcher_open = false; }
+    g_dirty_all = true;
+}
+void wm_set_brightness(u32 pct) {
+    if (pct < 5U) pct = 5U;
+    if (pct > 100U) pct = 100U;
+    if (g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT) {
+        if (sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_SET_BRIGHTNESS, pct, 0) == OLIVE_OK) {
+            g_gpu_info.brightness_pct = pct;
+            char msg[32];
+            usize p = 0;
+            g_append(msg, &p, sizeof(msg), "Brightness: ");
+            p += g_fmt_u64(msg + p, sizeof(msg) - p, pct);
+            g_append(msg, &p, sizeof(msg), "%");
+            wm_show_toast(msg);
+        }
+    }
     g_dirty_all = true;
 }
 void wm_toggle_launcher(void) {
@@ -360,8 +380,14 @@ void wm_set_theme(ThemeId id) {
 
 void wm_play_bootsplash(void) {
     if (g_wp_prev) {
+        if (g_hw_cursor_active) {
+            sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_CURSOR_ENABLE, 0, 0);
+        }
         g_cur_saved = false;
         bootsplash_play(false);
+        if (g_hw_cursor_active) {
+            sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_CURSOR_ENABLE, 1, 0);
+        }
         g_dirty_all = true;
     }
 }
@@ -540,6 +566,17 @@ void wm_init(void) {
     for (int i = 0; i < MAX_DOCK_SLOTS; i++) s_dock_scale[i] = 1.0f;
     g_focused = APP_TERMINAL;
     g_dirty_all = true;
+
+    if (g_gpu_info.flags & OLIVE_GPU_FLAG_HW_CURSOR) {
+        static u32 s_hw_cursor[OLIVE_GPU_CURSOR_SZ * OLIVE_GPU_CURSOR_SZ];
+        gfx_build_hw_cursor_64(s_hw_cursor);
+        u64 pos = ((u64)(u32)g_cur_y << 32) | (u32)g_cur_x;
+        if (sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_CURSOR_IMG, (u64)s_hw_cursor, 0) == OLIVE_OK &&
+            sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_CURSOR_POS, pos, 0) == OLIVE_OK &&
+            sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_CURSOR_ENABLE, 1, 0) == OLIVE_OK) {
+            g_hw_cursor_active = true;
+        }
+    }
 
     host_init();
     host_spawn(APP_TERMINAL, g_wins[APP_TERMINAL].rect.w - 2,
@@ -814,7 +851,24 @@ void wm_handle_event(const OliveInputEvent *ev) {
         if (g_theme_menu) {
             Rect tr = theme_menu_rect();
             if (pt_in_rect(ev->x, ev->y, tr)) {
-                int idx = (ev->y - tr.y - 6) / 34;
+                int rel_y = ev->y - tr.y - 6;
+                int bl_top = (THEME_COUNT + 1) * 34;
+                if ((g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT) && rel_y >= bl_top) {
+                    i32 rx = ev->x - (tr.x + 10);
+                    i32 bar_x = 34, bar_w = tr.w - 110;
+                    if (rx < bar_x) {
+                        u32 cur = g_gpu_info.brightness_pct > 15U ? g_gpu_info.brightness_pct - 10U : 5U;
+                        wm_set_brightness(cur);
+                    } else if (rx >= bar_x && rx <= bar_x + bar_w) {
+                        u32 pct = 5U + (u32)(((rx - bar_x) * 95) / (bar_w > 0 ? bar_w : 1));
+                        wm_set_brightness(pct);
+                    } else {
+                        u32 cur = g_gpu_info.brightness_pct < 90U ? g_gpu_info.brightness_pct + 10U : 100U;
+                        wm_set_brightness(cur);
+                    }
+                    return;
+                }
+                int idx = rel_y / 34;
                 g_theme_menu = false;
                 if (idx >= 0 && idx < THEME_COUNT) wm_set_theme((ThemeId)idx);
                 else if (idx == THEME_COUNT) wm_open_app(APP_APPEARANCE);
@@ -962,6 +1016,16 @@ void wm_handle_event(const OliveInputEvent *ev) {
             if (ev->code == '0') { wm_open_app(APP_CRASHLAB); return; }
             if (ev->code == 't' || ev->code == 'T') { wm_set_theme((ThemeId)((g_theme_id + 1) % THEME_COUNT)); return; }
             if (ev->code == 'p' || ev->code == 'P') { wm_open_power_menu(!g_power_menu); return; }
+            if (ev->code == '-' && (g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT)) {
+                u32 cur = g_gpu_info.brightness_pct > 15U ? g_gpu_info.brightness_pct - 10U : 5U;
+                wm_set_brightness(cur);
+                return;
+            }
+            if ((ev->code == '=' || ev->code == '+') && (g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT)) {
+                u32 cur = g_gpu_info.brightness_pct < 90U ? g_gpu_info.brightness_pct + 10U : 100U;
+                wm_set_brightness(cur);
+                return;
+            }
         }
         if (ev->code == OLIVE_KEY_ESC && (g_power_menu || g_theme_menu || g_ctx_menu || g_launcher_open)) {
             g_power_menu = g_theme_menu = g_ctx_menu = g_launcher_open = false;
@@ -1493,6 +1557,28 @@ static void draw_menus(void) {
         if (g_hover_menu_idx == THEME_COUNT) gfx_fill_rrect(ar.x, ar.y, ar.w, ar.h, 7, g_th->sel_bg);
         gfx_draw_text(&g_font_ui14, ar.x + 12, ar.y + (ar.h - g_font_ui14.line_height) / 2,
                       "Wallpapers & Studio...", g_hover_menu_idx == THEME_COUNT ? g_th->accent_text : g_th->accent);
+        if (g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT) {
+            i32 by = r.y + 6 + (THEME_COUNT + 1) * 34 + 6;
+            gfx_hline(r.x + 12, by - 4, r.w - 24, g_th->border_subtle);
+            Rect mbtn = { r.x + 10, by + 4, 24, 24 };
+            Rect pbtn = { r.x + r.w - 72, by + 4, 24, 24 };
+            gfx_fill_rrect(mbtn.x, mbtn.y, mbtn.w, mbtn.h, 6, g_th->pill_bg);
+            gfx_fill_rrect(pbtn.x, pbtn.y, pbtn.w, pbtn.h, 6, g_th->pill_bg);
+            gfx_draw_text_center(&g_font_ui14, mbtn, "-", g_th->text_primary);
+            gfx_draw_text_center(&g_font_ui14, pbtn, "+", g_th->text_primary);
+            i32 bx = r.x + 42, bw = r.w - 122;
+            gfx_fill_rrect(bx, by + 13, bw, 6, 3, g_th->term_bg);
+            u32 pct = g_gpu_info.brightness_pct;
+            if (pct < 5U) pct = 5U;
+            if (pct > 100U) pct = 100U;
+            i32 fw = (bw * (i32)pct) / 100;
+            if (fw > 0) gfx_fill_rrect(bx, by + 13, fw, 6, 3, g_th->accent);
+            char ps[12];
+            usize pp = 0;
+            pp += g_fmt_u64(ps + pp, sizeof(ps) - pp, pct);
+            g_append(ps, &pp, sizeof(ps), "%");
+            gfx_draw_text(&g_font_ui12, r.x + r.w - 42, by + 8, ps, g_th->text_secondary);
+        }
     }
     if (g_ctx_menu) {
         Rect r = ctx_menu_rect();
@@ -1549,6 +1635,18 @@ void wm_render(void) {
 
     u64 t0 = sys_get_time_ns();
     if (!full_scene && !partial_scene && g_dirty_cursor_only) {
+        if (g_hw_cursor_active) {
+            u64 pos = ((u64)(u32)g_cur_y << 32) | (u32)g_cur_x;
+            sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_CURSOR_POS, pos, 0);
+            g_drawn_cur_x = g_cur_x;
+            g_drawn_cur_y = g_cur_y;
+            g_dirty_cursor_only = false;
+            g_perf.cursor_frames++;
+            g_perf.frame_time_us = (u32)((sys_get_time_ns() - t0) / 1000ULL);
+            g_perf.dirty_pct = 0;
+            g_perf_frames_sec++;
+            return;
+        }
         Rect old_r = { g_drawn_cur_x - 2, g_drawn_cur_y - 2, CUR_SAVE_SZ + 2, CUR_SAVE_SZ + 2 };
         Rect new_r = { g_cur_x - 2, g_cur_y - 2, CUR_SAVE_SZ + 2, CUR_SAVE_SZ + 2 };
         restore_cursor_under();
@@ -1578,7 +1676,9 @@ void wm_render(void) {
     Rect new_c = { g_cur_x - 2, g_cur_y - 2, CUR_SAVE_SZ + 2, CUR_SAVE_SZ + 2 };
     bool had_cur = g_cur_saved;
     bool cur_moved = (g_cur_x != g_drawn_cur_x || g_cur_y != g_drawn_cur_y);
-    restore_cursor_under();
+    if (!g_hw_cursor_active) {
+        restore_cursor_under();
+    }
 
     gfx_set_clip(clip);
     gfx_blit_wallpaper(clip);
@@ -1622,13 +1722,31 @@ void wm_render(void) {
     }
 
     gfx_reset_clip();
-    save_cursor_under(g_cur_x, g_cur_y);
-    gfx_draw_cursor(g_cur_x, g_cur_y, g_th->accent);
-
-    gfx_present(clip);
-    if (!full_scene) {
-        if (had_cur && cur_moved) gfx_present(old_c);
-        if (cur_moved || rect_intersect(new_c, clip).w > 0) gfx_present(new_c);
+    if (g_hw_cursor_active) {
+        gfx_present_frame(clip);
+        if (cur_moved) {
+            u64 pos = ((u64)(u32)g_cur_y << 32) | (u32)g_cur_x;
+            sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_CURSOR_POS, pos, 0);
+            g_drawn_cur_x = g_cur_x;
+            g_drawn_cur_y = g_cur_y;
+        }
+    } else {
+        save_cursor_under(g_cur_x, g_cur_y);
+        gfx_draw_cursor(g_cur_x, g_cur_y, g_th->accent);
+        if (gfx_hw_flip_active()) {
+            Rect flip_r = full_scene ? full : clip;
+            if (!full_scene) {
+                if (had_cur && cur_moved) flip_r = rect_union(flip_r, old_c);
+                if (cur_moved || rect_intersect(new_c, clip).w > 0) flip_r = rect_union(flip_r, new_c);
+            }
+            gfx_present_frame(flip_r);
+        } else {
+            gfx_present(clip);
+            if (!full_scene) {
+                if (had_cur && cur_moved) gfx_present(old_c);
+                if (cur_moved || rect_intersect(new_c, clip).w > 0) gfx_present(new_c);
+            }
+        }
     }
 
     u64 dt_us = (sys_get_time_ns() - t0) / 1000ULL;

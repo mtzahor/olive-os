@@ -785,6 +785,9 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
     case ACT_SET_SUBTITLE:
         wm_set_subtitle(id, act->text);
         break;
+    case ACT_SET_BRIGHTNESS:
+        wm_set_brightness((u32)act->val);
+        break;
     default:
         break;
     }

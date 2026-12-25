@@ -268,6 +268,53 @@ static void cmd_fputest(void) {
     term_println_c(chk == 9539 ? "  SSE2/FPU PASS (pi*e+1 = 9.5397)" : "  SSE2/FPU FAIL", chk == 9539 ? 1 : 5);
 }
 
+static void cmd_brightness(const char *arg) {
+    if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
+    OliveGpuInfo gi;
+    a_memset(&gi, 0, sizeof(gi));
+    if (sys_gpu_info(APP_CAP_SYSINFO, &gi) != OLIVE_OK) {
+        term_println_c("  gpu info unavailable", 5);
+        return;
+    }
+    if (!(gi.flags & OLIVE_GPU_FLAG_BACKLIGHT)) {
+        term_println_c("  hardware backlight PWM not detected", 4);
+        return;
+    }
+    const char *s = skip_ws(arg);
+    if (!*s) {
+        char line[48];
+        usize p = 0;
+        a_append(line, &p, sizeof(line), "  brightness: ");
+        p += a_fmt_u64(line + p, sizeof(line) - p, gi.brightness_pct);
+        a_append(line, &p, sizeof(line), "%");
+        term_println_c(line, 1);
+        return;
+    }
+    u32 val = 0;
+    bool any = false;
+    while (*s >= '0' && *s <= '9') {
+        val = val * 10U + (u32)(*s - '0');
+        any = true;
+        s++;
+    }
+    if (!any || val < 5U || val > 100U) {
+        term_println_c("  usage: brightness <5..100>", 4);
+        return;
+    }
+    i64 rc = sys_gpu_ctl(APP_CAP_SYSINFO, OLIVE_GPU_OP_SET_BRIGHTNESS, val, 0);
+    if (rc == OLIVE_OK) {
+        app_send_action(ACT_SET_BRIGHTNESS, (i32)val, NULL);
+        char line[48];
+        usize p = 0;
+        a_append(line, &p, sizeof(line), "  brightness set to ");
+        p += a_fmt_u64(line + p, sizeof(line) - p, val);
+        a_append(line, &p, sizeof(line), "%");
+        term_println_c(line, 1);
+    } else {
+        term_println_c("  failed to set brightness", 5);
+    }
+}
+
 static int find_app_id(const char *s) {
     static const char *names[APP_COUNT] = {
         "terminal","monitor","files","notes","calc","browser","appearance",
@@ -298,7 +345,7 @@ static void exec_cmd(const char *raw) {
 
     if (u_strcmp(cmd, "help") == 0) {
         term_println_c("Core:     help  uname  sysinfo  uptime  mem  cpus  ps  caps  apps", 0);
-        term_println_c("Hardware: lspci  lsusb  input  klog  ipcbench  fputest", 0);
+        term_println_c("Hardware: lspci  lsusb  gpu  brightness  input  klog  ipcbench  fputest", 0);
         term_println_c("RAMFS:    ls  cat <f>  write <f> <txt>  rm <f>", 0);
         term_println_c("Apps:     open <name>  kill <name>  crash [pf|div0|ud]", 0);
         term_println_c("Desktop:  theme <0-3>  wallpaper <0-8>  bootsplash  fps  clear", 0);
@@ -338,6 +385,8 @@ static void exec_cmd(const char *raw) {
         term_println_c(b, 0);
     } else if (u_strcmp(cmd, "cpus") == 0) print_diag(OLIVE_DIAG_CPUS, "CPU Cores:");
     else if (u_strcmp(cmd, "lspci") == 0) print_diag(OLIVE_DIAG_PCI, "PCIe Devices:");
+    else if (u_strcmp(cmd, "gpu") == 0) print_diag(OLIVE_DIAG_GPU, "Graphics & Display Engine:");
+    else if (starts_with(cmd, "brightness")) cmd_brightness(cmd + 10);
     else if (u_strcmp(cmd, "lsusb") == 0 || u_strcmp(cmd, "usb") == 0) print_diag(OLIVE_DIAG_USB, "USB xHCI:");
     else if (u_strcmp(cmd, "input") == 0) print_diag(OLIVE_DIAG_INPUT, "Input & Touchpad:");
     else if (u_strcmp(cmd, "ps") == 0) print_diag(OLIVE_DIAG_PROCS, "Threads:");
