@@ -23,6 +23,7 @@ QEMU ?= qemu-system-x86_64
 OVMF_CODE ?= $(shell for p in \
 	/opt/homebrew/share/qemu/edk2-x86_64-code.fd \
 	/usr/local/share/qemu/edk2-x86_64-code.fd \
+	/usr/share/OVMF/OVMF_CODE_4M.fd \
 	/usr/share/OVMF/OVMF_CODE.fd \
 	/usr/share/edk2/x64/OVMF_CODE.fd; do \
 	[ -f "$$p" ] && echo "$$p" && break; done)
@@ -54,7 +55,8 @@ EFI_LDFLAGS := \
 	/entry:efi_main \
 	/nodefaultlib \
 	/dll \
-	/machine:x64
+	/machine:x64 \
+	/Brepro
 
 # Base x86_64 flags compatible with Intel N150 (Gracemont E-cores, no AVX-512)
 KERNEL_CFLAGS := \
@@ -229,7 +231,7 @@ QEMU_FLAGS := \
 	-drive format=raw,file=$(IMAGE_OUT) \
 	-no-reboot
 
-.PHONY: all clean run run-headless test shots info fetch-fw
+.PHONY: all clean run run-headless test shots info fetch-fw fuzz fault-test security-audit
 
 all: $(IMAGE_OUT)
 
@@ -344,6 +346,16 @@ test: $(IMAGE_OUT)
 shots: all
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
 	python3 tools/screenshot_qemu.py --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
+
+fuzz:
+	python3 tools/run_fuzz.py --target $(or $(TARGET),all) --duration $(or $(DURATION),10)
+
+fault-test: $(IMAGE_OUT)
+	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
+	python3 tools/fault_inject_qemu.py --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
+
+security-audit: $(IMAGE_OUT)
+	python3 tools/security_audit.py --sarif $(BUILD)/security-audit.sarif
 
 clean:
 	rm -rf $(BUILD)

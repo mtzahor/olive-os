@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Static, binary, and policy security auditor for Olive OS (with SARIF 2.1.0 output)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+ELFS = [
+    "build/kernel.elf",
+    "build/init.elf",
+    "build/shell.elf",
+    "build/ramfs.elf",
+    "build/desktop.elf",
+    "build/apps.elf",
+    "build/netd.elf",
+]
+
+ANALYZER_TARGETS = [
+    ("kernel/proc/elf_load.c", ["-Iinclude", "-Ikernel"]),
+    ("kernel/cap/cap.c", ["-Iinclude", "-Ikernel"]),
+    ("kernel/storage/fat32.c", ["-Iinclude", "-Ikernel"]),
+    ("kernel/input/hid_parse.c", ["-Iinclude", "-Ikernel"]),
+    ("user/netd/http.c", ["-Iinclude", "-Iuser", "-Iuser/netd"]),
+]
+
+PT_LOAD = 1
+PT_GNU_STACK = 0x6474E551
+PF_X = 0x1
+PF_W = 0x2
+
+
+def find_tool(candidates: list[str]) -> str | None:
+    for c in candidates:
+        if c.startswith("/") and Path(c).is_file():
+            return c
+        w = shutil.which(c)
+        if w:
+            return w
+    return None
+
+
+def check_elf_wx_nx(findings: list[dict]) -> int:
+    checked = 0
+    for rel in ELFS:
+        p = ROOT / rel
+        if not p.is_file():
+            findings.append({
+                "ruleId": "OLIVE-SEC-ELF-MISSING",
+                "level": "warning",
+                "message": f"ELF binary not built: {rel}",
+                "file": rel,
+                "line": 1,
+            })
+            continue
+        data = p.read_bytes()
+        if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2:
+            findings.append({
+                "ruleId": "OLIVE-SEC-ELF-INVALID",
+                "level": "error",
+                "message": f"Invalid ELF64 header: {rel}",
+                "file": rel,
+                "line": 1,
+            })
+            continue
+        e_phoff = struct.unpack_from("<Q", data, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            if off + 56 > len(data):
+                break
+            p_type, p_flags = struct.unpack_from("<II", data, off)
+            if p_type == PT_LOAD and (p_flags & (PF_W | PF_X)) == (PF_W | PF_X):
+                findings.append({
+                    "ruleId": "OLIVE-SEC-WX",
+                    "level": "error",
+                    "message": f"W+X PT_LOAD segment #{i} in {rel} (p_flags=0x{p_flags:x})",
+                    "file": rel,
+                    "line": 1,
+                })
+            if p_type == PT_GNU_STACK and (p_flags & PF_X):
+                findings.append({
+                    "ruleId": "OLIVE-SEC-EXEC-STACK",
+                    "level": "error",
+                    "message": f"Executable PT_GNU_STACK in {rel}",
+                    "file": rel,
+                    "line": 1,
+                })
+        checked += 1
+    return checked
+
+
+def check_ring0_no_fpu_sse(findings: list[dict]) -> bool:
+    objdump = find_tool([
+        "/opt/homebrew/opt/llvm/bin/llvm-objdump",
+        "/usr/local/opt/llvm/bin/llvm-objdump",
+        "llvm-objdump-20",
+        "llvm-objdump-19",
+        "llvm-objdump-18",
+        "llvm-objdump",
+        "objdump",
+    ])
+    kp = ROOT / "build/kernel.elf"
+    if not objdump or not kp.is_file():
+        return False
+    r = subprocess.run([objdump, "-d", "-j", ".text", str(kp)], capture_output=True, text=True)
+    if r.returncode != 0:
+        return False
+    bad_re = re.compile(r"\b(xmm|ymm|zmm)\d+\b|\bmovaps\b|\bmovups\b|\bfld\b|\bfst\b")
+    hits = []
+    for line in r.stdout.splitlines():
+        if bad_re.search(line):
+            hits.append(line.strip())
+            if len(hits) >= 5:
+                break
+    for h in hits:
+        findings.append({
+            "ruleId": "OLIVE-SEC-RING0-FPU",
+            "level": "error",
+            "message": f"Forbidden FPU/SSE instruction in Ring 0 kernel.elf: {h}",
+            "file": "build/kernel.elf",
+            "line": 1,
+        })
+    return True
+
+
+def check_storage_readonly(findings: list[dict]) -> None:
+    sdir = ROOT / "kernel/storage"
+    bad_re = re.compile(r"\b(NVME_CMD_WRITE|UPIU_CMD_WRITE|SCSI_WRITE_10|SCSI_WRITE_16)\b|0x2A\b|0x8A\b")
+    for p in sorted(sdir.glob("*.[ch]")):
+        for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("/*") or stripped.startswith("*") or stripped.startswith("//"):
+                continue
+            if bad_re.search(line):
+                findings.append({
+                    "ruleId": "OLIVE-SEC-STOR-WRITE",
+                    "level": "error",
+                    "message": f"Potential storage write opcode in read-only storage stack: {stripped}",
+                    "file": str(p.relative_to(ROOT)),
+                    "line": lineno,
+                })
+
+
+def check_unsafe_c_apis(findings: list[dict]) -> None:
+    bad_re = re.compile(r"\b(gets|strcpy|strcat|sprintf)\s*\(")
+    for sub in ("boot", "kernel", "user"):
+        for p in sorted((ROOT / sub).rglob("*.[ch]")):
+            for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                if re.search(r"\b(a_strcpy|u_strcpy|n_strcpy_lim|strcpy_s)\s*\(", line):
+                    continue
+                if bad_re.search(line):
+                    # Ignore function declarations/comments
+                    stripped = line.strip()
+                    if stripped.startswith("/*") or stripped.startswith("*") or stripped.startswith("//"):
+                        continue
+                    findings.append({
+                        "ruleId": "OLIVE-SEC-UNSAFE-API",
+                        "level": "error",
+                        "message": f"Unsafe C API call: {stripped}",
+                        "file": str(p.relative_to(ROOT)),
+                        "line": lineno,
+                    })
+
+
+def check_firmware_not_tracked(findings: list[dict]) -> None:
+    r = subprocess.run(["git", "ls-files", "firmware/"], cwd=ROOT, capture_output=True, text=True)
+    if r.returncode == 0 and r.stdout.strip():
+        findings.append({
+            "ruleId": "OLIVE-SEC-FW-TRACKED",
+            "level": "error",
+            "message": f"Proprietary firmware tracked in git: {r.stdout.strip()}",
+            "file": "firmware/",
+            "line": 1,
+        })
+
+
+def check_rolling_release_policy(findings: list[dict]) -> None:
+    ver_re = re.compile(r"\bOlive\s+OS\s+v?\d+\.\d+|\bOLIVE_VERSION\b", re.IGNORECASE)
+    for rel in ("README.md", "include/olive/bootinfo.h", "user/shell.c", "user/apps/app_terminal.c"):
+        p = ROOT / rel
+        if not p.is_file():
+            continue
+        for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            if ver_re.search(line):
+                findings.append({
+                    "ruleId": "OLIVE-POLICY-NO-VERSION",
+                    "level": "error",
+                    "message": f"Rolling-release policy violation (Olive OS version number): {line.strip()}",
+                    "file": rel,
+                    "line": lineno,
+                })
+
+
+def run_clang_analyzer(findings: list[dict]) -> int:
+    cc = find_tool([
+        "/opt/homebrew/opt/llvm/bin/clang",
+        "/usr/local/opt/llvm/bin/clang",
+        "clang-20",
+        "clang-19",
+        "clang-18",
+        "clang",
+    ])
+    if not cc:
+        return 0
+    ran = 0
+    for rel, incs in ANALYZER_TARGETS:
+        p = ROOT / rel
+        if not p.is_file():
+            continue
+        cmd = [
+            cc,
+            "--target=x86_64-unknown-none-elf",
+            "-std=c11",
+            "-ffreestanding",
+            "-fno-builtin",
+            "--analyze",
+            "-Xanalyzer", "-analyzer-output=text",
+            *incs,
+            str(p),
+        ]
+        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        ran += 1
+        for line in (r.stdout + "\n" + r.stderr).splitlines():
+            m = re.match(r"^([^:\s]+):(\d+):\d+:\s+(warning|error):\s+(.*)$", line)
+            if m and "[clang-analyzer-" in m.group(4):
+                findings.append({
+                    "ruleId": "CLANG-STATIC-ANALYZER",
+                    "level": "warning",
+                    "message": m.group(4),
+                    "file": rel,
+                    "line": int(m.group(2)),
+                })
+    return ran
+
+
+def write_sarif(findings: list[dict], out_path: Path) -> None:
+    sarif = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "olive-security-audit",
+                        "informationUri": "https://github.com/mtzahor/olive-os",
+                        "rules": [],
+                    }
+                },
+                "results": [
+                    {
+                        "ruleId": f["ruleId"],
+                        "level": f["level"],
+                        "message": {"text": f["message"]},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": f["file"]},
+                                    "region": {"startLine": max(1, int(f["line"]))},
+                                }
+                            }
+                        ],
+                    }
+                    for f in findings
+                ],
+            }
+        ],
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(sarif, indent=2) + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sarif", default="", help="Write SARIF 2.1.0 report")
+    ap.add_argument("--summary-md", default="", help="Write Markdown summary")
+    ap.add_argument("--skip-analyzer", action="store_true")
+    args = ap.parse_args()
+
+    findings: list[dict] = []
+    elfs_checked = check_elf_wx_nx(findings)
+    fpu_checked = check_ring0_no_fpu_sse(findings)
+    check_storage_readonly(findings)
+    check_unsafe_c_apis(findings)
+    check_firmware_not_tracked(findings)
+    check_rolling_release_policy(findings)
+    analyzer_ran = 0 if args.skip_analyzer else run_clang_analyzer(findings)
+
+    if args.sarif:
+        write_sarif(findings, Path(args.sarif))
+
+    errors = [f for f in findings if f["level"] == "error"]
+    warnings = [f for f in findings if f["level"] == "warning"]
+
+    print(
+        f"[AUDIT] Checked {elfs_checked} ELF64 binaries (W^X/NX), "
+        f"Ring0-no-FPU={'yes' if fpu_checked else 'skipped'}, "
+        f"analyzer={analyzer_ran} files -> "
+        f"{len(errors)} error(s), {len(warnings)} warning(s)"
+    )
+    for f in findings:
+        print(f"  [{f['level'].upper()}] {f['ruleId']} {f['file']}:{f['line']} - {f['message']}")
+
+    if args.summary_md:
+        lines = [
+            "### Olive OS Security Audit",
+            "",
+            f"- ELF64 W^X + NX-stack checked: `{elfs_checked}`",
+            f"- Ring 0 zero-FPU/SSE check: `{'checked' if fpu_checked else 'skipped'}`",
+            f"- Clang Static Analyzer files: `{analyzer_ran}`",
+            f"- Errors: `{len(errors)}` | Warnings: `{len(warnings)}`",
+        ]
+        if findings:
+            lines += ["", "| Level | Rule | Location | Message |", "|---|---|---|---|"]
+            for f in findings:
+                lines.append(f"| {f['level']} | `{f['ruleId']}` | `{f['file']}:{f['line']}` | {f['message']} |")
+        Path(args.summary_md).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

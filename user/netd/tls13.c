@@ -105,9 +105,11 @@ static bool tls_read_encrypted(TcpConn *tcp, u16 cipher, const u8 *key, const u8
 }
 
 /* Extract X.509 leaf certificate Common Name (OID 2.5.4.3 = 55 04 03) */
-static void extract_cert_cn(const u8 *cert_der, usize len, char *cn_out, usize cn_cap) {
+void tls_extract_cert_cn(const u8 *cert_der, usize len, char *cn_out, usize cn_cap) {
     static const u8 oid_cn[5] = { 0x06, 0x03, 0x55, 0x04, 0x03 };
+    if (!cn_out || cn_cap == 0) return;
     cn_out[0] = 0;
+    if (!cert_der || len < 9) return;
     for (usize i = 0; i + 8 < len; i++) {
         if (n_memcmp(cert_der + i, oid_cn, 5) == 0) {
             u8 str_len = cert_der[i + 6];
@@ -318,7 +320,7 @@ bool tls_connect(TlsConn *tls, TcpConn *tcp, const char *sni_host, char *err_out
             if (off + 4 + ml > hs_len) break;
             const u8 *msg = g_hs_buf + off;
             if (ht == 11 && ml > 10) { /* Certificate */
-                extract_cert_cn(msg + 4, ml, tls->cert_cn, sizeof(tls->cert_cn));
+                tls_extract_cert_cn(msg + 4, ml, tls->cert_cn, sizeof(tls->cert_cn));
             }
             if (ht == 20 && ml == 32) { /* Finished */
                 Sha256Ctx pf = transcript;

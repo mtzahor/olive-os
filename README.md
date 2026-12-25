@@ -39,7 +39,17 @@ make test          # runs headless QEMU+OVMF end-to-end verification suite
 make run           # boots Olive OS in QEMU with GUI + serial on stdio
 make run-headless  # boots Olive OS headless in QEMU with serial on stdio
 make shots         # captures desktop screenshots from QEMU
+make security-audit # checks ELF W^X/NX, Ring 0 no-FPU/SSE, RO storage, unsafe APIs, SARIF
+make fuzz          # runs host LibFuzzer + ASan + UBSan suite (TARGET=..., DURATION=...)
+make fault-test    # runs live QEMU fault-injection matrix (sectest, faultstorm, corrupt media, minimal HW)
 ```
+
+## CI, Nightly Fuzzing, Fault Injection & Security
+
+- **Continuous Integration (`.github/workflows/ci.yml`)**: Runs on every push/PR to `main` — clean build + QEMU end-to-end verification (`make clean && make test`), static/binary security audit, 5s-per-target LibFuzzer smoke suite, and quick QEMU `sectest` + `faultstorm` verification.
+- **Nightly Fuzzing (`.github/workflows/nightly-fuzz.yml`)**: Runs daily at `02:00 UTC` across a 7-target parallel LibFuzzer + ASan + UBSan matrix (`elf`, `fat32`, `hid`, `wifi_crypto`, `net_crypto`, `http_tls`, `wp_codec`) with cached corpora and crash artifact uploads.
+- **Nightly Fault Injection & Security (`.github/workflows/nightly-fault-security.yml`)**: Runs daily at `03:00 UTC` — full QEMU fault-injection matrix (adversarial Ring 3 checks + 12-fault hardware exception storm, corrupt GPT + cyclic FAT32 + QEMU native UFS timeout injection, and degraded 1-vCPU/192 MiB minimal hardware), `tools/security_audit.py` (SARIF 2.1.0), `cppcheck`, deterministic rebuild hash verification, and GUI screenshot capture.
+- **In-Guest Verification Commands**: Run `sectest` (kernel/HHDM pointer rejection, capability attenuation & escalation denial, malformed ELF W^X rejection, syscall bounds) and `faultstorm` (3×4 isolated `#PF`/`#DE`/`#UD`/`#PF-kprobe` child exceptions) directly from the Olive Terminal.
 
 ### Optional Realtek RTL8851BE WiFi Firmware
 

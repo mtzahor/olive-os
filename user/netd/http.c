@@ -5,8 +5,9 @@ static u8 g_raw_http[OLIVE_HTTP_VMO_SIZE];
 static TcpConn g_tcp;
 static TlsConn g_tls;
 
-static bool parse_url(const char *url, bool *is_https, char *host, usize hcap,
-                      u16 *port, char *path, usize pcap) {
+bool http_parse_url(const char *url, bool *is_https, char *host, usize hcap,
+                    u16 *port, char *path, usize pcap) {
+    if (!url || !is_https || !host || hcap < 2 || !port || !path || pcap < 2) return false;
     *is_https = false;
     *port = 80;
     const char *p = url;
@@ -24,7 +25,10 @@ static bool parse_url(const char *url, bool *is_https, char *host, usize hcap,
     if (*p == ':') {
         p++;
         u32 prt = 0;
-        while (*p >= '0' && *p <= '9') { prt = prt * 10 + (u32)(*p - '0'); p++; }
+        while (*p >= '0' && *p <= '9') {
+            if (prt < 65536U) prt = prt * 10U + (u32)(*p - '0');
+            p++;
+        }
         if (prt > 0 && prt <= 65535) *port = (u16)prt;
     }
     if (*p == 0) n_strcpy_lim(path, "/", pcap);
@@ -33,34 +37,52 @@ static bool parse_url(const char *url, bool *is_https, char *host, usize hcap,
 }
 
 static i32 parse_i32(const char *s) {
-    i32 v = 0;
-    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
-    return v;
-}
-
-static u32 parse_hex(const char *s) {
     u32 v = 0;
-    for (;;) {
-        char c = *s++;
-        if (c >= '0' && c <= '9') v = (v << 4) | (u32)(c - '0');
-        else if (c >= 'a' && c <= 'f') v = (v << 4) | (u32)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') v = (v << 4) | (u32)(c - 'A' + 10);
-        else break;
+    while (*s >= '0' && *s <= '9') {
+        u32 d = (u32)(*s - '0');
+        if (v > (0x7FFFFFFFU - d) / 10U) return 0x7FFFFFFF;
+        v = v * 10U + d;
+        s++;
     }
-    return v;
+    return (i32)v;
 }
 
-static usize dechunk(const u8 *src, usize len, u8 *dst, usize cap) {
+static bool parse_hex_n(const u8 *s, usize avail, usize *out_val) {
+    usize v = 0;
+    usize i = 0;
+    bool any = false;
+    while (i < avail) {
+        u8 c = s[i];
+        usize digit;
+        if (c >= '0' && c <= '9') digit = (usize)(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = (usize)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') digit = (usize)(c - 'A' + 10);
+        else break;
+        if (v > ((~(usize)0) >> 4)) return false;
+        v = (v << 4) | digit;
+        any = true;
+        i++;
+    }
+    if (!any) return false;
+    *out_val = v;
+    return true;
+}
+
+usize http_dechunk(const u8 *src, usize len, u8 *dst, usize cap) {
+    if (!src || !dst || cap == 0) return 0;
     usize sp = 0, dp = 0;
     while (sp < len) {
-        u32 chunk = parse_hex((const char *)(src + sp));
-        while (sp < len && src[sp] != '\n') sp++;
-        if (sp < len) sp++;
+        usize line_end = sp;
+        while (line_end < len && src[line_end] != '\n') line_end++;
+        usize chunk = 0;
+        if (!parse_hex_n(src + sp, line_end - sp, &chunk)) break;
+        sp = (line_end < len) ? (line_end + 1) : len;
         if (chunk == 0) break;
-        if (sp + chunk > len) chunk = (u32)(len - sp);
+        usize avail = len - sp;
+        if (chunk > avail) chunk = avail;
         usize take = chunk;
-        if (dp + take > cap) take = cap - dp;
-        n_memcpy(dst + dp, src + sp, take);
+        if (take > cap - dp) take = cap - dp;
+        if (take > 0) n_memcpy(dst + dp, src + sp, take);
         dp += take;
         sp += chunk;
         while (sp < len && (src[sp] == '\r' || src[sp] == '\n')) sp++;
@@ -68,23 +90,27 @@ static usize dechunk(const u8 *src, usize len, u8 *dst, usize cap) {
     return dp;
 }
 
-static bool chunked_is_complete(const u8 *src, usize len) {
+bool http_chunked_is_complete(const u8 *src, usize len) {
+    if (!src) return false;
     usize sp = 0;
     while (sp < len) {
         usize line_end = sp;
         while (line_end < len && src[line_end] != '\n') line_end++;
         if (line_end >= len) return false;
-        u32 chunk = parse_hex((const char *)(src + sp));
+        usize chunk = 0;
+        if (!parse_hex_n(src + sp, line_end - sp, &chunk)) return false;
         sp = line_end + 1;
         if (chunk == 0) return true;
-        if (sp + chunk + 2 > len) return false;
+        usize avail = len - sp;
+        if (avail < 2 || chunk > avail - 2) return false;
         sp += chunk;
         while (sp < len && (src[sp] == '\r' || src[sp] == '\n')) sp++;
     }
     return false;
 }
 
-static bool find_header_val(const char *hdrs, usize hlen, const char *name, char *out, usize cap) {
+bool http_find_header_val(const char *hdrs, usize hlen, const char *name, char *out, usize cap) {
+    if (!hdrs || !name || !out || cap == 0) return false;
     usize nl = n_strlen(name);
     usize p = 0;
     while (p < hlen) {
@@ -124,7 +150,7 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
         bool is_https = false;
         char host[128], path[192];
         u16 port = 80;
-        if (!parse_url(cur_url, &is_https, host, sizeof(host), &port, path, sizeof(path))) {
+        if (!http_parse_url(cur_url, &is_https, host, sizeof(host), &port, path, sizeof(path))) {
             n_strcpy_lim(resp->error_msg, "Invalid URL", sizeof(resp->error_msg));
             return;
         }
@@ -200,15 +226,15 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
                         while (sp < hdrs + hdr_end && *sp != ' ') sp++;
                         if (sp < hdrs + hdr_end) st_code = parse_i32(sp + 1);
                         char cl_s[32], te_s[32], loc_s[256];
-                        if (find_header_val(hdrs, hdr_end, "Content-Length", cl_s, sizeof(cl_s))) {
+                        if (http_find_header_val(hdrs, hdr_end, "Content-Length", cl_s, sizeof(cl_s))) {
                             i32 clv = parse_i32(cl_s);
                             if (clv >= 0) { has_cl = true; content_len = (usize)clv; }
                         }
-                        if (find_header_val(hdrs, hdr_end, "Transfer-Encoding", te_s, sizeof(te_s)) &&
+                        if (http_find_header_val(hdrs, hdr_end, "Transfer-Encoding", te_s, sizeof(te_s)) &&
                             n_strcasecmp_n(te_s, "chunked", 7) == 0) {
                             is_chunked = true;
                         }
-                        if (find_header_val(hdrs, hdr_end, "Location", loc_s, sizeof(loc_s))) {
+                        if (http_find_header_val(hdrs, hdr_end, "Location", loc_s, sizeof(loc_s))) {
                             has_loc = true;
                         }
                         break;
@@ -218,7 +244,7 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
             if (have_hdrs) {
                 if ((st_code == 301 || st_code == 302 || st_code == 307 || st_code == 308) && has_loc) break;
                 if (has_cl && total >= hdr_end + 4 + content_len) break;
-                if (is_chunked && chunked_is_complete(g_raw_http + hdr_end + 4, total - (hdr_end + 4))) break;
+                if (is_chunked && http_chunked_is_complete(g_raw_http + hdr_end + 4, total - (hdr_end + 4))) break;
             }
         }
         g_raw_http[total] = 0;
@@ -237,13 +263,13 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
         const char *hdrs = (const char *)g_raw_http;
         resp->status_code = st_code;
 
-        find_header_val(hdrs, hdr_end, "Content-Type", resp->content_type, sizeof(resp->content_type));
+        http_find_header_val(hdrs, hdr_end, "Content-Type", resp->content_type, sizeof(resp->content_type));
 
         /* Follow 301/302/307/308 redirects */
         char loc[256];
         if ((resp->status_code == 301 || resp->status_code == 302 ||
              resp->status_code == 307 || resp->status_code == 308) &&
-            find_header_val(hdrs, hdr_end, "Location", loc, sizeof(loc))) {
+            http_find_header_val(hdrs, hdr_end, "Location", loc, sizeof(loc))) {
             if (n_strcasecmp_n(loc, "http://", 7) == 0 || n_strcasecmp_n(loc, "https://", 8) == 0) {
                 n_strcpy_lim(cur_url, loc, sizeof(cur_url));
             } else {
@@ -263,9 +289,9 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
         u8 *body_dst = (u8 *)resp + OLIVE_HTTP_BODY_OFF;
 
         char te[32];
-        if (find_header_val(hdrs, hdr_end, "Transfer-Encoding", te, sizeof(te)) &&
+        if (http_find_header_val(hdrs, hdr_end, "Transfer-Encoding", te, sizeof(te)) &&
             n_strcasecmp_n(te, "chunked", 7) == 0) {
-            usize dl = dechunk(body_src, body_src_len, body_dst, OLIVE_HTTP_MAX_BODY);
+            usize dl = http_dechunk(body_src, body_src_len, body_dst, OLIVE_HTTP_MAX_BODY);
             body_dst[dl] = 0;
             resp->body_len = (u32)dl;
         } else {

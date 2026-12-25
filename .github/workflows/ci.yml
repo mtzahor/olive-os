@@ -1,0 +1,87 @@
+name: Olive OS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-qemu-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain and QEMU/OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm qemu-system-x86 ovmf make python3
+
+      - name: Print toolchain info
+        run: make info
+
+      - name: Build and run QEMU end-to-end test
+        run: make clean && make test
+
+      - name: Upload built image
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: olive-esp-img
+          path: build/olive-esp.img
+          retention-days: 7
+
+  security-fuzz-fault-smoke:
+    needs: build-and-qemu-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain and QEMU/OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm qemu-system-x86 ovmf make python3
+
+      - name: Build Olive OS
+        run: make all
+
+      - name: Run static and binary security audit
+        run: |
+          python3 tools/security_audit.py \
+            --sarif build/security-audit.sarif \
+            --summary-md "$GITHUB_STEP_SUMMARY"
+
+      - name: Run LibFuzzer smoke suite (5s per target)
+        run: |
+          python3 tools/run_fuzz.py --target all --duration 5 \
+            --summary-md build/fuzz-summary.md
+          cat build/fuzz-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run QEMU security & crash-storm smoke test
+        run: |
+          OVMF="$(make -s info | awk '/^OVMF_CODE:/ {print $2}')"
+          python3 tools/fault_inject_qemu.py \
+            --ovmf "$OVMF" \
+            --image build/olive-esp.img \
+            --quick \
+            --summary-md build/fault-summary.md
+          cat build/fault-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload fuzz crashes (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-fuzz-crashes
+          path: build/fuzz/crashes/
+          if-no-files-found: ignore
+          retention-days: 14

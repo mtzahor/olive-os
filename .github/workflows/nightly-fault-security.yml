@@ -1,0 +1,131 @@
+name: Nightly Fault Injection & Security
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  fault-injection-matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain and QEMU/OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm qemu-system-x86 ovmf make python3
+
+      - name: Build Olive OS
+        run: make all
+
+      - name: Run full QEMU fault-injection matrix
+        run: |
+          OVMF="$(make -s info | awk '/^OVMF_CODE:/ {print $2}')"
+          python3 tools/fault_inject_qemu.py \
+            --ovmf "$OVMF" \
+            --image build/olive-esp.img \
+            --summary-md "$GITHUB_STEP_SUMMARY"
+
+  security-audit-and-cppcheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain and analyzers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm make python3 cppcheck
+
+      - name: Build Olive OS
+        run: make all
+
+      - name: Run Olive security audit (SARIF 2.1.0)
+        run: |
+          python3 tools/security_audit.py \
+            --sarif build/security-audit.sarif \
+            --summary-md "$GITHUB_STEP_SUMMARY"
+
+      - name: Run cppcheck informational scan
+        continue-on-error: true
+        run: |
+          echo "### cppcheck Summary" >> "$GITHUB_STEP_SUMMARY"
+          cppcheck --enable=warning,performance,portability --std=c11 \
+            --quiet --template='{file}:{line}: [{severity}] {id}: {message}' \
+            -Iinclude -Ikernel -Iuser boot kernel user 2>&1 | tee build/cppcheck.txt || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          head -n 80 build/cppcheck.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SARIF results
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: build/security-audit.sarif
+          category: olive-security-audit
+
+      - name: Upload security audit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-security-audit
+          path: |
+            build/security-audit.sarif
+            build/cppcheck.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
+  reproducibility-and-shots:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain, QEMU/OVMF, and Pillow
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm qemu-system-x86 ovmf make python3 python3-pil
+
+      - name: Build reproducibility check
+        run: |
+          make clean && make all
+          sha256sum build/BOOTX64.EFI build/*.elf > /tmp/hash1.txt
+          make clean && make all
+          sha256sum build/BOOTX64.EFI build/*.elf > /tmp/hash2.txt
+          {
+            echo "### Build Reproducibility Check"
+            if diff -u /tmp/hash1.txt /tmp/hash2.txt; then
+              echo "PASS: Clean rebuild produced identical SHA-256 digests."
+            else
+              echo "WARN: Build output differed between clean rebuilds."
+            fi
+            echo '```'
+            cat /tmp/hash2.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Capture GUI screenshots in QEMU
+        continue-on-error: true
+        run: make shots
+
+      - name: Upload GUI screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-gui-screenshots
+          path: build/shots/*.png
+          if-no-files-found: ignore
+          retention-days: 14

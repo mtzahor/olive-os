@@ -27,9 +27,11 @@ typedef enum {
     APP_COUNT      = 15,
 } AppId;
 
-/* Special startup arguments used by init.c crash-isolation self-test */
-#define APP_ARG_SELFTEST_PF  0xDEAD0001ULL
-#define APP_ARG_SELFTEST_DE  0xDEAD0002ULL
+/* Special startup arguments used by init.c / terminal crash-isolation self-tests */
+#define APP_ARG_SELFTEST_PF     0xDEAD0001ULL
+#define APP_ARG_SELFTEST_DE     0xDEAD0002ULL
+#define APP_ARG_SELFTEST_UD     0xDEAD0003ULL
+#define APP_ARG_SELFTEST_KPROBE 0xDEAD0004ULL
 
 /* Well-known capability slots granted to each isolated app process */
 #define APP_CAP_CONSOLE  1   /* write-only debug console */

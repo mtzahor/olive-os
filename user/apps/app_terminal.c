@@ -452,6 +452,252 @@ static void cmd_diskcat(const char *arg) {
     term_println_c(buf, 0);
 }
 
+typedef struct {
+    u8  e_ident[16];
+    u16 e_type;
+    u16 e_machine;
+    u32 e_version;
+    u64 e_entry;
+    u64 e_phoff;
+    u64 e_shoff;
+    u32 e_flags;
+    u16 e_ehsize;
+    u16 e_phentsize;
+    u16 e_phnum;
+    u16 e_shentsize;
+    u16 e_shnum;
+    u16 e_shstrndx;
+} __attribute__((packed)) TermElf64Ehdr;
+
+typedef struct {
+    u32 p_type;
+    u32 p_flags;
+    u64 p_offset;
+    u64 p_vaddr;
+    u64 p_paddr;
+    u64 p_filesz;
+    u64 p_memsz;
+    u64 p_align;
+} __attribute__((packed)) TermElf64Phdr;
+
+static void make_base_elf(u8 buf[128], u64 entry, u64 vaddr, u64 filesz, u64 memsz, u64 offset, u32 flags) {
+    a_memset(buf, 0, 128);
+    TermElf64Ehdr *eh = (TermElf64Ehdr *)buf;
+    eh->e_ident[0] = 0x7F; eh->e_ident[1] = 'E'; eh->e_ident[2] = 'L'; eh->e_ident[3] = 'F';
+    eh->e_ident[4] = 2; eh->e_ident[5] = 1; eh->e_ident[6] = 1;
+    eh->e_type = 2; eh->e_machine = 62; eh->e_version = 1;
+    eh->e_entry = entry;
+    eh->e_phoff = sizeof(TermElf64Ehdr);
+    eh->e_ehsize = sizeof(TermElf64Ehdr);
+    eh->e_phentsize = sizeof(TermElf64Phdr);
+    eh->e_phnum = 1;
+    TermElf64Phdr *ph = (TermElf64Phdr *)(buf + sizeof(TermElf64Ehdr));
+    ph->p_type = 1; /* PT_LOAD */
+    ph->p_flags = flags;
+    ph->p_offset = offset;
+    ph->p_vaddr = vaddr;
+    ph->p_paddr = vaddr;
+    ph->p_filesz = filesz;
+    ph->p_memsz = memsz;
+    ph->p_align = 0x1000;
+}
+
+static bool sec_expect(bool cond, const char *label, u32 *fails) {
+    char line[112]; usize p = 0;
+    a_append(line, &p, sizeof(line), cond ? "  [OK]   " : "  [FAIL] ");
+    a_append(line, &p, sizeof(line), label);
+    term_println_c(line, cond ? 1 : 5);
+    if (!cond) (*fails)++;
+    return cond;
+}
+
+static void cmd_sectest(void) {
+    u32 fails = 0;
+    term_println_c("Running Ring 3 adversarial security self-test...", 3);
+
+    /* 1. Kernel / HHDM / NULL / unmapped pointer rejection */
+    sec_expect(sys_debug_write(APP_CAP_CONSOLE, (const char *)0xFFFFFFFF80000000ULL, 16) == OLIVE_ERR_FAULT,
+               "debug_write rejects kernel pointer", &fails);
+    if (g_shm->has_sysinfo) {
+        sec_expect(sys_sysinfo(APP_CAP_SYSINFO, (OliveSysInfo *)0xFFFF800000000000ULL) == OLIVE_ERR_FAULT,
+                   "sysinfo rejects HHDM pointer", &fails);
+        sec_expect(sys_sysinfo(APP_CAP_SYSINFO, NULL) == OLIVE_ERR_FAULT,
+                   "sysinfo rejects NULL pointer", &fails);
+        sec_expect(sys_sysinfo(APP_CAP_SYSINFO, (OliveSysInfo *)0xDEADBEEF0000ULL) == OLIVE_ERR_FAULT,
+                   "sysinfo rejects unmapped user pointer", &fails);
+    }
+
+    /* 2. Forged/wrong-type capability & rights escalation denial */
+    OliveSysInfo si;
+    sec_expect(sys_sysinfo(0x1234U, &si) == OLIVE_ERR_BADCAP,
+               "forged capability handle rejected", &fails);
+    sec_expect(sys_sysinfo(APP_CAP_CONSOLE, &si) == OLIVE_ERR_BADCAP,
+               "wrong-type capability rejected", &fails);
+
+    i64 vmo = sys_vmo_create(4096);
+    if (sec_expect(vmo > 0, "vmo_create for attenuation test", &fails)) {
+        i64 ro = sys_cap_dup((u32)vmo, RIGHT_READ | RIGHT_MAP);
+        u64 va = 0;
+        sec_expect(ro > 0, "vmo_dup attenuated to RO+MAP", &fails);
+        if (ro > 0) {
+            sec_expect(sys_vmo_map((u32)ro, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) == OLIVE_ERR_ACCESS,
+                       "RO VMO rejects writable mapping", &fails);
+            sec_expect(sys_cap_dup((u32)ro, RIGHT_WRITE | RIGHT_MAP) == OLIVE_ERR_ACCESS,
+                       "rights escalation via cap_dup rejected", &fails);
+            sys_cap_close((u32)ro);
+        }
+        sys_cap_close((u32)vmo);
+    }
+
+    /* 3. Malformed ELF64 rejection (W^X, bounds, integer overflow, kernel VA) */
+    u32 cp = 0;
+    if (sec_expect(sys_proc_create("sectest-elf", &cp) > 1 && cp > 0, "proc_create for ELF tests", &fails)) {
+        u64 entry = 0;
+        u8 buf[128];
+
+        /* (a) Truncated header */
+        a_memset(buf, 0, sizeof(buf));
+        sec_expect(sys_proc_load_elf(cp, buf, 16, &entry) == OLIVE_ERR_INVAL,
+                   "ELF rejects truncated header", &fails);
+
+        /* (b) Bad magic / machine */
+        make_base_elf(buf, 0x400000, 0x400000, 4, 4096, 120, 5);
+        buf[0] = 'X';
+        sec_expect(sys_proc_load_elf(cp, buf, sizeof(buf), &entry) == OLIVE_ERR_INVAL,
+                   "ELF rejects bad magic", &fails);
+
+        /* (c) Program header table overflow */
+        make_base_elf(buf, 0x400000, 0x400000, 4, 4096, 120, 5);
+        ((TermElf64Ehdr *)buf)->e_phoff = 0xFFFFFFFFFFFFFFF0ULL;
+        ((TermElf64Ehdr *)buf)->e_phnum = 60;
+        sec_expect(sys_proc_load_elf(cp, buf, sizeof(buf), &entry) == OLIVE_ERR_INVAL,
+                   "ELF rejects overflowing phoff+phnum*phentsize", &fails);
+
+        /* (d) W+X segment (W^X violation) */
+        make_base_elf(buf, 0x400000, 0x400000, 4, 4096, 120, 7); /* PF_R|PF_W|PF_X */
+        sec_expect(sys_proc_load_elf(cp, buf, sizeof(buf), &entry) == OLIVE_ERR_INVAL,
+                   "ELF rejects W+X segment (W^X)", &fails);
+
+        /* (e) Kernel VA segment + p_filesz > p_memsz */
+        make_base_elf(buf, 0xFFFFFFFF80001000ULL, 0xFFFFFFFF80001000ULL, 4, 4096, 120, 5);
+        sec_expect(sys_proc_load_elf(cp, buf, sizeof(buf), &entry) == OLIVE_ERR_INVAL,
+                   "ELF rejects kernel-range vaddr", &fails);
+
+        /* (f) p_offset + p_filesz 64-bit wraparound */
+        make_base_elf(buf, 0x400000, 0x400000, 0x100, 0x1000, 0xFFFFFFFFFFFFFF80ULL, 5);
+        sec_expect(sys_proc_load_elf(cp, buf, sizeof(buf), &entry) == OLIVE_ERR_INVAL,
+                   "ELF rejects p_offset+p_filesz wraparound", &fails);
+
+        sys_cap_close(cp);
+    }
+
+    /* 4. Invalid syscall number & kernel/invalid bounds */
+    sec_expect(syscall4(999, 0, 0, 0, 0) == OLIVE_ERR_NOSYS,
+               "invalid syscall 999 returns NOSYS", &fails);
+    sec_expect(sys_vmo_unmap(0xFFFFFFFF80000000ULL, 4096) == OLIVE_ERR_INVAL,
+               "vmo_unmap rejects kernel VA", &fails);
+    if (g_shm->has_sysinfo) {
+        sec_expect(sys_audio_ctl(APP_CAP_SYSINFO, 999, 0, 0) < 0,
+                   "audio_ctl rejects unknown op", &fails);
+        sec_expect(sys_storage_ctl(APP_CAP_SYSINFO, 999, 0) == OLIVE_ERR_INVAL,
+                   "storage_ctl rejects unknown op", &fails);
+    }
+
+    if (fails == 0) {
+        term_println_c("[SECTEST] PASS: All Ring 3 kernel boundary, capability, and ELF W^X checks passed", 1);
+    } else {
+        char msg[80]; usize p = 0;
+        a_append(msg, &p, sizeof(msg), "[SECTEST] FAIL: ");
+        p += a_fmt_u64(msg + p, sizeof(msg) - p, fails);
+        a_append(msg, &p, sizeof(msg), " check(s) failed");
+        term_println_c(msg, 5);
+    }
+}
+
+static void cmd_faultstorm(void) {
+    if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
+    u64 apps_sz = 0;
+    if (sys_boot_mod_info(APP_CAP_SYSINFO, OLIVE_MOD_APPS, &apps_sz) != OLIVE_OK || apps_sz == 0) {
+        term_println_c("[FAULTSTORM] FAIL: OLIVE_MOD_APPS unavailable", 5);
+        return;
+    }
+    i64 vmo = sys_vmo_create((usize)apps_sz);
+    if (vmo <= 0) { term_println_c("[FAULTSTORM] FAIL: vmo_create", 5); return; }
+    u64 va = 0;
+    if (sys_vmo_map((u32)vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK) {
+        sys_cap_close((u32)vmo);
+        term_println_c("[FAULTSTORM] FAIL: vmo_map", 5);
+        return;
+    }
+    if (sys_boot_mod_read(APP_CAP_SYSINFO, OLIVE_MOD_APPS, (void *)va, (usize)apps_sz) != (i64)apps_sz) {
+        sys_vmo_unmap(va, (usize)apps_sz);
+        sys_cap_close((u32)vmo);
+        term_println_c("[FAULTSTORM] FAIL: boot_mod_read", 5);
+        return;
+    }
+
+    OliveSysInfo si_before; a_memset(&si_before, 0, sizeof(si_before));
+    sys_sysinfo(APP_CAP_SYSINFO, &si_before);
+
+    const u64 args[4] = {
+        APP_ARG_SELFTEST_PF, APP_ARG_SELFTEST_DE, APP_ARG_SELFTEST_UD, APP_ARG_SELFTEST_KPROBE
+    };
+    const u32 want_vec[4] = { 14U, 0U, 6U, 14U };
+    const char *labels[4] = { "#PF-null", "#DE-div0", "#UD-ill", "#PF-kprobe" };
+
+    u32 survived = 0, fails = 0;
+    for (int r = 0; r < 3; r++) {
+        for (int k = 0; k < 4; k++) {
+            u32 cp = 0, ct = 0;
+            u64 entry = 0;
+            if (sys_proc_create("storm-child", &cp) <= 1 || cp == 0) { fails++; continue; }
+            if (sys_proc_load_elf(cp, (const void *)va, (usize)apps_sz, &entry) != OLIVE_OK) {
+                sys_cap_close(cp); fails++; continue;
+            }
+            if (sys_proc_start(cp, entry, args[k], &ct) != OLIVE_OK) {
+                sys_cap_close(cp); fails++; continue;
+            }
+            i64 code = sys_thread_join(ct);
+            OliveProcStatus pst; a_memset(&pst, 0, sizeof(pst));
+            i64 src = sys_proc_status(cp, &pst);
+            sys_cap_close(ct);
+            sys_cap_close(cp);
+
+            bool ok = (src == OLIVE_OK && pst.crashed == 1 && pst.fault_vec == want_vec[k] && code < 0);
+            if (ok) survived++;
+            else fails++;
+
+            char line[96]; usize p = 0;
+            a_append(line, &p, sizeof(line), ok ? "  [OK]   " : "  [FAIL] ");
+            a_append(line, &p, sizeof(line), "r"); p += a_fmt_u64(line + p, sizeof(line) - p, (u64)(r + 1));
+            a_append(line, &p, sizeof(line), " "); a_append(line, &p, sizeof(line), labels[k]);
+            a_append(line, &p, sizeof(line), " vec="); p += a_fmt_u64(line + p, sizeof(line) - p, pst.fault_vec);
+            a_append(line, &p, sizeof(line), " exit="); p += a_fmt_i64(line + p, sizeof(line) - p, code);
+            term_println_c(line, ok ? 1 : 5);
+        }
+    }
+
+    sys_vmo_unmap(va, (usize)apps_sz);
+    sys_cap_close((u32)vmo);
+
+    OliveSysInfo si_after; a_memset(&si_after, 0, sizeof(si_after));
+    sys_sysinfo(APP_CAP_SYSINFO, &si_after);
+
+    char memline[96]; usize mp = 0;
+    a_append(memline, &mp, sizeof(memline), "  PMM free: ");
+    mp += a_fmt_u64(memline + mp, sizeof(memline) - mp, si_before.free_mem_bytes / (1024 * 1024));
+    a_append(memline, &mp, sizeof(memline), " -> ");
+    mp += a_fmt_u64(memline + mp, sizeof(memline) - mp, si_after.free_mem_bytes / (1024 * 1024));
+    a_append(memline, &mp, sizeof(memline), " MiB");
+    term_println_c(memline, 3);
+
+    if (fails == 0 && survived == 12) {
+        term_println_c("[FAULTSTORM] PASS: 12 isolated Ring 3 hardware faults survived", 1);
+    } else {
+        term_println_c("[FAULTSTORM] FAIL: fault isolation storm mismatch", 5);
+    }
+}
+
 static int find_app_id(const char *s) {
     static const char *names[APP_COUNT] = {
         "terminal","monitor","files","notes","calc","browser","appearance",
@@ -484,7 +730,7 @@ static void exec_cmd(const char *raw) {
         term_println_c("Core:     help  uname  sysinfo  uptime  mem  cpus  ps  caps  apps", 0);
         term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  audio  volume  beep  chime", 0);
         term_println_c("Storage:  lsblk  diskls [vol] [path]  diskcat <vol> <path>  (read-only FAT32)", 0);
-        term_println_c("Diag:     input  klog  ipcbench  fputest", 0);
+        term_println_c("Diag:     input  klog  ipcbench  fputest  sectest  faultstorm", 0);
         term_println_c("RAMFS:    ls  cat <f>  write <f> <txt>  rm <f>", 0);
         term_println_c("Apps:     open <name>  kill <name>  crash [pf|div0|ud]", 0);
         term_println_c("Desktop:  theme <0-3>  wallpaper <0-8>  bootsplash  fps  clear", 0);
@@ -549,6 +795,8 @@ static void exec_cmd(const char *raw) {
     else if (starts_with(cmd, "rm")) cmd_rm(skip_ws(cmd + 2));
     else if (u_strcmp(cmd, "ipcbench") == 0) cmd_ipcbench();
     else if (u_strcmp(cmd, "fputest") == 0) cmd_fputest();
+    else if (u_strcmp(cmd, "sectest") == 0) cmd_sectest();
+    else if (u_strcmp(cmd, "faultstorm") == 0) cmd_faultstorm();
     else if (u_strcmp(cmd, "net") == 0) cmd_net();
     else if (starts_with(cmd, "wifi")) cmd_wifi(cmd + 4);
     else if (starts_with(cmd, "ping")) cmd_ping(skip_ws(cmd + 4));

@@ -157,6 +157,12 @@ bool tls_connect(TlsConn *tls, TcpConn *tcp, const char *sni_host, char *err_out
 i64  tls_send(TlsConn *tls, const u8 *data, usize len);
 i64  tls_recv(TlsConn *tls, u8 *out, usize max_len, u32 timeout_ms);
 void tls_close(TlsConn *tls);
+void tls_extract_cert_cn(const u8 *cert_der, usize len, char *cn_out, usize cn_cap);
 
 /* ---- HTTP / HTTPS Client ---- */
-void http_fetch_url(const char *url, OliveHttpResp *resp);
+bool  http_parse_url(const char *url, bool *is_https, char *host, usize hcap,
+                     u16 *port, char *path, usize pcap);
+bool  http_find_header_val(const char *hdrs, usize hlen, const char *name, char *out, usize cap);
+bool  http_chunked_is_complete(const u8 *src, usize len);
+usize http_dechunk(const u8 *src, usize len, u8 *dst, usize cap);
+void  http_fetch_url(const char *url, OliveHttpResp *resp);

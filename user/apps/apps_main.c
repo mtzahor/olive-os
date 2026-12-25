@@ -326,6 +326,16 @@ int main(u64 app_id) {
         (void)c;
         sys_exit(1);
     }
+    if (app_id == APP_ARG_SELFTEST_UD) {
+        __asm__ volatile("ud2");
+        sys_exit(1);
+    }
+    if (app_id == APP_ARG_SELFTEST_KPROBE) {
+        volatile const u64 *kptr = (volatile const u64 *)0xFFFFFFFF80000000ULL;
+        volatile u64 v = *kptr;
+        (void)v;
+        sys_exit(1);
+    }
 
     u64 shm_va = 0;
     if (sys_vmo_map(APP_CAP_SURFACE, 0, VMO_PROT_READ | VMO_PROT_WRITE, &shm_va) != OLIVE_OK) {

@@ -138,6 +138,10 @@ static inline i32 clamp_i32(i32 v) {
 }
 
 void wp_init(void) {
+    g_pak_base = NULL;
+    g_pak_size = 0;
+    g_wp_count = 0;
+    g_wp_entries = NULL;
     u64 sz = 0;
     if (sys_boot_mod_info(INIT_CAP_SYSINFO, OLIVE_MOD_WALLPAPERS, &sz) != OLIVE_OK || sz < sizeof(OliveWpHeader)) {
         u_print("[WP] No WALLPAPR.PAK boot module, using procedural fallback\n");
@@ -252,6 +256,7 @@ bool wp_decode_to(int idx, u32 *dst_argb, u32 dst_w, u32 dst_h) {
 
     u32 sw = e->width;
     u32 sh = e->height;
+    if (sw == 0 || sh == 0 || sw > 4096U || sh > 4096U) return false;
     bool direct = (sw == dst_w && sh == dst_h);
     u32 *target = dst_argb;
 

@@ -1,0 +1,66 @@
+name: Nightly Fuzzing
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Seconds per fuzz target'
+        required: false
+        default: '180'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - elf
+          - fat32
+          - hid
+          - wifi_crypto
+          - net_crypto
+          - http_tls
+          - wp_codec
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang + LibFuzzer + ASan/UBSan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm python3
+
+      - name: Restore fuzz corpus cache
+        uses: actions/cache@v4
+        with:
+          path: build/fuzz/corpus/${{ matrix.target }}
+          key: olive-fuzz-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            olive-fuzz-${{ matrix.target }}-
+
+      - name: Run LibFuzzer (${{ matrix.target }})
+        env:
+          FUZZ_DURATION: ${{ inputs.duration || '180' }}
+        run: |
+          python3 tools/run_fuzz.py \
+            --target "${{ matrix.target }}" \
+            --duration "$FUZZ_DURATION" \
+            --corpus-dir build/fuzz/corpus \
+            --summary-md "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-${{ matrix.target }}
+          path: build/fuzz/crashes/${{ matrix.target }}/
+          if-no-files-found: ignore
+          retention-days: 30
