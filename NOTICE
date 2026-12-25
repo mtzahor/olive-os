@@ -1,0 +1,19 @@
+Olive OS
+Copyright 2026 Olive OS Contributors
+
+This product includes software developed by Olive OS Contributors,
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-Party Notices
+-------------------
+
+1. Realtek RTL8851B PHY Register Tables (kernel/net/rtw8851b_tables.c)
+   Derived from upstream Linux drivers/net/wireless/realtek/rtw89/rtw8851b_table.c.
+   Copyright (c) Realtek Semiconductor Corporation.
+   Dual-licensed under "GPL-2.0 OR BSD-3-Clause"; used in this repository under
+   the BSD-3-Clause license option.
+
+2. Optional WiFi Firmware (firmware/rtw8851b_fw.bin)
+   Proprietary Realtek firmware binary is NOT included in or distributed by
+   this repository. Users who want native RTL8851BE WiFi support on hardware
+   can fetch it separately from linux-firmware via `make fetch-fw`.

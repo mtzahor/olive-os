@@ -1,0 +1,297 @@
+# Olive Microkernel Makefile
+# Cross-compiles freestanding x86_64 UEFI bootloader, higher-half microkernel,
+# and Ring 3 root server using Homebrew LLVM/LLD on macOS (or native LLVM on Linux).
+
+LLVM_PREFIX ?= $(shell if [ -d /opt/homebrew/opt/llvm/bin ]; then echo /opt/homebrew/opt/llvm/bin; elif [ -d /usr/local/opt/llvm/bin ]; then echo /usr/local/opt/llvm/bin; fi)
+LLD_PREFIX  ?= $(shell if [ -d /opt/homebrew/opt/lld/bin ]; then echo /opt/homebrew/opt/lld/bin; elif [ -d /usr/local/opt/lld/bin ]; then echo /usr/local/opt/lld/bin; fi)
+
+ifneq ($(LLVM_PREFIX),)
+CC := $(LLVM_PREFIX)/clang
+else
+CC := clang
+endif
+
+ifneq ($(LLD_PREFIX),)
+LD       := $(LLD_PREFIX)/ld.lld
+LLD_LINK := $(LLD_PREFIX)/lld-link
+else
+LD       := ld.lld
+LLD_LINK := lld-link
+endif
+
+QEMU ?= qemu-system-x86_64
+OVMF_CODE ?= $(shell for p in \
+	/opt/homebrew/share/qemu/edk2-x86_64-code.fd \
+	/usr/local/share/qemu/edk2-x86_64-code.fd \
+	/usr/share/OVMF/OVMF_CODE.fd \
+	/usr/share/edk2/x64/OVMF_CODE.fd; do \
+	[ -f "$$p" ] && echo "$$p" && break; done)
+
+BUILD := build
+
+EFI_OUT    := $(BUILD)/BOOTX64.EFI
+KERNEL_OUT := $(BUILD)/kernel.elf
+INIT_OUT   := $(BUILD)/init.elf
+SHELL_OUT   := $(BUILD)/shell.elf
+RAMFS_OUT   := $(BUILD)/ramfs.elf
+DESKTOP_OUT := $(BUILD)/desktop.elf
+NETD_OUT    := $(BUILD)/netd.elf
+IMAGE_OUT   := $(BUILD)/olive-esp.img
+
+COMMON_INC := -Iinclude
+
+EFI_CFLAGS := \
+	--target=x86_64-unknown-windows \
+	-std=c11 -O2 -Wall -Wextra -Werror \
+	-ffreestanding -fno-builtin -fno-stack-protector -fno-strict-aliasing \
+	-mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mno-stack-arg-probe \
+	-fshort-wchar \
+	$(COMMON_INC) -Iboot
+
+EFI_LDFLAGS := \
+	/subsystem:efi_application \
+	/entry:efi_main \
+	/nodefaultlib \
+	/dll \
+	/machine:x64
+
+# Base x86_64 flags compatible with Intel N150 (Gracemont E-cores, no AVX-512)
+KERNEL_CFLAGS := \
+	--target=x86_64-unknown-none-elf \
+	-std=c11 -O2 -g -Wall -Wextra -Werror \
+	-ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
+	-mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mno-80387 \
+	-mcmodel=kernel \
+	$(COMMON_INC) -Ikernel
+
+KERNEL_ASFLAGS := \
+	--target=x86_64-unknown-none-elf \
+	-c -g \
+	$(COMMON_INC) -Ikernel
+
+KERNEL_LDFLAGS := \
+	-nostdlib -z max-page-size=0x1000 -T kernel/linker.ld
+
+USER_CFLAGS := \
+	--target=x86_64-unknown-none-elf \
+	-std=c11 -O2 -g -Wall -Wextra -Werror \
+	-ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
+	-mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
+	$(COMMON_INC) -Iuser
+
+USER_ASFLAGS := \
+	--target=x86_64-unknown-none-elf \
+	-c -g
+
+USER_LDFLAGS := \
+	-nostdlib -z max-page-size=0x1000 -T user/linker.ld
+
+KERNEL_C_SRCS := \
+	kernel/kmain.c \
+	kernel/lib/string.c \
+	kernel/console/serial.c \
+	kernel/console/fb.c \
+	kernel/console/kprintf.c \
+	kernel/arch/x86_64/cpu.c \
+	kernel/arch/x86_64/gdt.c \
+	kernel/arch/x86_64/idt.c \
+	kernel/arch/x86_64/syscall.c \
+	kernel/mm/pmm.c \
+	kernel/mm/vmm.c \
+	kernel/mm/heap.c \
+	kernel/acpi/acpi.c \
+	kernel/acpi/apic.c \
+	kernel/pci/pci.c \
+	kernel/input/kbd.c \
+	kernel/input/hid_parse.c \
+	kernel/input/pointer.c \
+	kernel/input/ps2.c \
+	kernel/input/i2c_hid.c \
+	kernel/usb/xhci.c \
+	kernel/net/e1000.c \
+	kernel/net/wifi_crypto.c \
+	kernel/net/rtw89.c \
+	kernel/net/rtw8851b_tables.c \
+	kernel/net/rtw89_probe.c \
+	kernel/time/timer.c \
+	kernel/smp/smp.c \
+	kernel/cap/cap.c \
+	kernel/cap/ipc.c \
+	kernel/cap/irq.c \
+	kernel/proc/process.c \
+	kernel/proc/elf_load.c \
+	kernel/sched/thread.c \
+	kernel/sched/sched.c \
+	kernel/sys/syscalls.c
+
+KERNEL_S_SRCS := \
+	kernel/entry.S \
+	kernel/arch/x86_64/isr.S \
+	kernel/arch/x86_64/switch.S \
+	kernel/arch/x86_64/syscall.S \
+	kernel/smp/ap_trampoline.S
+
+KERNEL_OBJS := \
+	$(patsubst kernel/%.c,$(BUILD)/kernel/%.o,$(KERNEL_C_SRCS)) \
+	$(patsubst kernel/%.S,$(BUILD)/kernel/%.S.o,$(KERNEL_S_SRCS))
+
+USER_OBJS := \
+	$(BUILD)/user/crt0.o \
+	$(BUILD)/user/init.o
+
+SHELL_OBJS := \
+	$(BUILD)/user/crt0.o \
+	$(BUILD)/user/shell.o
+
+RAMFS_OBJS := \
+	$(BUILD)/user/crt0.o \
+	$(BUILD)/user/ramfs.o
+
+DESKTOP_SRCS := \
+	user/gui/gfx.c \
+	user/gui/wm.c \
+	user/gui/app_terminal.c \
+	user/gui/app_monitor.c \
+	user/gui/app_files_notes.c \
+	user/gui/app_calc.c \
+	user/gui/app_browser.c \
+	user/gui/desktop_main.c
+
+DESKTOP_OBJS := \
+	$(BUILD)/user/crt0.o \
+	$(patsubst user/gui/%.c,$(BUILD)/user/gui/%.o,$(DESKTOP_SRCS))
+
+NETD_SRCS := \
+	user/netd/crypto.c \
+	user/netd/net_stack.c \
+	user/netd/tls13.c \
+	user/netd/http.c \
+	user/netd/netd_main.c
+
+NETD_OBJS := \
+	$(BUILD)/user/crt0.o \
+	$(patsubst user/netd/%.c,$(BUILD)/user/netd/%.o,$(NETD_SRCS))
+
+GUI_CFLAGS := $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -Iuser/gui
+NETD_CFLAGS := $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -Iuser/netd
+
+QEMU_FLAGS := \
+	-machine q35,accel=tcg \
+	-cpu qemu64,+apic,+x2apic \
+	-smp 4 \
+	-m 512M \
+	-device qemu-xhci,id=xhci \
+	-device usb-kbd,bus=xhci.0 \
+	-device usb-mouse,bus=xhci.0 \
+	-netdev user,id=net0 \
+	-device e1000e,netdev=net0 \
+	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	-drive format=raw,file=$(IMAGE_OUT) \
+	-no-reboot
+
+.PHONY: all clean run run-headless test shots info fetch-fw
+
+all: $(IMAGE_OUT)
+
+info:
+	@echo "CC:        $(CC)"
+	@echo "LD:        $(LD)"
+	@echo "LLD_LINK:  $(LLD_LINK)"
+	@echo "QEMU:      $(QEMU)"
+	@echo "OVMF_CODE: $(OVMF_CODE)"
+
+$(BUILD)/boot/boot.obj: boot/boot.c boot/uefi.h boot/elf.h include/olive/bootinfo.h include/olive/types.h
+	@mkdir -p $(dir $@)
+	$(CC) $(EFI_CFLAGS) -c $< -o $@
+
+$(EFI_OUT): $(BUILD)/boot/boot.obj
+	@mkdir -p $(dir $@)
+	$(LLD_LINK) $(EFI_LDFLAGS) /out:$@ $<
+
+$(BUILD)/kernel/%.o: kernel/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD)/kernel/%.S.o: kernel/%.S
+	@mkdir -p $(dir $@)
+	$(CC) $(KERNEL_ASFLAGS) $< -o $@
+
+$(KERNEL_OUT): $(KERNEL_OBJS) kernel/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS)
+
+$(BUILD)/user/shell.o: user/shell.c user/olive.h include/olive/syscall.h include/olive/types.h
+	@mkdir -p $(dir $@)
+	$(CC) $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -c $< -o $@
+
+$(BUILD)/user/gui/%.o: user/gui/%.c user/gui/gui.h user/gui/fonts_aa.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/types.h
+	@mkdir -p $(dir $@)
+	$(CC) $(GUI_CFLAGS) -c $< -o $@
+
+$(BUILD)/user/netd/%.o: user/netd/%.c user/netd/netd.h user/olive.h include/olive/syscall.h include/olive/net.h include/olive/types.h
+	@mkdir -p $(dir $@)
+	$(CC) $(NETD_CFLAGS) -c $< -o $@
+
+$(BUILD)/user/%.o: user/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(BUILD)/user/%.o: user/%.S
+	@mkdir -p $(dir $@)
+	$(CC) $(USER_ASFLAGS) $< -o $@
+
+$(INIT_OUT): $(USER_OBJS) user/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $(USER_OBJS)
+
+$(SHELL_OUT): $(SHELL_OBJS) user/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $(SHELL_OBJS)
+
+$(RAMFS_OUT): $(RAMFS_OBJS) user/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $(RAMFS_OBJS)
+
+$(DESKTOP_OUT): $(DESKTOP_OBJS) user/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $(DESKTOP_OBJS)
+
+$(NETD_OUT): $(NETD_OBJS) user/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $(NETD_OBJS)
+
+RTW_FW := firmware/rtw8851b_fw.bin
+
+fetch-fw:
+	@mkdir -p firmware
+	curl -fL -o $(RTW_FW) https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8851b_fw.bin
+
+$(IMAGE_OUT): $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(DESKTOP_OUT) $(NETD_OUT) $(wildcard $(RTW_FW)) tools/mkimage.py
+	python3 tools/mkimage.py -o $@ \
+		EFI/BOOT/BOOTX64.EFI=$(EFI_OUT) \
+		EFI/OLIVE/KERNEL.ELF=$(KERNEL_OUT) \
+		EFI/OLIVE/INIT.ELF=$(INIT_OUT) \
+		EFI/OLIVE/SHELL.ELF=$(SHELL_OUT) \
+		EFI/OLIVE/RAMFS.ELF=$(RAMFS_OUT) \
+		EFI/OLIVE/DESKTOP.ELF=$(DESKTOP_OUT) \
+		EFI/OLIVE/NETD.ELF=$(NETD_OUT) \
+		$(if $(wildcard $(RTW_FW)),EFI/OLIVE/RTW8851B.BIN=$(RTW_FW),)
+
+run: $(IMAGE_OUT)
+	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
+	$(QEMU) $(QEMU_FLAGS) -serial stdio
+
+run-headless: $(IMAGE_OUT)
+	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
+	$(QEMU) $(QEMU_FLAGS) -display none -serial stdio
+
+test: $(IMAGE_OUT)
+	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
+	python3 tools/test_qemu.py --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
+
+shots: all
+	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
+	python3 tools/screenshot_qemu.py --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
+
+clean:
+	rm -rf $(BUILD)

@@ -1,0 +1,19 @@
+# Build outputs
+build/
+*.o
+*.obj
+*.d
+*.elf
+*.EFI
+*.img
+*.bin
+
+# Proprietary WiFi firmware (fetched separately via `make fetch-fw`)
+firmware/
+
+# Python / editor / OS metadata
+__pycache__/
+*.pyc
+.DS_Store
+*.swp
+.vscode/

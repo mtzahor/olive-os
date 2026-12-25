@@ -1,0 +1,323 @@
+#include "olive.h"
+#include <olive/ramfs.h>
+#include <olive/net.h>
+
+static u8 g_worker_stack[16384] __attribute__((aligned(16)));
+static u8 g_server_stack[16384] __attribute__((aligned(16)));
+
+static u32 g_notify_cap = 0;
+static u32 g_ep_cap = 0;
+
+static void check(bool cond, const char *label) {
+    if (!cond) {
+        u_print("[INIT] FAIL: ");
+        u_print(label);
+        u_print("\n");
+        sys_exit(1);
+    }
+}
+
+static void notify_worker_entry(u64 arg) {
+    u_print("  [worker tid=");
+    u_print_u64((u64)sys_thread_id());
+    u_print("] sleeping 30ms before signaling notification...\n");
+    sys_sleep_ms(30);
+    i64 rc = sys_notify_signal(g_notify_cap, arg);
+    check(rc == OLIVE_OK, "notify_signal in worker");
+    sys_exit(42);
+}
+
+static void ep_server_entry(u64 arg) {
+    (void)arg;
+    OliveIpcMsg req;
+    i64 rc = sys_ep_recv(g_ep_cap, &req);
+    check(rc == OLIVE_OK, "ep_recv in server");
+
+    OliveIpcMsg resp;
+    resp.tag = req.tag + 1;
+    resp.words[0] = req.words[0] + req.words[1];
+    resp.words[1] = req.words[0] ^ req.words[1];
+    resp.words[2] = 0xCAFEBABEULL;
+    resp.words[3] = (u64)sys_thread_id();
+    rc = sys_ep_reply(g_ep_cap, &resp);
+    check(rc == OLIVE_OK, "ep_reply in server");
+    sys_exit(7);
+}
+
+int main(void) {
+    u_print("\n[INIT] Ring 3 root server online (tid=");
+    u_print_u64((u64)sys_thread_id());
+    u_print(")\n");
+
+    /* 1. Query sysinfo via capability */
+    OliveSysInfo si;
+    check(sys_sysinfo(INIT_CAP_SYSINFO, &si) == OLIVE_OK, "sys_sysinfo");
+    u_print("[INIT] SysInfo: vendor=");
+    u_print(si.cpu_vendor);
+    u_print(" cores=");
+    u_print_u64(si.cpu_count);
+    u_print(" ram=");
+    u_print_u64(si.total_mem_bytes / (1024 * 1024));
+    u_print("MiB fb=");
+    u_print_u64(si.fb_width);
+    u_print("x");
+    u_print_u64(si.fb_height);
+    u_print("\n");
+
+    /* 2. Test capability rights attenuation & denial */
+    i64 ro_console = sys_cap_dup(INIT_CAP_CONSOLE, RIGHT_DUPLICATE);
+    check(ro_console > 0, "cap_dup attenuate console");
+    i64 denied_write = sys_debug_write((u32)ro_console, "should fail", 11);
+    check(denied_write == OLIVE_ERR_ACCESS, "write denied on attenuated cap");
+    i64 escalate = sys_cap_dup((u32)ro_console, RIGHT_WRITE | RIGHT_DUPLICATE);
+    check(escalate == OLIVE_ERR_ACCESS, "rights escalation denied");
+    check(sys_cap_close((u32)ro_console) == OLIVE_OK, "cap_close attenuated console");
+    u_print("[INIT] PASS: Capability attenuation & escalation denial\n");
+
+    /* 3. Test Channel IPC + capability handle transfer */
+    u32 ch_a = 0, ch_b = 0;
+    check(sys_chan_create(&ch_a, &ch_b) == OLIVE_OK, "chan_create");
+    OliveMsg tx;
+    for (usize i = 0; i < sizeof(tx); i++) ((u8 *)&tx)[i] = 0;
+    tx.tag = 0x101;
+    const char *hello = "olive-cap-msg";
+    tx.data_len = (u32)u_strlen(hello);
+    for (u32 i = 0; i < tx.data_len; i++) tx.data[i] = (u8)hello[i];
+    tx.cap_count = 1;
+    tx.caps[0] = INIT_CAP_SYSINFO;
+    check(sys_chan_send(ch_a, &tx) == OLIVE_OK, "chan_send");
+
+    OliveMsg rx;
+    check(sys_chan_recv(ch_b, &rx) == OLIVE_OK, "chan_recv");
+    check(rx.tag == 0x101 && rx.data_len == tx.data_len && rx.cap_count == 1, "chan payload");
+    check(rx.caps[0] > 0, "transferred cap received");
+    OliveCapStat st;
+    check(sys_cap_stat(rx.caps[0], &st) == OLIVE_OK && st.type == CAP_SYSINFO, "transferred cap stat");
+    check(sys_cap_close(rx.caps[0]) == OLIVE_OK, "close transferred cap");
+    check(sys_cap_close(ch_a) == OLIVE_OK && sys_cap_close(ch_b) == OLIVE_OK, "close channels");
+    u_print("[INIT] PASS: Channel IPC + capability transfer\n");
+
+    /* 4. Test Notification + child Ring 3 thread + sleep + join */
+    i64 nc = sys_notify_create();
+    check(nc > 0, "notify_create");
+    g_notify_cap = (u32)nc;
+    u32 wcap = 0;
+    u64 t0 = sys_get_time_ns();
+    check(sys_thread_create(notify_worker_entry,
+                            (u64)(g_worker_stack + sizeof(g_worker_stack)),
+                            0xA5A5ULL, &wcap) == OLIVE_OK, "thread_create worker");
+    u64 bits = 0;
+    check(sys_notify_wait(g_notify_cap, &bits) == OLIVE_OK && bits == 0xA5A5ULL, "notify_wait");
+    u64 elapsed_ms = (sys_get_time_ns() - t0) / 1000000ULL;
+    i64 wexit = sys_thread_join(wcap);
+    check(wexit == 42, "worker exit code == 42");
+    check(sys_cap_close(wcap) == OLIVE_OK && sys_cap_close(g_notify_cap) == OLIVE_OK, "close worker/notify");
+    u_print("[INIT] PASS: Notification + preemptive thread + sleep (");
+    u_print_u64(elapsed_ms);
+    u_print("ms)\n");
+
+    /* 5. Test synchronous Endpoint rendezvous IPC (Call / Recv / Reply) */
+    i64 ec = sys_ep_create();
+    check(ec > 0, "ep_create");
+    g_ep_cap = (u32)ec;
+    u32 scap = 0;
+    check(sys_thread_create(ep_server_entry,
+                            (u64)(g_server_stack + sizeof(g_server_stack)),
+                            0, &scap) == OLIVE_OK, "thread_create ep server");
+    OliveIpcMsg req = { .tag = 10, .words = { 1000, 337, 0, 0 } };
+    OliveIpcMsg resp = { 0 };
+    check(sys_ep_call(g_ep_cap, &req, &resp) == OLIVE_OK, "ep_call");
+    check(resp.tag == 11 && resp.words[0] == 1337 && resp.words[2] == 0xCAFEBABEULL, "ep_reply payload");
+    check(sys_thread_join(scap) == 7, "ep server exit code == 7");
+    check(sys_cap_close(scap) == OLIVE_OK && sys_cap_close(g_ep_cap) == OLIVE_OK, "close ep/server");
+    u_print("[INIT] PASS: Synchronous Endpoint rendezvous IPC (1000+337=");
+    u_print_u64(resp.words[0]);
+    u_print(")\n");
+
+    /* 6. Test VMO shared memory mapping + read-only attenuation */
+    i64 vmo = sys_vmo_create(8192);
+    check(vmo > 0, "vmo_create");
+    u64 va_rw = 0, va_ro = 0;
+    check(sys_vmo_map((u32)vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va_rw) == OLIVE_OK, "vmo_map rw");
+    *(volatile u64 *)va_rw = 0x0117E05C0DE12345ULL;
+
+    i64 vmo_ro = sys_cap_dup((u32)vmo, RIGHT_READ | RIGHT_MAP);
+    check(vmo_ro > 0, "vmo dup ro");
+    check(sys_vmo_map((u32)vmo_ro, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va_ro) == OLIVE_ERR_ACCESS,
+          "vmo rw map denied on ro cap");
+    check(sys_vmo_map((u32)vmo_ro, 0, VMO_PROT_READ, &va_ro) == OLIVE_OK, "vmo_map ro");
+    check(*(volatile u64 *)va_ro == 0x0117E05C0DE12345ULL, "vmo shared memory alias match");
+    check(sys_vmo_unmap(va_ro, 8192) == OLIVE_OK && sys_vmo_unmap(va_rw, 8192) == OLIVE_OK, "vmo_unmap");
+    check(sys_cap_close((u32)vmo_ro) == OLIVE_OK && sys_cap_close((u32)vmo) == OLIVE_OK, "close vmo");
+    u_print("[INIT] PASS: VMO zero-copy shared memory + RO protection\n");
+
+    u_print("\n[INIT] ALL RING-3 CHECKS PASSED - OLIVE MICROKERNEL READY\n");
+
+    /* 7. Create isolated IPC Channel pair connecting ramfs (PID 2) <-> shell (PID 3) */
+    u32 fs_srv_ch = 0, fs_cli_ch = 0;
+    check(sys_chan_create(&fs_srv_ch, &fs_cli_ch) == OLIVE_OK, "chan_create ramfs");
+
+    /* Spawn isolated PID 2 ramfs.elf (write-only console, NO sysinfo!) */
+    u64 ramfs_sz = 0;
+    u32 ramfs_proc = 0, ramfs_thr = 0;
+    if (sys_boot_mod_info(INIT_CAP_SYSINFO, OLIVE_MOD_RAMFS, &ramfs_sz) == OLIVE_OK && ramfs_sz > 0) {
+        i64 rf_vmo = sys_vmo_create((usize)ramfs_sz);
+        check(rf_vmo > 0, "vmo_create ramfs");
+        u64 rf_va = 0;
+        check(sys_vmo_map((u32)rf_vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &rf_va) == OLIVE_OK,
+              "vmo_map ramfs");
+        check(sys_boot_mod_read(INIT_CAP_SYSINFO, OLIVE_MOD_RAMFS, (void *)rf_va, (usize)ramfs_sz)
+                  == (i64)ramfs_sz, "boot_mod_read ramfs");
+
+        i64 rpid = sys_proc_create("ramfs", &ramfs_proc);
+        check(rpid > 1 && ramfs_proc > 0, "proc_create ramfs");
+        u64 rf_entry = 0;
+        check(sys_proc_load_elf(ramfs_proc, (const void *)rf_va, (usize)ramfs_sz, &rf_entry) == OLIVE_OK,
+              "proc_load_elf ramfs");
+        /* Strict least privilege: write-only console + ramfs channel end, NO console read, NO sysinfo */
+        check(sys_proc_grant_cap(ramfs_proc, INIT_CAP_CONSOLE, INIT_CAP_CONSOLE,
+                                 RIGHT_WRITE) == OLIVE_OK,
+              "grant write-only console to ramfs");
+        check(sys_proc_grant_cap(ramfs_proc, fs_srv_ch, INIT_CAP_RAMFS,
+                                 RIGHT_SEND | RIGHT_RECV) == OLIVE_OK,
+              "grant channel end to ramfs");
+        check(sys_proc_start(ramfs_proc, rf_entry, 0, &ramfs_thr) == OLIVE_OK, "proc_start ramfs");
+        sys_vmo_unmap(rf_va, (usize)ramfs_sz);
+        sys_cap_close((u32)rf_vmo);
+        sys_cap_close(fs_srv_ch);
+        u_print("[INIT] Spawned isolated Ring 3 ramfs (pid=");
+        u_print_u64((u64)rpid);
+        u_print(")\n");
+    }
+
+    /* 7b. Create isolated IPC Channel pair connecting netd (PID 4) <-> desktop/shell */
+    u32 net_srv_ch = 0, net_cli_ch = 0;
+    bool has_netd = false;
+    check(sys_chan_create(&net_srv_ch, &net_cli_ch) == OLIVE_OK, "chan_create netd");
+    u64 netd_sz = 0;
+    if (sys_boot_mod_info(INIT_CAP_SYSINFO, OLIVE_MOD_NETD, &netd_sz) == OLIVE_OK && netd_sz > 0) {
+        i64 n_vmo = sys_vmo_create((usize)netd_sz);
+        check(n_vmo > 0, "vmo_create netd");
+        u64 n_va = 0;
+        check(sys_vmo_map((u32)n_vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &n_va) == OLIVE_OK,
+              "vmo_map netd");
+        check(sys_boot_mod_read(INIT_CAP_SYSINFO, OLIVE_MOD_NETD, (void *)n_va, (usize)netd_sz)
+                  == (i64)netd_sz, "boot_mod_read netd");
+        u32 n_proc = 0, n_thr = 0;
+        i64 npid = sys_proc_create("netd", &n_proc);
+        check(npid > 1 && n_proc > 0, "proc_create netd");
+        u64 n_entry = 0;
+        check(sys_proc_load_elf(n_proc, (const void *)n_va, (usize)netd_sz, &n_entry) == OLIVE_OK,
+              "proc_load_elf netd");
+        check(sys_proc_grant_cap(n_proc, INIT_CAP_CONSOLE, INIT_CAP_CONSOLE,
+                                 RIGHT_WRITE) == OLIVE_OK, "grant console to netd");
+        check(sys_proc_grant_cap(n_proc, INIT_CAP_SYSINFO, INIT_CAP_SYSINFO,
+                                 RIGHT_READ | RIGHT_DUPLICATE) == OLIVE_OK, "grant sysinfo to netd");
+        check(sys_proc_grant_cap(n_proc, net_srv_ch, INIT_CAP_NETD,
+                                 RIGHT_SEND | RIGHT_RECV) == OLIVE_OK, "grant net channel to netd");
+        check(sys_proc_start(n_proc, n_entry, 0, &n_thr) == OLIVE_OK, "proc_start netd");
+        sys_vmo_unmap(n_va, (usize)netd_sz);
+        sys_cap_close((u32)n_vmo);
+        sys_cap_close(net_srv_ch);
+        has_netd = true;
+        u_print("[INIT] Spawned isolated Ring 3 netd (pid=");
+        u_print_u64((u64)npid);
+        u_print(")\n");
+    }
+
+    /* 8. Spawn isolated PID 3 desktop.elf (GUI) when framebuffer >= 640x480, else shell.elf */
+    u64 gui_sz = 0;
+    bool launched_gui = false;
+    if (si.fb_width >= 640 && si.fb_height >= 480 &&
+        sys_boot_mod_info(INIT_CAP_SYSINFO, OLIVE_MOD_DESKTOP, &gui_sz) == OLIVE_OK && gui_sz > 0) {
+        i64 g_vmo = sys_vmo_create((usize)gui_sz);
+        check(g_vmo > 0, "vmo_create desktop");
+        u64 g_va = 0;
+        check(sys_vmo_map((u32)g_vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &g_va) == OLIVE_OK,
+              "vmo_map desktop");
+        check(sys_boot_mod_read(INIT_CAP_SYSINFO, OLIVE_MOD_DESKTOP, (void *)g_va, (usize)gui_sz)
+                  == (i64)gui_sz, "boot_mod_read desktop");
+
+        u32 g_proc = 0;
+        i64 gpid = sys_proc_create("desktop", &g_proc);
+        check(gpid > 1 && g_proc > 0, "proc_create desktop");
+        u64 g_entry = 0;
+        check(sys_proc_load_elf(g_proc, (const void *)g_va, (usize)gui_sz, &g_entry) == OLIVE_OK,
+              "proc_load_elf desktop");
+        check(sys_proc_grant_cap(g_proc, INIT_CAP_CONSOLE, INIT_CAP_CONSOLE,
+                                 RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE) == OLIVE_OK,
+              "grant console to desktop");
+        check(sys_proc_grant_cap(g_proc, INIT_CAP_SYSINFO, INIT_CAP_SYSINFO,
+                                 RIGHT_READ | RIGHT_DUPLICATE) == OLIVE_OK,
+              "grant sysinfo to desktop");
+        check(sys_proc_grant_cap(g_proc, fs_cli_ch, INIT_CAP_RAMFS,
+                                 RIGHT_SEND | RIGHT_RECV) == OLIVE_OK,
+              "grant ramfs channel to desktop");
+        sys_cap_close(fs_cli_ch);
+        if (has_netd) {
+            check(sys_proc_grant_cap(g_proc, net_cli_ch, INIT_CAP_NETD,
+                                     RIGHT_SEND | RIGHT_RECV) == OLIVE_OK,
+                  "grant netd channel to desktop");
+            sys_cap_close(net_cli_ch);
+        }
+
+        u32 g_thr = 0;
+        check(sys_proc_start(g_proc, g_entry, 0, &g_thr) == OLIVE_OK, "proc_start desktop");
+        sys_vmo_unmap(g_va, (usize)gui_sz);
+        sys_cap_close((u32)g_vmo);
+
+        u_print("[INIT] Spawned isolated Ring 3 desktop (pid=");
+        u_print_u64((u64)gpid);
+        u_print(")\n");
+        launched_gui = true;
+        sys_thread_join(g_thr);
+        sys_cap_close(g_thr);
+        sys_cap_close(g_proc);
+    }
+
+    /* Fallback: Spawn isolated PID 3 shell.elf (text console mode) */
+    u64 shell_sz = 0;
+    if (!launched_gui &&
+        sys_boot_mod_info(INIT_CAP_SYSINFO, OLIVE_MOD_SHELL, &shell_sz) == OLIVE_OK && shell_sz > 0) {
+        i64 sh_vmo = sys_vmo_create((usize)shell_sz);
+        check(sh_vmo > 0, "vmo_create shell");
+        u64 sh_va = 0;
+        check(sys_vmo_map((u32)sh_vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &sh_va) == OLIVE_OK,
+              "vmo_map shell");
+        check(sys_boot_mod_read(INIT_CAP_SYSINFO, OLIVE_MOD_SHELL, (void *)sh_va, (usize)shell_sz)
+                  == (i64)shell_sz, "boot_mod_read shell");
+
+        u32 sh_proc = 0;
+        i64 pid = sys_proc_create("shell", &sh_proc);
+        check(pid > 1 && sh_proc > 0, "proc_create shell");
+        u64 sh_entry = 0;
+        check(sys_proc_load_elf(sh_proc, (const void *)sh_va, (usize)shell_sz, &sh_entry) == OLIVE_OK,
+              "proc_load_elf shell");
+        check(sys_proc_grant_cap(sh_proc, INIT_CAP_CONSOLE, INIT_CAP_CONSOLE,
+                                 RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE) == OLIVE_OK,
+              "grant console to shell");
+        check(sys_proc_grant_cap(sh_proc, INIT_CAP_SYSINFO, INIT_CAP_SYSINFO,
+                                 RIGHT_READ | RIGHT_DUPLICATE) == OLIVE_OK,
+              "grant sysinfo to shell");
+        check(sys_proc_grant_cap(sh_proc, fs_cli_ch, INIT_CAP_RAMFS,
+                                 RIGHT_SEND | RIGHT_RECV) == OLIVE_OK,
+              "grant ramfs channel to shell");
+        sys_cap_close(fs_cli_ch);
+
+        u32 sh_thr = 0;
+        check(sys_proc_start(sh_proc, sh_entry, 0, &sh_thr) == OLIVE_OK, "proc_start shell");
+        sys_vmo_unmap(sh_va, (usize)shell_sz);
+        sys_cap_close((u32)sh_vmo);
+
+        u_print("[INIT] Spawned isolated Ring 3 shell (pid=");
+        u_print_u64((u64)pid);
+        u_print(")\n");
+        sys_thread_join(sh_thr);
+        sys_cap_close(sh_thr);
+        sys_cap_close(sh_proc);
+    }
+
+    for (;;) {
+        sys_sleep_ms(1000);
+    }
+}

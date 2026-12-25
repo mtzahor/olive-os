@@ -1,0 +1,25 @@
+#pragma once
+
+#include "thread.h"
+#include "sync/spinlock.h"
+
+struct CpuLocal;
+
+void    sched_init_bsp(void);
+void    sched_init_ap(struct CpuLocal *cpu);
+void    sched_add_thread(Thread *t);
+Thread *sched_current(void);
+void    sched_wake(Thread *t);
+void    sched_block(void);
+void    sched_block_release(Spinlock *lk);
+void    sched_sleep_ms(u64 ms);
+void    sched_yield(void);
+void    sched_on_tick(void);
+void    sched_after_switch(void);
+i64     sched_join_thread(Thread *target);
+void    sched_reap_thread(Thread *target);
+void    sched_set_zombie_and_exit(i64 code) NORETURN;
+u32     sched_thread_count(void);
+u32     sched_snapshot(char *buf, usize max_len);
+NORETURN void sched_start_bsp(void);
+NORETURN void sched_start_ap(struct CpuLocal *cpu);

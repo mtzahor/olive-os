@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Headless QEMU+OVMF end-to-end smoke test for Olive Microkernel."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+
+REQUIRED_MARKERS = [
+    "[TEST] WiFi crypto (PBKDF2, PRF-384, AES-KW, AES-CCMP): PASS",
+    "[TEST] rtw89 self-tests: PASS",
+    "[TEST] Kernel self-tests passed (PMM, VMM, Heap, HID, WiFiCrypto, RTW89)",
+    "S5=1(",
+    "[SMP]  Brought up 3/3 APs (4 total cores online)",
+    "[PCI]  Enumerated",
+    "[PS2]  AUX mouse/touchpad active",
+    "[PS2]  i8042 active",
+    "HID Keyboard",
+    "HID Mouse",
+    "[INIT] PASS: Capability attenuation & escalation denial",
+    "[INIT] PASS: Channel IPC + capability transfer",
+    "[INIT] PASS: Notification + preemptive thread + sleep",
+    "[INIT] PASS: Synchronous Endpoint rendezvous IPC (1000+337=1337)",
+    "[INIT] PASS: VMO zero-copy shared memory + RO protection",
+    "[INIT] ALL RING-3 CHECKS PASSED - OLIVE MICROKERNEL READY",
+    "[INIT] Spawned isolated Ring 3 ramfs (pid=2)",
+    "[RAMFS] Isolated Ring 3 RAMFS server online",
+    "[NET]  Intel e1000e (82574L) online",
+    "[INIT] Spawned isolated Ring 3 netd (pid=3)",
+    "[NETD] Crypto self-tests PASS (SHA-256, X25519, AES-128-GCM, ChaCha20-Poly1305)",
+    "[NETD] Ring 3 netd online (ip=10.0.2.15",
+    "[INIT] Spawned isolated Ring 3 desktop (pid=4)",
+    "[DESKTOP] Olive GUI online",
+    "reply from 10.0.2.2",
+    "RTL8851BE",
+    "cpu3 [AP ] ONLINE",
+    "USB-xHCI",
+    "bar0=0x",
+    "HID kbd",
+    "HID mouse",
+    "Pointer:",
+    "slot=1  CONSOLE",
+    "slot=2  SYSINFO",
+    "slot=3  CHANNEL",
+    "README.TXT",
+    "hello-microkernel",
+    "ramfs/ramfs",
+    "desktop/desktop",
+    "200 round-trips:",
+    "SSE2/FPU PASS",
+    "olive-gui-ok",
+    "Shutting down...",
+]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ovmf", required=True)
+    parser.add_argument("--image", required=True)
+    parser.add_argument("--timeout", type=float, default=25.0)
+    args = parser.parse_args()
+
+    cmd = [
+        "qemu-system-x86_64",
+        "-machine", "q35,accel=tcg",
+        "-cpu", "qemu64,+apic,+x2apic",
+        "-smp", "4",
+        "-m", "512M",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-kbd,bus=xhci.0",
+        "-device", "usb-mouse,bus=xhci.0",
+        "-netdev", "user,id=net0",
+        "-device", "e1000e,netdev=net0",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={args.ovmf}",
+        "-drive", f"format=raw,file={args.image},snapshot=on,file.locking=off",
+        "-display", "none",
+        "-serial", "stdio",
+        "-no-reboot",
+    ]
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=0,
+    )
+    chunks: list[str] = []
+    full = ""
+    start = time.monotonic()
+    sent_cmds = False
+    shutdown_sent_at: float | None = None
+    commands = [
+        "help", "cpus", "lspci", "lsusb", "input", "net", "ping 10.0.2.2", "caps",
+        "ls", "write NOTE.TXT hello-microkernel", "cat NOTE.TXT", "rm NOTE.TXT",
+        "ps", "ipcbench", "fputest", "echo olive-gui-ok", "shutdown",
+    ]
+    cmd_idx = 0
+    last_send = 0.0
+    exited_cleanly = False
+
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        fd = proc.stdout.fileno()
+        while time.monotonic() - start < args.timeout:
+            r, _, _ = select.select([fd], [], [], 0.1)
+            if r:
+                raw = os.read(fd, 4096)
+                if not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace")
+                chunks.append(text)
+                full = "".join(chunks)
+                sys.stdout.write(text)
+                sys.stdout.flush()
+                if "[PANIC]" in full or "[INIT] FAIL:" in full:
+                    break
+
+            if proc.poll() is not None:
+                break
+
+            if not sent_cmds and "[DESKTOP] Olive GUI online" in full:
+                sent_cmds = True
+                last_send = time.monotonic()
+
+            if sent_cmds and cmd_idx < len(commands) and (time.monotonic() - last_send) > 0.35:
+                cmd_str = commands[cmd_idx]
+                line = cmd_str + "\n"
+                proc.stdin.write(line.encode("ascii"))
+                proc.stdin.flush()
+                if cmd_str == "shutdown":
+                    shutdown_sent_at = time.monotonic()
+                cmd_idx += 1
+                last_send = time.monotonic()
+
+            if shutdown_sent_at is not None and (time.monotonic() - shutdown_sent_at) > 5.0:
+                break
+
+        if shutdown_sent_at is not None:
+            try:
+                rc = proc.wait(timeout=5.0)
+                exited_cleanly = (rc == 0)
+            except subprocess.TimeoutExpired:
+                exited_cleanly = False
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    missing = [m for m in REQUIRED_MARKERS if m not in full]
+    if missing or "[PANIC]" in full or "[INIT] FAIL:" in full:
+        print("\n[TEST FAILED] Missing markers:", missing, file=sys.stderr)
+        return 1
+    if not exited_cleanly:
+        print("\n[TEST FAILED] QEMU did not exit cleanly with code 0 after 'shutdown'!", file=sys.stderr)
+        return 1
+    print("\n[TEST OK] All SMP, PCIe, e1000e, netd (TLS 1.3), PS/2 AUX, USB xHCI, Ring-3 IPC, GUI Desktop, and clean ACPI shutdown checks passed!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

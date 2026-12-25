@@ -1,0 +1,94 @@
+#include "idt.h"
+#include "gdt.h"
+#include "cpu.h"
+#include "console/kprintf.h"
+#include "lib/string.h"
+
+typedef struct {
+    u16 offset_lo;
+    u16 selector;
+    u8  ist;
+    u8  type_attr;
+    u16 offset_mid;
+    u32 offset_hi;
+    u32 reserved;
+} PACKED IdtEntry;
+
+typedef struct {
+    u16 limit;
+    u64 base;
+} PACKED Idtr;
+
+static IdtEntry g_idt[256] __attribute__((aligned(16)));
+static IrqHandler g_handlers[256];
+
+extern u64 isr_stub_table[256];
+
+static const char *const g_exc_names[32] = {
+    "Divide Error (#DE)", "Debug (#DB)", "NMI", "Breakpoint (#BP)",
+    "Overflow (#OF)", "Bound Range (#BR)", "Invalid Opcode (#UD)", "Device Not Available (#NM)",
+    "Double Fault (#DF)", "Coprocessor Segment", "Invalid TSS (#TS)", "Segment Not Present (#NP)",
+    "Stack Fault (#SS)", "General Protection (#GP)", "Page Fault (#PF)", "Reserved",
+    "x87 FPU (#MF)", "Alignment Check (#AC)", "Machine Check (#MC)", "SIMD FP (#XM)",
+    "Virtualization (#VE)", "Control Protection (#CP)", "Reserved", "Reserved",
+    "Reserved", "Reserved", "Reserved", "Reserved",
+    "Hypervisor Injection", "VMM Communication", "Security Exception", "Reserved"
+};
+
+static void set_gate(u8 vec, u64 handler, u8 ist, u8 type_attr) {
+    g_idt[vec].offset_lo = (u16)(handler & 0xFFFF);
+    g_idt[vec].selector = SEL_KERNEL_CS;
+    g_idt[vec].ist = ist & 0x7;
+    g_idt[vec].type_attr = type_attr;
+    g_idt[vec].offset_mid = (u16)((handler >> 16) & 0xFFFF);
+    g_idt[vec].offset_hi = (u32)((handler >> 32) & 0xFFFFFFFF);
+    g_idt[vec].reserved = 0;
+}
+
+void idt_load(void) {
+    Idtr idtr = {
+        .limit = sizeof(g_idt) - 1,
+        .base = (u64)g_idt,
+    };
+    __asm__ volatile("lidt %0" :: "m"(idtr) : "memory");
+}
+
+void idt_init(void) {
+    memset(g_idt, 0, sizeof(g_idt));
+    memset(g_handlers, 0, sizeof(g_handlers));
+
+    for (u32 i = 0; i < 256; i++) {
+        u8 ist = (i == 8) ? 1 : 0; /* Double Fault uses IST1 */
+        set_gate((u8)i, isr_stub_table[i], ist, 0x8E); /* Interrupt gate, DPL 0 */
+    }
+
+    idt_load();
+}
+
+void idt_register_handler(u8 vector, IrqHandler handler) {
+    g_handlers[vector] = handler;
+}
+
+void isr_dispatch(InterruptFrame *frame) {
+    u8 vec = (u8)frame->vector;
+    if (g_handlers[vec]) {
+        g_handlers[vec](frame);
+        return;
+    }
+
+    if (vec < 32) {
+        u64 cr2 = read_cr2();
+        u64 cr3 = read_cr3();
+        bool from_user = (frame->cs & 3) == 3;
+        u64 pml4_e = ((u64 *)(cr3 + HHDM_BASE))[(cr2 >> 39) & 0x1FF];
+        kprintf("\n[EXCEPTION] %s (vec=%u err=0x%lx cr2=0x%lx cr3=0x%lx pml4e=0x%lx user=%u)\n",
+                g_exc_names[vec], (u32)vec, frame->err_code, cr2, cr3, pml4_e, from_user ? 1U : 0U);
+        kprintf("  RIP=%p CS=0x%lx RFLAGS=0x%lx RSP=%p SS=0x%lx\n",
+                (void *)frame->rip, frame->cs, frame->rflags, (void *)frame->rsp, frame->ss);
+        kprintf("  RAX=%p RBX=%p RCX=%p RDX=%p\n",
+                (void *)frame->rax, (void *)frame->rbx, (void *)frame->rcx, (void *)frame->rdx);
+        kprintf("  RSI=%p RDI=%p RBP=%p\n",
+                (void *)frame->rsi, (void *)frame->rdi, (void *)frame->rbp);
+        kpanic("Unhandled CPU exception: %s", g_exc_names[vec]);
+    }
+}
