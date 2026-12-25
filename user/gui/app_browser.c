@@ -705,7 +705,7 @@ static void draw_home_page(BrowserTab *tab, i32 x, i32 y, i32 w, i32 h) {
     }
     gfx_draw_text(&g_font_mono13, lx + 20, cy + 42, ip_line, g_th->accent);
     gfx_draw_text(&g_font_ui12, lx + 20, cy + 62,
-                  g_net_status.has_rtw89 ? "WiFi: RTL8851BE PCIe detected (awaiting rtw8851b_fw.bin)"
+                  g_net_status.has_rtw89 ? "WiFi: RTL8851BE PCIe active (native rtw89 + WPA2-PSK/CCMP)"
                                          : "WiFi: RTL8851BE probe ready for Intel N150 hardware",
                   g_th->text_muted);
 
@@ -899,7 +899,7 @@ static void browser_draw(Window *win, i32 cx, i32 cy, i32 cw, i32 ch) {
     }
     /* New tab + button */
     if (tx + 30 < cx + cw) {
-        gfx_fill_rrect(tx, cy + 6, 24, 23, 6, ARGB(22, 255, 255, 255));
+        gfx_fill_rrect(tx, cy + 6, 24, 23, 6, g_th->pill_bg);
         gfx_draw_text_center(&g_font_ui14, (Rect){ tx, cy + 6, 24, 23 }, "+", g_th->text_secondary);
     }
 
@@ -912,8 +912,8 @@ static void browser_draw(Window *win, i32 cx, i32 cy, i32 cw, i32 ch) {
     for (int i = 0; i < 3; i++) {
         i32 bcx = cx + 10 + i * 32 + 13;
         i32 bcy = ny + 22;
-        gfx_fill_circle(bcx, bcy, 13, ARGB(18, 255, 255, 255));
-        gfx_stroke_circle(bcx, bcy, 13, ARGB(26, 255, 255, 255));
+        gfx_fill_circle(bcx, bcy, 13, g_th->pill_bg);
+        gfx_stroke_circle(bcx, bcy, 13, g_th->border_subtle);
         if (i == 0) {
             gfx_draw_chevron(bcx - 1, bcy, 8, 0, g_th->text_primary, 2);
         } else if (i == 1) {
@@ -977,7 +977,7 @@ static void browser_draw(Window *win, i32 cx, i32 cy, i32 cw, i32 ch) {
     i32 bx = cx + 12;
     for (int i = 0; i < 4; i++) {
         i32 pw = gfx_text_w(&g_font_ui12, bm_lbl[i]) + 16;
-        gfx_fill_rrect(bx, by + 4, pw, 20, 10, ARGB(20, 255, 255, 255));
+        gfx_fill_rrect(bx, by + 4, pw, 20, 10, g_th->pill_bg);
         gfx_draw_text(&g_font_ui12, bx + 8, by + 7, bm_lbl[i], g_th->text_secondary);
         bx += pw + 8;
     }
@@ -1019,7 +1019,7 @@ static void browser_draw(Window *win, i32 cx, i32 cy, i32 cw, i32 ch) {
         i32 th = (vh * vh) / tab->total_h;
         if (th < 28) th = 28;
         i32 ty = vy + 6 + ((vh - th - 14) * tab->scroll_y) / (max_sc > 0 ? max_sc : 1);
-        gfx_fill_rrect(cx + cw - 8, ty, 4, th, 2, ARGB(95, 220, 232, 210));
+        gfx_fill_rrect(cx + cw - 8, ty, 4, th, 2, g_th->border_light);
     }
 
     /* 5. Security Inspector Popover */

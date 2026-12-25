@@ -87,12 +87,13 @@ void timer_init(void) {
     }
     g_tsc_start = rdtsc();
 
-    /* Calibrate Local APIC timer over 10 ms (100 Hz) */
+    /* Calibrate Local APIC timer over 1/TIMER_HZ seconds (4 ms at 250 Hz) */
+    const u64 tick_ns = 1000000000ULL / TIMER_HZ;
     apic_write(LAPIC_REG_TIMER_DIV, 0x3); /* divide by 16 */
     if (g_hpet) {
         apic_write(LAPIC_REG_LVT_TIMER, (1U << 16)); /* masked */
         apic_write(LAPIC_REG_TIMER_INIT, 0xFFFFFFFFU);
-        hpet_wait_ns(10000000ULL); /* 10 ms = 1/TIMER_HZ */
+        hpet_wait_ns(tick_ns);
         u32 curr = apic_read(LAPIC_REG_TIMER_CURR);
         g_lapic_ticks_per_irq = 0xFFFFFFFFU - curr;
     }

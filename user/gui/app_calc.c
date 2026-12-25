@@ -157,16 +157,16 @@ void app_calc_init(void) {
 
 static void calc_draw(Window *win, i32 cx, i32 cy, i32 cw, i32 ch) {
     (void)win;
-    gfx_fill_rect(cx, cy, cw, ch, g_th->win_bg);
+    /* Transparent over WM's frosted-glass window surface */
 
-    /* Open transparent display area */
+    /* Open translucent display area */
     Rect disp = { cx + 14, cy + 12, cw - 28, 86 };
     i32 ew = gfx_text_w(&g_font_ui12, g_expr);
     gfx_draw_text(&g_font_ui12, disp.x + disp.w - ew - 10, disp.y + 16, g_expr, g_th->text_muted);
 
     i32 dw = gfx_text_w(&g_font_ui28, g_disp);
     gfx_draw_text(&g_font_ui28, disp.x + disp.w - dw - 10, disp.y + 42, g_disp, g_th->text_primary);
-    gfx_hline(disp.x + 4, disp.y + disp.h - 2, disp.w - 8, ARGB(22, 255, 255, 255));
+    gfx_hline(disp.x + 4, disp.y + disp.h - 2, disp.w - 8, g_th->border_subtle);
 
     /* 4x5 pill-shaped tactile key grid */
     i32 gx = cx + 14, gy = cy + 112;
@@ -195,10 +195,10 @@ static void calc_draw(Window *win, i32 cx, i32 cy, i32 cw, i32 ch) {
                      : g_th->accent_soft;
             fg = g_th->accent;
         } else if (is_fn) {
-            bg = hov ? ARGB(52, 255, 255, 255) : g_th->card_bg;
+            bg = hov ? g_th->surface_hover : g_th->card_bg;
             fg = g_th->text_secondary;
         } else if (hov) {
-            bg = ARGB(60, 255, 255, 255);
+            bg = g_th->surface_hover;
         }
 
         gfx_fill_rrect(br.x, br.y, br.w, br.h, kr, bg);
@@ -207,7 +207,7 @@ static void calc_draw(Window *win, i32 cx, i32 cy, i32 cw, i32 ch) {
                                  ARGB(55, 255, 255, 255), ARGB(0, 255, 255, 255));
         }
         gfx_stroke_rrect(br.x, br.y, br.w, br.h, kr,
-                         is_eq ? ARGB(80, 255, 255, 255) : ARGB(26, 255, 255, 255));
+                         is_eq ? g_th->glass_hi : g_th->border_subtle);
         const char *lbl = (i == 18) ? "+/-" : g_labels[i];
         gfx_draw_text_center(is_fn || i == 18 ? &g_font_ui14 : &g_font_ui17, br, lbl, fg);
     }

@@ -122,10 +122,11 @@ typedef enum {
 #define OLIVE_DIAG_WIFI_SCAN 8
 
 /* Boot module indices */
-#define OLIVE_MOD_SHELL    0
-#define OLIVE_MOD_RAMFS    1
-#define OLIVE_MOD_DESKTOP  2
-#define OLIVE_MOD_NETD     3
+#define OLIVE_MOD_SHELL      0
+#define OLIVE_MOD_RAMFS      1
+#define OLIVE_MOD_DESKTOP    2
+#define OLIVE_MOD_NETD       3
+#define OLIVE_MOD_WALLPAPERS 4
 
 /* VMO map protection flags */
 #define VMO_PROT_READ   (1ULL << 0)

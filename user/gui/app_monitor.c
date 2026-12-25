@@ -79,16 +79,17 @@ static void mon_on_tick(Window *win, u64 now_ns) {
     g_sample_idx = (g_sample_idx + 1) % HIST_SAMPLES;
 
     refresh_diag_if_needed(now_ns);
-    wm_request_redraw();
+    if (win) wm_request_redraw_rect(win->rect);
+    else wm_request_redraw();
 }
 
 static void draw_sparkline(Rect r, const u32 *samples, u32 color) {
-    gfx_fill_rrect(r.x, r.y, r.w, r.h, 6, ARGB(105, 0, 0, 0));
-    gfx_stroke_rrect(r.x, r.y, r.w, r.h, 6, ARGB(22, 255, 255, 255));
+    gfx_fill_rrect(r.x, r.y, r.w, r.h, 6, g_th->term_bg);
+    gfx_stroke_rrect(r.x, r.y, r.w, r.h, 6, g_th->border_subtle);
     if (r.w < 12 || r.h < 12) return;
     /* Subtle horizontal guide lines */
-    gfx_hline(r.x + 6, r.y + r.h / 2, r.w - 12, ARGB(18, 255, 255, 255));
-    gfx_hline(r.x + 6, r.y + r.h / 4, r.w - 12, ARGB(10, 255, 255, 255));
+    gfx_hline(r.x + 6, r.y + r.h / 2, r.w - 12, g_th->border_subtle);
+    gfx_hline(r.x + 6, r.y + r.h / 4, r.w - 12, g_th->border_subtle);
 
     i32 inner_x = r.x + 6;
     i32 inner_w = r.w - 12;
@@ -136,7 +137,7 @@ static void draw_card_box(i32 x, i32 y, i32 w, i32 h) {
 
 static void draw_feature_pill(i32 x, i32 y, const char *label, bool active, i32 *out_w) {
     i32 pw = gfx_text_w(&g_font_ui12, label) + 18;
-    gfx_fill_rrect(x, y, pw, 22, 11, active ? g_th->accent_soft : ARGB(22, 255, 255, 255));
+    gfx_fill_rrect(x, y, pw, 22, 11, active ? g_th->accent_soft : g_th->pill_bg);
     gfx_stroke_rrect(x, y, pw, 22, 11, active ? ARGB(90, (g_th->accent >> 16) & 0xFF, (g_th->accent >> 8) & 0xFF, g_th->accent & 0xFF) : g_th->border_subtle);
     gfx_draw_text(&g_font_ui12, x + 9, y + (22 - g_font_ui12.line_height) / 2,
                   label, active ? g_th->accent : g_th->text_muted);
@@ -175,14 +176,14 @@ static void draw_overview(i32 cx, i32 cy, i32 cw, i32 ch) {
     gfx_draw_text(&g_font_ui12, cx + pad + 14, y + 68, sub, g_th->text_secondary);
     /* Rounded progress bar with visible track */
     i32 bx = cx + pad + 14, bw = card_w - 86, by = y + 90;
-    gfx_fill_rrect(bx, by, bw, 8, 4, ARGB(36, 255, 255, 255));
+    gfx_fill_rrect(bx, by, bw, 8, 4, g_th->track_bg);
     i32 fw = (bw * (i32)(pct > 100 ? 100 : pct)) / 100;
     if (fw < 10 && pct > 0) fw = 10;
     if (fw > 0) gfx_fill_rrect(bx, by, fw, 8, 4, g_th->accent);
     /* Ring gauge on the right side of the Memory card */
     i32 rcx = cx + pad + card_w - 38;
     i32 rcy = y + 58;
-    gfx_draw_arc(rcx, rcy, 22, 6, 0.0f, 1.0f, ARGB(36, 255, 255, 255));
+    gfx_draw_arc(rcx, rcy, 22, 6, 0.0f, 1.0f, g_th->track_bg);
     float frac = (float)(pct > 100 ? 100 : pct) / 100.0f;
     if (frac < 0.02f && pct > 0) frac = 0.02f;
     if (frac > 0.0f) gfx_draw_arc(rcx, rcy, 22, 6, 0.0f, frac, g_th->accent);
@@ -268,11 +269,10 @@ static void draw_overview(i32 cx, i32 cy, i32 cw, i32 ch) {
         if (pad_h > 92) pad_h = 92;
         i32 pad_x = cx + pad + 14;
         i32 pad_y = y + 30;
-        gfx_fill_rrect(pad_x, pad_y, pad_w, pad_h, 8, ARGB(130, 0, 0, 0));
+        gfx_fill_rrect(pad_x, pad_y, pad_w, pad_h, 8, g_th->term_bg);
         gfx_stroke_rrect(pad_x, pad_y, pad_w, pad_h, 8, g_th->border_light);
-        /* Delicate crosshair grid inside trackpad */
-        gfx_hline(pad_x + 8, pad_y + pad_h / 2, pad_w - 16, ARGB(18, 255, 255, 255));
-        gfx_vline(pad_x + pad_w / 2, pad_y + 8, pad_h - 16, ARGB(18, 255, 255, 255));
+        gfx_hline(pad_x + 8, pad_y + pad_h / 2, pad_w - 16, g_th->border_subtle);
+        gfx_vline(pad_x + pad_w / 2, pad_y + 8, pad_h - 16, g_th->border_subtle);
         /* Live cursor glow dot */
         i32 dx = pad_x + 8 + ((pad_w - 16) * mx) / (i32)(g_fb_w ? g_fb_w : 1);
         i32 dy = pad_y + 8 + ((pad_h - 16) * my) / (i32)(g_fb_h ? g_fb_h : 1);
@@ -309,7 +309,18 @@ static void draw_overview(i32 cx, i32 cy, i32 cw, i32 ch) {
         g_append(cst, &cp, sizeof(cst), "x");
         g_fmt_u64(cst + cp, sizeof(cst) - cp, g_fb_h);
         if (ty + 66 < y + tele_h - 16) {
-            gfx_draw_text(&g_font_mono13, tx, ty + 66, cst, g_th->text_secondary);
+            WmPerfStats ps;
+            wm_get_perf_stats(&ps);
+            char fps_s[64];
+            usize fp = 0;
+            g_append(fps_s, &fp, sizeof(fps_s), "Disp   ");
+            fp += g_fmt_u64(fps_s + fp, sizeof(fps_s) - fp, ps.fps);
+            g_append(fps_s, &fp, sizeof(fps_s), " fps | ");
+            fp += g_fmt_u64(fps_s + fp, sizeof(fps_s) - fp, ps.frame_time_us / 1000U);
+            g_append(fps_s, &fp, sizeof(fps_s), "ms | ");
+            fp += g_fmt_u64(fps_s + fp, sizeof(fps_s) - fp, ps.dirty_pct);
+            g_append(fps_s, &fp, sizeof(fps_s), "%");
+            gfx_draw_text(&g_font_mono13, tx, ty + 66, fps_s, g_th->text_secondary);
         }
     }
 }
@@ -351,16 +362,16 @@ static void mon_draw(Window *win, i32 cx, i32 cy, i32 cw, i32 ch) {
     i32 bar_w = cw - 32;
     i32 bar_h = 30;
     /* Segmented control tab bar */
-    gfx_fill_rrect(bar_x, bar_y, bar_w, bar_h, 9, ARGB(70, 0, 0, 0));
-    gfx_stroke_rrect(bar_x, bar_y, bar_w, bar_h, 9, ARGB(22, 255, 255, 255));
+    gfx_fill_rrect(bar_x, bar_y, bar_w, bar_h, 9, g_th->sidebar_tint);
+    gfx_stroke_rrect(bar_x, bar_y, bar_w, bar_h, 9, g_th->border_subtle);
 
     i32 tw = bar_w / 5;
     for (int i = 0; i < 5; i++) {
         Rect tr = { bar_x + i * tw + 2, bar_y + 2, tw - 4, bar_h - 4 };
         if (g_tab == i) {
             gfx_fill_rrect(tr.x, tr.y, tr.w, tr.h, 7, g_th->card_bg_alt);
-            gfx_stroke_rrect(tr.x, tr.y, tr.w, tr.h, 7, ARGB(34, 255, 255, 255));
-            gfx_hline(tr.x + 7, tr.y, tr.w - 14, ARGB(50, 255, 255, 255));
+            gfx_stroke_rrect(tr.x, tr.y, tr.w, tr.h, 7, g_th->border_subtle);
+            gfx_hline(tr.x + 7, tr.y, tr.w - 14, g_th->glass_hi);
         }
         gfx_draw_text_center(&g_font_ui12, tr, tabs[i],
                              g_tab == i ? g_th->text_primary : g_th->text_secondary);

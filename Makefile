@@ -91,6 +91,7 @@ KERNEL_C_SRCS := \
 	kernel/lib/string.c \
 	kernel/console/serial.c \
 	kernel/console/fb.c \
+	kernel/console/bootsplash.c \
 	kernel/console/kprintf.c \
 	kernel/arch/x86_64/cpu.c \
 	kernel/arch/x86_64/gdt.c \
@@ -149,12 +150,15 @@ RAMFS_OBJS := \
 
 DESKTOP_SRCS := \
 	user/gui/gfx.c \
+	user/gui/wp_codec.c \
+	user/gui/bootsplash_ui.c \
 	user/gui/wm.c \
 	user/gui/app_terminal.c \
 	user/gui/app_monitor.c \
 	user/gui/app_files_notes.c \
 	user/gui/app_calc.c \
 	user/gui/app_browser.c \
+	user/gui/app_appearance.c \
 	user/gui/desktop_main.c
 
 DESKTOP_OBJS := \
@@ -261,12 +265,13 @@ $(NETD_OUT): $(NETD_OBJS) user/linker.ld
 	$(LD) $(USER_LDFLAGS) -o $@ $(NETD_OBJS)
 
 RTW_FW := firmware/rtw8851b_fw.bin
+WP_PAK := assets/wallpapers.pak
 
 fetch-fw:
 	@mkdir -p firmware
 	curl -fL -o $(RTW_FW) https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8851b_fw.bin
 
-$(IMAGE_OUT): $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(DESKTOP_OUT) $(NETD_OUT) $(wildcard $(RTW_FW)) tools/mkimage.py
+$(IMAGE_OUT): $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(DESKTOP_OUT) $(NETD_OUT) $(wildcard $(RTW_FW)) $(wildcard $(WP_PAK)) tools/mkimage.py
 	python3 tools/mkimage.py -o $@ \
 		EFI/BOOT/BOOTX64.EFI=$(EFI_OUT) \
 		EFI/OLIVE/KERNEL.ELF=$(KERNEL_OUT) \
@@ -275,7 +280,8 @@ $(IMAGE_OUT): $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(D
 		EFI/OLIVE/RAMFS.ELF=$(RAMFS_OUT) \
 		EFI/OLIVE/DESKTOP.ELF=$(DESKTOP_OUT) \
 		EFI/OLIVE/NETD.ELF=$(NETD_OUT) \
-		$(if $(wildcard $(RTW_FW)),EFI/OLIVE/RTW8851B.BIN=$(RTW_FW),)
+		$(if $(wildcard $(RTW_FW)),EFI/OLIVE/RTW8851B.BIN=$(RTW_FW),) \
+		$(if $(wildcard $(WP_PAK)),EFI/OLIVE/WALLPAPR.PAK=$(WP_PAK),)
 
 run: $(IMAGE_OUT)
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi

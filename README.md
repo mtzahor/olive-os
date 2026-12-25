@@ -19,7 +19,7 @@ A freestanding, RAM-only, capability-based `x86_64` UEFI microkernel written in 
   - **`init.elf` (PID 1)**: Runs capability, IPC, notification, endpoint, and VMO self-tests, then spawns isolated Ring 3 servers connected via capability channels.
   - **`ramfs.elf` (PID 2)**: RAM-only filesystem server with write-only console and no `SYSINFO` capability.
   - **`netd.elf` (PID 3)**: Userspace network daemon implementing IPv4, ARP, ICMP, DHCP, DNS (multi-retry with fallback servers and caching), TCP (64 KiB window, out-of-order reassembly, retransmission), **TLS 1.3** (`X25519`, `AES-128-GCM`, `ChaCha20-Poly1305`), and HTTP/HTTPS.
-  - **`desktop.elf` (PID 4)**: Dark-glass compositing desktop with anti-aliased fonts, themes (`Obsidian`, `Slate`, `Amber`), dock, top bar, and built-in apps: **Terminal**, **Olive Browser** (`http://`, `https://`, `olive://home`, `olive://network`), **Files**, **Notes**, **Calculator**, and **System Monitor**.
+  - **`desktop.elf` (PID 4)**: Vectorized dirty-rect frosted-glass display server with 250 Hz tick + instant input wakeup, `dt`-based spring animations (continuous Gaussian dock magnification, window snap/maximize springs, smooth wallpaper crossfades), Growing Olive Tree boot splash, `OLVW` wallpaper codec (`assets/wallpapers.pak` with 4 olive-tree and 5 theme backgrounds), 4 themes (**Olive Grove**, **Midnight Aurora**, **Desert Dusk**, and light-glass **Ivory Terrace**), and built-in apps: **Terminal**, **Olive Browser** (`http://`, `https://`, `olive://home`, `olive://network`), **Appearance Studio**, **Files**, **Notes**, **Calculator**, and **System Monitor**.
   - **`shell.elf`**: Serial/fallback interactive shell.
 
 ## Build & Run

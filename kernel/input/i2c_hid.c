@@ -467,7 +467,7 @@ static void i2c_hid_poll_thread(void *arg) {
         for (u32 i = 0; i < g_dev_count; i++) {
             if (g_devs[i].active) poll_one_dev(&g_devs[i]);
         }
-        sched_sleep_ms(8);
+        sched_sleep_ms(4);
     }
 }
 

@@ -69,6 +69,9 @@ typedef struct {
     u64 rtw_fw_phys_base;
     u64 rtw_fw_size;
 
+    u64 wallpaper_phys_base;
+    u64 wallpaper_size;
+
     u64 rsdp_phys;
     u32 rsdp_revision;
     u32 reserved0;

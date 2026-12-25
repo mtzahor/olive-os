@@ -12,3 +12,5 @@ void fb_write(const char *s, usize len);
 void fb_draw_status(const char *text);
 void fb_set_gui_active(bool active);
 bool fb_is_gui_active(void);
+void fb_set_splash_mode(bool active);
+bool fb_is_splash_mode(void);

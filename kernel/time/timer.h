@@ -2,7 +2,7 @@
 
 #include <olive/types.h>
 
-#define TIMER_HZ 100U /* 10 ms preemptive scheduling tick */
+#define TIMER_HZ 250U /* 4 ms preemptive scheduling tick for fluid UI & input */
 
 void timer_init(void);
 void timer_init_ap(void);

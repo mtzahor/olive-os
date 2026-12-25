@@ -424,7 +424,8 @@ static void exec_cmd(const char *raw) {
         term_println_c("RAM filesystem (IPC to PID 2):", 1);
         term_println_c("  ls  cat <f>  write <f> <txt>  rm <f>", 0);
         term_println_c("Desktop & power:", 1);
-        term_println_c("  open <browser|files|notes|calc|monitor>  theme <0|1|2>  clear", 0);
+        term_println_c("  open <browser|files|notes|calc|monitor|appearance>  theme <0-3>", 0);
+        term_println_c("  wallpaper [list|N]  bootsplash  fps  clear", 0);
         term_println_c("Network & TLS 1.3:", 1);
         term_println_c("  net  wifi [scan|connect <ssid> [pass]|disconnect]", 0);
         term_println_c("  ping <host>  nslookup <host>  curl <url>  reboot  shutdown", 0);
@@ -521,13 +522,55 @@ static void exec_cmd(const char *raw) {
         else if (u_strcmp(what, "calc") == 0) wm_open_app(APP_CALC);
         else if (u_strcmp(what, "monitor") == 0) wm_open_app(APP_MONITOR);
         else if (u_strcmp(what, "browser") == 0) wm_open_app(APP_BROWSER);
-        else term_println_c("  usage: open <browser|files|notes|calc|monitor>", 4);
+        else if (u_strcmp(what, "appearance") == 0) wm_open_app(APP_APPEARANCE);
+        else term_println_c("  usage: open <browser|files|notes|calc|monitor|appearance>", 4);
     } else if (starts_with(cmd, "theme")) {
         const char *arg = skip_ws(cmd + 5);
         if (arg[0] == '0') wm_set_theme(THEME_OBSIDIAN);
         else if (arg[0] == '1') wm_set_theme(THEME_SLATE);
         else if (arg[0] == '2') wm_set_theme(THEME_AMBER);
-        else term_println_c("  0=Obsidian  1=Slate  2=Amber", 3);
+        else if (arg[0] == '3') wm_set_theme(THEME_IVORY);
+        else term_println_c("  0=Olive Grove  1=Midnight Aurora  2=Desert Dusk  3=Ivory Terrace", 3);
+    } else if (starts_with(cmd, "wallpaper")) {
+        const char *arg = skip_ws(cmd + 9);
+        if (!*arg || u_strcmp(arg, "list") == 0) {
+            int n = wp_count();
+            for (int i = 0; i < n; i++) {
+                const OliveWpEntry *e = wp_meta(i);
+                if (!e) continue;
+                char line[80];
+                usize lp = 0;
+                g_append(line, &lp, sizeof(line), i == wm_get_wallpaper() ? " * " : "   ");
+                lp += g_fmt_u64(line + lp, sizeof(line) - lp, (u64)i);
+                g_append(line, &lp, sizeof(line), "  ");
+                g_append(line, &lp, sizeof(line), e->name);
+                term_println_c(line, i == wm_get_wallpaper() ? 1 : 0);
+            }
+        } else {
+            int idx = arg[0] - '0';
+            if (idx >= 0 && idx < wp_count()) wm_set_wallpaper(idx);
+            else term_println_c("  usage: wallpaper [list|0..N]", 4);
+        }
+    } else if (u_strcmp(cmd, "bootsplash") == 0) {
+        wm_play_bootsplash();
+    } else if (u_strcmp(cmd, "fps") == 0) {
+        WmPerfStats ps;
+        wm_get_perf_stats(&ps);
+        char line[96];
+        usize lp = 0;
+        g_append(line, &lp, sizeof(line), "  Display: ");
+        lp += g_fmt_u64(line + lp, sizeof(line) - lp, ps.fps);
+        g_append(line, &lp, sizeof(line), " fps  frame=");
+        lp += g_fmt_u64(line + lp, sizeof(line) - lp, ps.frame_time_us / 1000U);
+        g_append(line, &lp, sizeof(line), "ms  dirty=");
+        lp += g_fmt_u64(line + lp, sizeof(line) - lp, ps.dirty_pct);
+        g_append(line, &lp, sizeof(line), "%  cur=");
+        lp += g_fmt_u64(line + lp, sizeof(line) - lp, ps.cursor_frames);
+        g_append(line, &lp, sizeof(line), "  part=");
+        lp += g_fmt_u64(line + lp, sizeof(line) - lp, ps.partial_frames);
+        g_append(line, &lp, sizeof(line), "  full=");
+        g_fmt_u64(line + lp, sizeof(line) - lp, ps.full_frames);
+        term_println_c(line, 3);
     } else if (u_strcmp(cmd, "reboot") == 0) {
         term_println_c("Rebooting...", 4);
         wm_render();
@@ -549,7 +592,7 @@ void app_terminal_init(void) {
     g_input[0] = 0;
     push_line("Olive Desktop Terminal  //  Capability-Isolated Shell", 1);
     push_line("Ring 3 RAM-only microkernel  |  x86_64 UEFI  |  IPC -> ramfs (PID 2)", 2);
-    push_line("Type 'help' for commands, 'input' for touchpad status, 'open files' for GUI.", 3);
+    push_line("Type 'help' for commands, or press Alt+7 for Wallpapers & Themes.", 3);
     push_line("", 0);
 }
 
@@ -632,7 +675,7 @@ static void term_draw(Window *win, i32 cx, i32 cy, i32 cw, i32 ch) {
         i32 thumb_h = (track_h * vis) / total_rows;
         if (thumb_h < 24) thumb_h = 24;
         i32 thumb_y = cy + 8 + ((track_h - thumb_h) * (max_scroll - g_scroll)) / max_scroll;
-        gfx_fill_rrect(cx + cw - 9, thumb_y, 5, thumb_h, 3, ARGB(80, 255, 255, 255));
+        gfx_fill_rrect(cx + cw - 9, thumb_y, 5, thumb_h, 3, g_th->border_light);
     }
 }
 
@@ -708,11 +751,11 @@ static void term_on_scroll(Window *win, i32 dy) {
 }
 
 static void term_on_tick(Window *win, u64 now_ns) {
-    (void)win;
     if (now_ns - g_last_blink > 520000000ULL) {
         g_last_blink = now_ns;
         g_blink_on = !g_blink_on;
-        wm_request_redraw();
+        if (win) wm_request_redraw_rect(win->rect);
+        else wm_request_redraw();
     }
 }
 

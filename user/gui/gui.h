@@ -5,10 +5,11 @@
 #include <olive/input.h>
 #include <olive/net.h>
 #include <olive/syscall.h>
+#include <olive/wp_pak.h>
 #include "fonts_aa.h"
 
 /* ARGB color helper (0xAARRGGBB) */
-#define ARGB(a, r, g, b) (((u32)(a) << 24) | ((u32)(r) << 16) | ((u32)(g) << 8) | (u32)(b))
+#define ARGB(a, r, g, b) (((u32)(a) << 24) | ((u32)(r) << 16) | ((u32)(g) << 8) | ((u32)(b)))
 #define RGB(r, g, b)     ARGB(255, r, g, b)
 
 typedef struct {
@@ -17,24 +18,38 @@ typedef struct {
 
 typedef struct {
     const char *name;
-    /* Wallpaper radial gradient colors */
+    bool is_light;
+    u8   default_wp;
+    /* Fallback procedural gradient colors */
     u32 wp_base;
+    u32 wp_top;
     u32 wp_glow1;
     u32 wp_glow2;
     u32 wp_glow3;
-    u32 wp_grid;
+    u32 wp_glow4;
     /* Chrome & glass */
     u32 menubar_bg;       /* semi-transparent */
     u32 dock_bg;          /* semi-transparent */
-    u32 border_light;     /* 1px top specular */
-    u32 border_subtle;    /* hairline border */
-    /* Windows */
-    u32 win_bg;
+    u32 glass_tint;       /* ARGB tint over blurred wallpaper */
+    u32 glass_hi;         /* top specular rim/sheen */
+    u32 glass_border;     /* crisp hairline border */
+    u32 glass_shadow;     /* shadow base RGB (0x00RRGGBB) */
+    u32 border_light;     /* strong highlight edge */
+    u32 border_subtle;    /* hairline divider */
+    /* Windows & surfaces */
+    u32 win_bg;           /* opaque/high-alpha fallback surface */
+    u32 win_glass;        /* translucent tint blended over blurred wallpaper */
+    u32 win_border;       /* outer hairline */
     u32 win_title_active;
     u32 win_title_idle;
+    u32 title_top;
+    u32 sidebar_tint;     /* translucent inner sidebar tint */
     u32 card_bg;
     u32 card_bg_alt;
-    u32 term_bg;
+    u32 term_bg;          /* ARGB terminal/code pane */
+    u32 surface_hover;    /* neutral hover overlay */
+    u32 track_bg;         /* slider/progress/pill track */
+    u32 pill_bg;          /* subtle neutral pill fill */
     /* Typography */
     u32 text_primary;
     u32 text_secondary;
@@ -44,35 +59,31 @@ typedef struct {
     u32 accent_soft;      /* translucent tint */
     u32 accent_hover;
     u32 accent_text;      /* text drawn on accent bg */
+    u32 sel_bg;           /* menu/list active selection fill */
     /* Semantic */
     u32 danger;
     u32 warn;
     u32 ok;
     u32 info;
-    /* Extended aurora & glass palette */
-    u32 wp_top;      /* top-of-sky color (vertical base gradient top) */
-    u32 wp_glow4;    /* second aurora ribbon color */
-    u32 glass_tint;  /* ARGB tint over blurred wallpaper (menubar/dock/popovers/toasts) */
-    u32 win_border;  /* ARGB window outer hairline */
-    u32 title_top;   /* ARGB titlebar gradient top color (bottom = win_title_active) */
-    u32 sel_bg;      /* ARGB menu/list hover selection fill (text on it = accent_text) */
 } Theme;
 
 typedef enum {
-    THEME_OBSIDIAN = 0,
-    THEME_SLATE    = 1,
-    THEME_AMBER    = 2,
-    THEME_COUNT    = 3,
+    THEME_OBSIDIAN = 0, /* Olive Grove (dark botanical) */
+    THEME_SLATE    = 1, /* Midnight Aurora (cool dark) */
+    THEME_AMBER    = 2, /* Desert Dusk (warm dark) */
+    THEME_IVORY    = 3, /* Ivory Terrace (light glass) */
+    THEME_COUNT    = 4,
 } ThemeId;
 
 typedef enum {
-    APP_TERMINAL = 0,
-    APP_MONITOR  = 1,
-    APP_FILES    = 2,
-    APP_NOTES    = 3,
-    APP_CALC     = 4,
-    APP_BROWSER  = 5,
-    APP_COUNT    = 6,
+    APP_TERMINAL   = 0,
+    APP_MONITOR    = 1,
+    APP_FILES      = 2,
+    APP_NOTES      = 3,
+    APP_CALC       = 4,
+    APP_BROWSER    = 5,
+    APP_APPEARANCE = 6,
+    APP_COUNT      = 7,
 } AppId;
 
 typedef struct Window Window;
@@ -90,10 +101,14 @@ struct Window {
     const char *title;
     const char *subtitle;
     Rect rect;
+    Rect target_rect;
     Rect restore_rect;
     bool open;
     bool minimized;
     bool maximized;
+    bool animating_rect;
+    float open_anim;  /* 0..1 smooth pop-in / scale */
+    float open_vel;
     i32  min_w;
     i32  min_h;
     i32  z_order;
@@ -109,6 +124,7 @@ struct Window {
 /* Global graphics surface */
 extern u32 *g_backbuf;
 extern u32 *g_wallpaper;
+extern u32 *g_wp_prev;
 extern u32 *g_wallblur;
 extern u32  g_fb_w;
 extern u32  g_fb_h;
@@ -120,7 +136,7 @@ extern const Theme g_themes[THEME_COUNT];
 extern ThemeId g_theme_id;
 extern const Theme *g_th;
 
-/* String/utility helpers (freestanding) */
+/* String/utility helpers (freestanding, fast word/SSE2 copy) */
 void  g_memset(void *dst, int v, usize n);
 void  g_memcpy(void *dst, const void *src, usize n);
 void  g_strcpy_lim(char *dst, const char *src, usize cap);
@@ -137,12 +153,16 @@ Rect rect_intersect(Rect a, Rect b);
 Rect rect_union(Rect a, Rect b);
 
 /* Rendering API */
-void gfx_init(u32 *backbuf, u32 *wallpaper, u32 *wall_blur, volatile u32 *hw, u32 w, u32 h, u32 stride, u32 fmt);
+void gfx_init(u32 *backbuf, u32 *wallpaper, u32 *wp_prev, u32 *wall_blur, volatile u32 *hw,
+              u32 w, u32 h, u32 stride, u32 fmt);
 void gfx_set_clip(Rect r);
 void gfx_reset_clip(void);
 Rect gfx_get_clip(void);
 void gfx_build_wallpaper(const Theme *th);
+void gfx_build_blur(void);
 void gfx_blit_wallpaper(Rect r);
+void gfx_blend_wallpapers(u32 *dst, const u32 *a, const u32 *b, u32 t256, usize count);
+void gfx_blit_rgb565_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, const u16 *src, i32 sw, i32 sh);
 void gfx_present(Rect dirty);
 
 void gfx_blend_px(i32 x, i32 y, u32 col, u8 alpha);
@@ -151,6 +171,7 @@ void gfx_fill_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, u32 argb);
 void gfx_fill_rrect_bottom(i32 x, i32 y, i32 w, i32 h, i32 r, u32 argb);
 void gfx_fill_rrect_vgrad(i32 x, i32 y, i32 w, i32 h, i32 r, u32 top_argb, u32 bot_argb);
 void gfx_stroke_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, u32 argb);
+void gfx_stroke_rrect_thick(i32 x, i32 y, i32 w, i32 h, i32 r, i32 thick, u32 argb);
 void gfx_draw_shadow(i32 x, i32 y, i32 w, i32 h, i32 r, i32 spread, u8 max_alpha);
 void gfx_draw_shadow_ex(i32 x, i32 y, i32 w, i32 h, i32 r, i32 spread, u8 max_alpha, i32 off_y);
 void gfx_draw_glass_panel(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb, u32 border_argb, u32 top_spec_argb);
@@ -184,9 +205,31 @@ void gfx_draw_power_icon(i32 cx, i32 cy, u32 rgb);
 void gfx_draw_power_icon_sz(i32 cx, i32 cy, i32 size, u32 rgb);
 void gfx_draw_cursor(i32 x, i32 y, u32 accent);
 
-/* WM API */
+/* OLVW Wallpaper Gallery Codec */
+void wp_init(void);
+int  wp_count(void);
+const OliveWpEntry *wp_meta(int idx);
+void wp_draw_thumb(int idx, i32 x, i32 y, i32 w, i32 h, i32 r);
+bool wp_decode_to(int idx, u32 *dst_argb, u32 dst_w, u32 dst_h);
+
+/* Ring 3 Growing Olive Tree Boot Splash */
+void bootsplash_play(bool fast_fade);
+
+/* Display Server / WM API */
+typedef struct {
+    u32 fps;
+    u32 frame_time_us;
+    u32 dirty_pct;
+    u32 full_frames;
+    u32 cursor_frames;
+    u32 partial_frames;
+} WmPerfStats;
+
 void wm_init(void);
 void wm_set_theme(ThemeId id);
+void wm_set_wallpaper(int idx);
+int  wm_get_wallpaper(void);
+void wm_play_bootsplash(void);
 void wm_open_app(AppId id);
 void wm_focus_app(AppId id);
 void wm_request_redraw(void);
@@ -194,8 +237,10 @@ void wm_request_redraw_rect(Rect r);
 void wm_handle_event(const OliveInputEvent *ev);
 void wm_tick(u64 now_ns);
 void wm_render(void);
+bool wm_is_animating(void);
 void wm_get_cursor(i32 *x, i32 *y, u32 *btns);
 u64  wm_get_event_counts(u64 *out_moves, u64 *out_clicks);
+void wm_get_perf_stats(WmPerfStats *out);
 void wm_show_toast(const char *msg);
 void wm_open_power_menu(bool open);
 void wm_open_theme_menu(bool open);
@@ -231,6 +276,9 @@ const AppVTable *app_calc_vtable(void);
 void app_browser_init(void);
 const AppVTable *app_browser_vtable(void);
 void app_browser_navigate(const char *url);
+
+void app_appearance_init(void);
+const AppVTable *app_appearance_vtable(void);
 
 /* Shared netd IPC helpers */
 bool netd_get_status(OliveNetStatus *out);

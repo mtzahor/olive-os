@@ -2,6 +2,7 @@
 
 u32 *g_backbuf = NULL;
 u32 *g_wallpaper = NULL;
+u32 *g_wp_prev = NULL;
 u32 *g_wallblur = NULL;
 u32  g_fb_w = 0;
 u32  g_fb_h = 0;
@@ -14,122 +15,218 @@ static Rect g_clip = { 0, 0, 0, 0 };
 const Theme g_themes[THEME_COUNT] = {
     [THEME_OBSIDIAN] = {
         .name             = "Olive Grove",
+        .is_light         = false,
+        .default_wp       = 0, /* Ancient Olive Grove */
         .wp_base          = RGB(7, 11, 10),
+        .wp_top           = RGB(14, 24, 20),
         .wp_glow1         = RGB(104, 150, 52),
-        .wp_glow2         = RGB(20, 118, 104),
-        .wp_glow3         = RGB(176, 140, 58),
-        .wp_grid          = ARGB(0, 0, 0, 0),
-        .menubar_bg       = ARGB(140, 14, 20, 17),
-        .dock_bg          = ARGB(130, 18, 24, 20),
-        .border_light     = ARGB(55, 232, 245, 220),
-        .border_subtle    = ARGB(28, 210, 228, 198),
-        .win_bg           = ARGB(255, 21, 26, 22),
-        .win_title_active = ARGB(255, 26, 32, 27),
-        .win_title_idle   = ARGB(255, 22, 27, 23),
-        .card_bg          = ARGB(255, 28, 34, 29),
-        .card_bg_alt      = ARGB(255, 36, 43, 37),
-        .term_bg          = ARGB(255, 13, 17, 15),
-        .text_primary     = RGB(236, 241, 230),
-        .text_secondary   = RGB(166, 179, 156),
-        .text_muted       = RGB(108, 121, 100),
-        .accent           = RGB(168, 212, 96),
-        .accent_soft      = ARGB(44, 168, 212, 96),
-        .accent_hover     = RGB(190, 230, 120),
-        .accent_text      = RGB(14, 22, 10),
-        .danger           = RGB(239, 98, 92),
-        .warn             = RGB(240, 186, 78),
-        .ok               = RGB(130, 212, 122),
-        .info             = RGB(112, 190, 238),
-        .wp_top           = RGB(12, 20, 19),
+        .wp_glow2         = RGB(24, 118, 100),
+        .wp_glow3         = RGB(186, 148, 62),
         .wp_glow4         = RGB(70, 178, 120),
-        .glass_tint       = ARGB(140, 16, 22, 18),
-        .win_border       = ARGB(36, 220, 240, 210),
-        .title_top        = ARGB(255, 34, 41, 35),
-        .sel_bg           = ARGB(235, 150, 196, 84),
+        .menubar_bg       = ARGB(148, 12, 18, 15),
+        .dock_bg          = ARGB(142, 14, 20, 17),
+        .glass_tint       = ARGB(144, 14, 20, 16),
+        .glass_hi         = ARGB(62, 236, 248, 224),
+        .glass_border     = ARGB(42, 220, 238, 208),
+        .glass_shadow     = 0x000000,
+        .border_light     = ARGB(54, 232, 245, 220),
+        .border_subtle    = ARGB(30, 214, 230, 202),
+        .win_bg           = ARGB(242, 18, 24, 20),
+        .win_glass        = ARGB(172, 14, 20, 16),
+        .win_border       = ARGB(48, 226, 242, 212),
+        .win_title_active = ARGB(172, 22, 29, 24),
+        .win_title_idle   = ARGB(142, 18, 23, 19),
+        .title_top        = ARGB(188, 30, 38, 32),
+        .sidebar_tint     = ARGB(86, 6, 10, 8),
+        .card_bg          = ARGB(178, 26, 33, 27),
+        .card_bg_alt      = ARGB(204, 34, 42, 35),
+        .term_bg          = ARGB(102, 8, 12, 10),
+        .surface_hover    = ARGB(24, 255, 255, 255),
+        .track_bg         = ARGB(38, 255, 255, 255),
+        .pill_bg          = ARGB(26, 255, 255, 255),
+        .text_primary     = RGB(238, 243, 232),
+        .text_secondary   = RGB(172, 185, 162),
+        .text_muted       = RGB(114, 128, 106),
+        .accent           = RGB(168, 212, 96),
+        .accent_soft      = ARGB(46, 168, 212, 96),
+        .accent_hover     = RGB(192, 230, 122),
+        .accent_text      = RGB(14, 22, 10),
+        .sel_bg           = ARGB(232, 152, 198, 86),
+        .danger           = RGB(240, 98, 92),
+        .warn             = RGB(242, 188, 78),
+        .ok               = RGB(130, 214, 122),
+        .info             = RGB(114, 192, 238),
     },
     [THEME_SLATE] = {
         .name             = "Midnight Aurora",
-        .wp_base          = RGB(7, 9, 20),
-        .wp_glow1         = RGB(72, 88, 222),
-        .wp_glow2         = RGB(28, 160, 206),
-        .wp_glow3         = RGB(150, 72, 206),
-        .wp_grid          = ARGB(0, 0, 0, 0),
-        .menubar_bg       = ARGB(140, 14, 18, 34),
-        .dock_bg          = ARGB(130, 16, 22, 38),
-        .border_light     = ARGB(56, 200, 224, 255),
-        .border_subtle    = ARGB(28, 180, 205, 245),
-        .win_bg           = ARGB(255, 18, 22, 34),
-        .win_title_active = ARGB(255, 23, 28, 43),
-        .win_title_idle   = ARGB(255, 19, 23, 35),
-        .card_bg          = ARGB(255, 25, 31, 46),
-        .card_bg_alt      = ARGB(255, 32, 40, 58),
-        .term_bg          = ARGB(255, 11, 14, 24),
-        .text_primary     = RGB(232, 238, 248),
-        .text_secondary   = RGB(154, 169, 194),
-        .text_muted       = RGB(98, 114, 140),
-        .accent           = RGB(96, 178, 255),
-        .accent_soft      = ARGB(44, 96, 178, 255),
-        .accent_hover     = RGB(128, 198, 255),
-        .accent_text      = RGB(12, 20, 32),
-        .danger           = RGB(242, 98, 108),
-        .warn             = RGB(246, 190, 84),
-        .ok               = RGB(96, 214, 164),
-        .info             = RGB(122, 190, 255),
-        .wp_top           = RGB(14, 18, 42),
+        .is_light         = false,
+        .default_wp       = 4, /* Nordic Fjord Aurora */
+        .wp_base          = RGB(7, 10, 22),
+        .wp_top           = RGB(14, 20, 44),
+        .wp_glow1         = RGB(72, 96, 224),
+        .wp_glow2         = RGB(28, 162, 206),
+        .wp_glow3         = RGB(148, 76, 206),
         .wp_glow4         = RGB(56, 204, 190),
-        .glass_tint       = ARGB(140, 14, 18, 34),
-        .win_border       = ARGB(38, 200, 220, 255),
-        .title_top        = ARGB(255, 31, 37, 56),
-        .sel_bg           = ARGB(235, 86, 160, 250),
+        .menubar_bg       = ARGB(148, 11, 16, 30),
+        .dock_bg          = ARGB(142, 13, 19, 34),
+        .glass_tint       = ARGB(142, 12, 18, 34),
+        .glass_hi         = ARGB(64, 206, 228, 255),
+        .glass_border     = ARGB(44, 192, 218, 255),
+        .glass_shadow     = 0x000208,
+        .border_light     = ARGB(56, 200, 224, 255),
+        .border_subtle    = ARGB(30, 182, 206, 245),
+        .win_bg           = ARGB(242, 16, 21, 34),
+        .win_glass        = ARGB(168, 12, 17, 30),
+        .win_border       = ARGB(48, 200, 222, 255),
+        .win_title_active = ARGB(172, 20, 26, 42),
+        .win_title_idle   = ARGB(142, 16, 20, 32),
+        .title_top        = ARGB(188, 28, 35, 54),
+        .sidebar_tint     = ARGB(92, 5, 8, 18),
+        .card_bg          = ARGB(176, 22, 29, 46),
+        .card_bg_alt      = ARGB(202, 30, 38, 58),
+        .term_bg          = ARGB(108, 7, 11, 22),
+        .surface_hover    = ARGB(24, 255, 255, 255),
+        .track_bg         = ARGB(38, 255, 255, 255),
+        .pill_bg          = ARGB(26, 255, 255, 255),
+        .text_primary     = RGB(234, 240, 250),
+        .text_secondary   = RGB(158, 174, 200),
+        .text_muted       = RGB(104, 120, 148),
+        .accent           = RGB(96, 182, 255),
+        .accent_soft      = ARGB(46, 96, 182, 255),
+        .accent_hover     = RGB(130, 200, 255),
+        .accent_text      = RGB(10, 18, 30),
+        .sel_bg           = ARGB(234, 86, 164, 250),
+        .danger           = RGB(242, 100, 110),
+        .warn             = RGB(246, 192, 84),
+        .ok               = RGB(96, 214, 166),
+        .info             = RGB(122, 192, 255),
     },
     [THEME_AMBER] = {
         .name             = "Desert Dusk",
+        .is_light         = false,
+        .default_wp       = 6, /* Terracotta Dunes */
         .wp_base          = RGB(16, 9, 12),
+        .wp_top           = RGB(38, 16, 28),
         .wp_glow1         = RGB(232, 112, 52),
         .wp_glow2         = RGB(186, 58, 104),
         .wp_glow3         = RGB(250, 182, 82),
-        .wp_grid          = ARGB(0, 0, 0, 0),
-        .menubar_bg       = ARGB(140, 30, 18, 20),
-        .dock_bg          = ARGB(130, 30, 20, 20),
-        .border_light     = ARGB(54, 252, 224, 190),
-        .border_subtle    = ARGB(28, 230, 198, 168),
-        .win_bg           = ARGB(255, 25, 19, 19),
-        .win_title_active = ARGB(255, 32, 24, 23),
-        .win_title_idle   = ARGB(255, 26, 20, 19),
-        .card_bg          = ARGB(255, 34, 27, 25),
-        .card_bg_alt      = ARGB(255, 43, 34, 31),
-        .term_bg          = ARGB(255, 17, 12, 12),
-        .text_primary     = RGB(246, 236, 224),
-        .text_secondary   = RGB(184, 164, 146),
-        .text_muted       = RGB(124, 106, 90),
-        .accent           = RGB(242, 168, 76),
-        .accent_soft      = ARGB(44, 242, 168, 76),
-        .accent_hover     = RGB(255, 190, 108),
-        .accent_text      = RGB(26, 16, 8),
-        .danger           = RGB(238, 96, 86),
-        .warn             = RGB(245, 192, 74),
-        .ok               = RGB(144, 206, 118),
-        .info             = RGB(130, 184, 232),
-        .wp_top           = RGB(38, 16, 28),
         .wp_glow4         = RGB(240, 124, 92),
-        .glass_tint       = ARGB(140, 30, 18, 20),
-        .win_border       = ARGB(36, 255, 225, 200),
-        .title_top        = ARGB(255, 42, 32, 30),
-        .sel_bg           = ARGB(235, 236, 160, 72),
+        .menubar_bg       = ARGB(148, 28, 17, 18),
+        .dock_bg          = ARGB(142, 28, 18, 19),
+        .glass_tint       = ARGB(142, 26, 16, 18),
+        .glass_hi         = ARGB(60, 255, 228, 198),
+        .glass_border     = ARGB(42, 240, 206, 176),
+        .glass_shadow     = 0x0A0202,
+        .border_light     = ARGB(54, 252, 224, 190),
+        .border_subtle    = ARGB(30, 234, 202, 172),
+        .win_bg           = ARGB(242, 25, 19, 19),
+        .win_glass        = ARGB(172, 22, 15, 16),
+        .win_border       = ARGB(46, 255, 224, 198),
+        .win_title_active = ARGB(172, 32, 24, 23),
+        .win_title_idle   = ARGB(142, 25, 19, 18),
+        .title_top        = ARGB(188, 42, 31, 29),
+        .sidebar_tint     = ARGB(92, 12, 7, 7),
+        .card_bg          = ARGB(178, 34, 26, 24),
+        .card_bg_alt      = ARGB(204, 44, 34, 31),
+        .term_bg          = ARGB(108, 14, 9, 9),
+        .surface_hover    = ARGB(24, 255, 255, 255),
+        .track_bg         = ARGB(38, 255, 255, 255),
+        .pill_bg          = ARGB(26, 255, 255, 255),
+        .text_primary     = RGB(246, 236, 224),
+        .text_secondary   = RGB(190, 168, 150),
+        .text_muted       = RGB(130, 110, 94),
+        .accent           = RGB(242, 168, 76),
+        .accent_soft      = ARGB(46, 242, 168, 76),
+        .accent_hover     = RGB(255, 192, 110),
+        .accent_text      = RGB(28, 16, 8),
+        .sel_bg           = ARGB(234, 238, 162, 74),
+        .danger           = RGB(240, 96, 86),
+        .warn             = RGB(246, 194, 74),
+        .ok               = RGB(144, 208, 118),
+        .info             = RGB(132, 186, 234),
+    },
+    [THEME_IVORY] = {
+        .name             = "Ivory Terrace",
+        .is_light         = true,
+        .default_wp       = 8, /* Ivory Terrace sunlit olive */
+        .wp_base          = RGB(238, 233, 222),
+        .wp_top           = RGB(248, 244, 236),
+        .wp_glow1         = RGB(196, 212, 174),
+        .wp_glow2         = RGB(224, 216, 196),
+        .wp_glow3         = RGB(242, 234, 214),
+        .wp_glow4         = RGB(180, 200, 162),
+        .menubar_bg       = ARGB(175, 250, 248, 242),
+        .dock_bg          = ARGB(168, 248, 245, 238),
+        .glass_tint       = ARGB(166, 250, 247, 240),
+        .glass_hi         = ARGB(185, 255, 255, 255),
+        .glass_border     = ARGB(52, 42, 48, 36),
+        .glass_shadow     = 0x1A1812,
+        .border_light     = ARGB(190, 255, 255, 255),
+        .border_subtle    = ARGB(34, 48, 52, 40),
+        .win_bg           = ARGB(242, 248, 245, 239),
+        .win_glass        = ARGB(182, 250, 248, 242),
+        .win_border       = ARGB(48, 42, 48, 36),
+        .win_title_active = ARGB(184, 246, 243, 236),
+        .win_title_idle   = ARGB(156, 240, 237, 229),
+        .title_top        = ARGB(202, 255, 253, 248),
+        .sidebar_tint     = ARGB(64, 62, 66, 52),
+        .card_bg          = ARGB(196, 255, 254, 250),
+        .card_bg_alt      = ARGB(216, 241, 238, 230),
+        .term_bg          = ARGB(102, 248, 246, 240),
+        .surface_hover    = ARGB(20, 32, 38, 24),
+        .track_bg         = ARGB(30, 38, 44, 30),
+        .pill_bg          = ARGB(22, 48, 56, 38),
+        .text_primary     = RGB(28, 34, 24),
+        .text_secondary   = RGB(74, 84, 66),
+        .text_muted       = RGB(122, 130, 112),
+        .accent           = RGB(92, 128, 52),
+        .accent_soft      = ARGB(38, 92, 128, 52),
+        .accent_hover     = RGB(74, 108, 38),
+        .accent_text      = RGB(252, 253, 248),
+        .sel_bg           = ARGB(228, 96, 134, 56),
+        .danger           = RGB(204, 58, 52),
+        .warn             = RGB(188, 124, 18),
+        .ok               = RGB(52, 138, 66),
+        .info             = RGB(42, 114, 178),
     },
 };
 
 ThemeId g_theme_id = THEME_OBSIDIAN;
 const Theme *g_th = &g_themes[THEME_OBSIDIAN];
 
+/* ---- Fast 64-bit / SSE2 Memory Primitives ---- */
+
 void g_memset(void *dst, int v, usize n) {
     u8 *p = (u8 *)dst;
-    while (n--) *p++ = (u8)v;
+    u8 b = (u8)v;
+    u64 q = (u64)b * 0x0101010101010101ULL;
+    while (n >= 8) {
+        *(u64 *)p = q;
+        p += 8;
+        n -= 8;
+    }
+    while (n--) *p++ = b;
 }
 
 void g_memcpy(void *dst, const void *src, usize n) {
     u8 *d = (u8 *)dst;
     const u8 *s = (const u8 *)src;
+    while (n >= 16) {
+        __asm__ volatile(
+            "movdqu (%1), %%xmm0\n\t"
+            "movdqu %%xmm0, (%0)\n\t"
+            :: "r"(d), "r"(s) : "xmm0", "memory"
+        );
+        d += 16;
+        s += 16;
+        n -= 16;
+    }
+    while (n >= 8) {
+        *(u64 *)d = *(const u64 *)s;
+        d += 8;
+        s += 8;
+        n -= 8;
+    }
     while (n--) *d++ = *s++;
 }
 
@@ -249,10 +346,11 @@ static float f_atan2(float y, float x) {
     return r;
 }
 
-void gfx_init(u32 *backbuf, u32 *wallpaper, u32 *wall_blur, volatile u32 *hw,
+void gfx_init(u32 *backbuf, u32 *wallpaper, u32 *wp_prev, u32 *wall_blur, volatile u32 *hw,
               u32 w, u32 h, u32 stride, u32 fmt) {
     g_backbuf = backbuf;
     g_wallpaper = wallpaper;
+    g_wp_prev = wp_prev;
     g_wallblur = wall_blur;
     g_fb_hw = hw;
     g_fb_w = w;
@@ -275,26 +373,24 @@ Rect gfx_get_clip(void) {
     return g_clip;
 }
 
-/* ---------- Wallpaper + Precomputed Separable Box Blur ---------- */
+/* ---- Fast Separable Frosted Glass Blur (2-pass sliding box w/ reciprocal mul) ---- */
 
-static float s_rib1[4096];
-static float s_rib2[4096];
-static u32   s_tmp[4096];
+static u32 s_tmp[4096];
 
-static void gfx_build_blur(void) {
+void gfx_build_blur(void) {
     if (!g_wallblur || g_fb_w == 0 || g_fb_h == 0) return;
     if (g_fb_w > 4096 || g_fb_h > 4096) return;
 
     usize total = (usize)g_fb_w * (usize)g_fb_h;
     g_memcpy(g_wallblur, g_wallpaper, total * 4);
 
-    const i32 rad = 22;
+    const i32 rad = 18;
     const u32 win = (u32)(rad * 2 + 1);
+    const u32 inv = (1U << 16) / win + 1U;
     const i32 w = (i32)g_fb_w;
     const i32 h = (i32)g_fb_h;
 
-    for (int pass = 0; pass < 3; pass++) {
-        /* Horizontal pass */
+    for (int pass = 0; pass < 2; pass++) {
         for (i32 y = 0; y < h; y++) {
             u32 *row = g_wallblur + (usize)y * (usize)w;
             u32 sr = 0, sg = 0, sb = 0;
@@ -306,7 +402,10 @@ static void gfx_build_blur(void) {
                 sb += p & 0xFFU;
             }
             for (i32 x = 0; x < w; x++) {
-                s_tmp[x] = 0xFF000000U | ((sr / win) << 16) | ((sg / win) << 8) | (sb / win);
+                u32 r = (sr * inv) >> 16;
+                u32 g = (sg * inv) >> 16;
+                u32 b = (sb * inv) >> 16;
+                s_tmp[x] = 0xFF000000U | (r << 16) | (g << 8) | b;
                 i32 lx = x - rad;
                 i32 rx = x + rad + 1;
                 if (lx < 0) lx = 0;
@@ -320,7 +419,6 @@ static void gfx_build_blur(void) {
             g_memcpy(row, s_tmp, (usize)w * 4);
         }
 
-        /* Vertical pass */
         for (i32 x = 0; x < w; x++) {
             u32 sr = 0, sg = 0, sb = 0;
             for (i32 k = -rad; k <= rad; k++) {
@@ -331,7 +429,10 @@ static void gfx_build_blur(void) {
                 sb += p & 0xFFU;
             }
             for (i32 y = 0; y < h; y++) {
-                s_tmp[y] = 0xFF000000U | ((sr / win) << 16) | ((sg / win) << 8) | (sb / win);
+                u32 r = (sr * inv) >> 16;
+                u32 g = (sg * inv) >> 16;
+                u32 b = (sb * inv) >> 16;
+                s_tmp[y] = 0xFF000000U | (r << 16) | (g << 8) | b;
                 i32 ty = y - rad;
                 i32 by = y + rad + 1;
                 if (ty < 0) ty = 0;
@@ -349,13 +450,16 @@ static void gfx_build_blur(void) {
     }
 }
 
+/* Procedural fallback wallpaper (used only if WALLPAPR.PAK is absent) */
+static float s_rib1[4096];
+static float s_rib2[4096];
+
 void gfx_build_wallpaper(const Theme *th) {
     float fw = (float)g_fb_w;
     float fh = (float)g_fb_h;
     const float PI = 3.14159265f;
     const float TP = 6.28318531f;
 
-    /* Soft atmospheric radial glows */
     float g1x = fw * 0.22f, g1y = fh * 0.28f, g1r = fw * 0.62f;
     float g2x = fw * 0.80f, g2y = fh * 0.72f, g2r = fw * 0.58f;
     float g3x = fw * 0.74f, g3y = fh * 0.16f, g3r = fw * 0.46f;
@@ -370,7 +474,7 @@ void gfx_build_wallpaper(const Theme *th) {
     u32 c3_r = (th->wp_glow3 >> 16) & 0xFFU, c3_g = (th->wp_glow3 >> 8) & 0xFFU, c3_b = th->wp_glow3 & 0xFFU;
     u32 c4_r = (th->wp_glow4 >> 16) & 0xFFU, c4_g = (th->wp_glow4 >> 8) & 0xFFU, c4_b = th->wp_glow4 & 0xFFU;
 
-    bool use_ribbons = (g_fb_w <= 4096);
+    bool use_ribbons = (g_fb_w <= 4096) && !th->is_light;
     if (use_ribbons) {
         for (u32 x = 0; x < g_fb_w; x++) {
             float fx = (float)x / fw;
@@ -382,107 +486,56 @@ void gfx_build_wallpaper(const Theme *th) {
     }
 
     float inv_rw = 1.0f / (fh * 0.11f);
-    float inv_rk = 1.0f / (fh * 0.010f);
-    u32 star_ymax = (u32)(fh * 0.55f);
-
     for (u32 y = 0; y < g_fb_h; y++) {
         float fy = (float)y;
         float ty = fy / fh;
         float br = (float)t_r + ((float)b_r - (float)t_r) * ty;
         float bg = (float)t_g + ((float)b_g - (float)t_g) * ty;
         float bb = (float)t_b + ((float)b_b - (float)t_b) * ty;
-
         float dy1 = fy - g1y, dy2 = fy - g2y, dy3 = fy - g3y;
         float dy1_2 = dy1 * dy1, dy2_2 = dy2 * dy2, dy3_2 = dy3 * dy3;
-        float vy = (fy / fh) * 2.0f - 1.0f;
-        float vy2 = vy * vy;
-
         u32 *row = g_wallpaper + (usize)y * g_fb_w;
         for (u32 x = 0; x < g_fb_w; x++) {
             float fx = (float)x;
             float u = fx / fw;
-
-            /* 3 soft cubic-falloff radial glows */
             float dx1 = fx - g1x, dx2 = fx - g2x, dx3 = fx - g3x;
             float w1 = 1.0f - (dx1 * dx1 + dy1_2) * inv1;
             float w2 = 1.0f - (dx2 * dx2 + dy2_2) * inv2;
             float w3 = 1.0f - (dx3 * dx3 + dy3_2) * inv3;
-            w1 = w1 > 0.0f ? w1 * w1 * w1 * 0.55f : 0.0f;
-            w2 = w2 > 0.0f ? w2 * w2 * w2 * 0.45f : 0.0f;
-            w3 = w3 > 0.0f ? w3 * w3 * w3 * 0.35f : 0.0f;
-
+            float m1 = th->is_light ? 0.18f : 0.45f;
+            w1 = w1 > 0.0f ? w1 * w1 * w1 * m1 : 0.0f;
+            w2 = w2 > 0.0f ? w2 * w2 * w2 * (m1 * 0.85f) : 0.0f;
+            w3 = w3 > 0.0f ? w3 * w3 * w3 * (m1 * 0.65f) : 0.0f;
             float r = br + (float)c1_r * w1 + (float)c2_r * w2 + (float)c3_r * w3;
             float g = bg + (float)c1_g * w1 + (float)c2_g * w2 + (float)c3_g * w3;
             float b = bb + (float)c1_b * w1 + (float)c2_b * w2 + (float)c3_b * w3;
-
-            /* 2 sweeping aurora ribbons */
             if (use_ribbons) {
-                float sinfade = 0.35f + 0.65f * f_sin(PI * u);
-
-                float d1 = fy - s_rib1[x];
-                if (d1 < 0.0f) d1 = -d1;
+                float sf = 0.35f + 0.65f * f_sin(PI * u);
+                float d1 = fy - s_rib1[x]; if (d1 < 0.0f) d1 = -d1;
                 float a1 = 1.0f - d1 * inv_rw;
-                float k1 = 1.0f - d1 * inv_rk;
-                float e1 = (a1 > 0.0f ? a1 * a1 * 0.70f : 0.0f) +
-                           (k1 > 0.0f ? k1 * k1 * 0.45f : 0.0f);
-                if (e1 > 0.0f) {
-                    e1 *= sinfade;
-                    float rc1 = (float)c1_r + ((float)c4_r - (float)c1_r) * u;
-                    float gc1 = (float)c1_g + ((float)c4_g - (float)c1_g) * u;
-                    float bc1 = (float)c1_b + ((float)c4_b - (float)c1_b) * u;
-                    r += rc1 * e1;
-                    g += gc1 * e1;
-                    b += bc1 * e1;
+                if (a1 > 0.0f) {
+                    float e1 = a1 * a1 * 0.55f * sf;
+                    r += ((float)c1_r + ((float)c4_r - (float)c1_r) * u) * e1;
+                    g += ((float)c1_g + ((float)c4_g - (float)c1_g) * u) * e1;
+                    b += ((float)c1_b + ((float)c4_b - (float)c1_b) * u) * e1;
                 }
-
-                float d2 = fy - s_rib2[x];
-                if (d2 < 0.0f) d2 = -d2;
+                float d2 = fy - s_rib2[x]; if (d2 < 0.0f) d2 = -d2;
                 float a2 = 1.0f - d2 * inv_rw;
-                float k2 = 1.0f - d2 * inv_rk;
-                float e2 = (a2 > 0.0f ? a2 * a2 * 0.70f : 0.0f) +
-                           (k2 > 0.0f ? k2 * k2 * 0.45f : 0.0f);
-                if (e2 > 0.0f) {
-                    e2 *= sinfade;
-                    float rc2 = (float)c2_r + ((float)c3_r - (float)c2_r) * u;
-                    float gc2 = (float)c2_g + ((float)c3_g - (float)c2_g) * u;
-                    float bc2 = (float)c2_b + ((float)c3_b - (float)c2_b) * u;
-                    r += rc2 * e2;
-                    g += gc2 * e2;
-                    b += bc2 * e2;
+                if (a2 > 0.0f) {
+                    float e2 = a2 * a2 * 0.55f * sf;
+                    r += ((float)c2_r + ((float)c3_r - (float)c2_r) * u) * e2;
+                    g += ((float)c2_g + ((float)c3_g - (float)c2_g) * u) * e2;
+                    b += ((float)c2_b + ((float)c3_b - (float)c2_b) * u) * e2;
                 }
             }
-
-            /* Radial vignette */
-            float vx = u * 2.0f - 1.0f;
-            float vig = 1.0f - 0.38f * (vx * vx + vy2) * 0.5f;
-            if (vig < 0.60f) vig = 0.60f;
-            r *= vig;
-            g *= vig;
-            b *= vig;
-
-            /* Subtle film grain (eliminates 8-bit gradient banding) */
             u32 hsh = (x * 73856093U) ^ (y * 19349663U);
-            i32 grain = (i32)((hsh >> 8) & 3U) - 1;
-            i32 ri = (i32)r + grain;
-            i32 gi = (i32)g + grain;
-            i32 bi = (i32)b + grain;
-            if (ri < 0) ri = 0;
-            else if (ri > 255) ri = 255;
-            if (gi < 0) gi = 0;
-            else if (gi > 255) gi = 255;
-            if (bi < 0) bi = 0;
-            else if (bi > 255) bi = 255;
-            u32 px = RGB(ri, gi, bi);
-
-            /* Sparse stars in upper 55% of sky */
-            if (y < star_ymax && (hsh % 2600U) == 0U) {
-                u32 sa = 40U + ((hsh >> 12) % 71U);
-                px = blend_over(px, 0x00FFFFFFU, sa);
-            }
-            row[x] = px;
+            i32 gr = (i32)((hsh >> 8) & 3U) - 1;
+            i32 ri = (i32)r + gr; if (ri < 0) ri = 0; if (ri > 255) ri = 255;
+            i32 gi = (i32)g + gr; if (gi < 0) gi = 0; if (gi > 255) gi = 255;
+            i32 bi = (i32)b + gr; if (bi < 0) bi = 0; if (bi > 255) bi = 255;
+            row[x] = RGB(ri, gi, bi);
         }
     }
-
     gfx_build_blur();
 }
 
@@ -490,9 +543,105 @@ void gfx_blit_wallpaper(Rect r) {
     Rect c = rect_intersect(r, (Rect){ 0, 0, (i32)g_fb_w, (i32)g_fb_h });
     if (c.w <= 0 || c.h <= 0) return;
     for (i32 y = c.y; y < c.y + c.h; y++) {
-        u32 *dst = g_backbuf + (usize)y * g_fb_w + c.x;
-        const u32 *src = g_wallpaper + (usize)y * g_fb_w + c.x;
-        g_memcpy(dst, src, (usize)c.w * 4);
+        g_memcpy(g_backbuf + (usize)y * g_fb_w + c.x,
+                 g_wallpaper + (usize)y * g_fb_w + c.x,
+                 (usize)c.w * 4);
+    }
+}
+
+void gfx_blend_wallpapers(u32 *dst, const u32 *a, const u32 *b, u32 t256, usize count) {
+    if (t256 >= 256) { g_memcpy(dst, b, count * 4); return; }
+    if (t256 == 0) { g_memcpy(dst, a, count * 4); return; }
+    u32 it = 256U - t256;
+    for (usize i = 0; i < count; i++) {
+        u32 pa = a[i];
+        u32 pb = b[i];
+        u32 rb = (((pa & 0x00FF00FFU) * it) + ((pb & 0x00FF00FFU) * t256)) >> 8;
+        u32 g  = (((pa & 0x0000FF00U) * it) + ((pb & 0x0000FF00U) * t256)) >> 8;
+        dst[i] = 0xFF000000U | (rb & 0x00FF00FFU) | (g & 0x0000FF00U);
+    }
+}
+
+/* Exact SDF rounded-box distance (negative inside) */
+static inline float sdf_rrect(float px, float py, float cx, float cy, float hw, float hh, float r) {
+    float qx = (px > cx ? px - cx : cx - px) - (hw - r);
+    float qy = (py > cy ? py - cy : cy - py) - (hh - r);
+    float ox = qx > 0.0f ? qx : 0.0f;
+    float oy = qy > 0.0f ? qy : 0.0f;
+    float inside = (qx > qy ? qx : qy);
+    if (inside > 0.0f) inside = 0.0f;
+    return f_sqrt(ox * ox + oy * oy) + inside - r;
+}
+
+void gfx_blit_rgb565_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, const u16 *src, i32 sw, i32 sh) {
+    if (!src || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return;
+    Rect c = rect_intersect((Rect){ x, y, w, h }, g_clip);
+    if (c.w <= 0 || c.h <= 0) return;
+
+    float fcx = (float)x + (float)w * 0.5f;
+    float fcy = (float)y + (float)h * 0.5f;
+    float hw = (float)w * 0.5f;
+    float hh = (float)h * 0.5f;
+    float fr = (float)(r < 0 ? 0 : r);
+    i32 max_r = (w < h ? w : h) / 2;
+    if (r > max_r) { r = max_r; fr = (float)r; }
+
+    /* Bilinear RGB565 cover scaling into rounded box */
+    float sx_ratio = (float)sw / (float)w;
+    float sy_ratio = (float)sh / (float)h;
+    float sc = sx_ratio < sy_ratio ? sx_ratio : sy_ratio;
+    float ox = ((float)sw - (float)w * sc) * 0.5f;
+    float oy = ((float)sh - (float)h * sc) * 0.5f;
+
+    for (i32 py = c.y; py < c.y + c.h; py++) {
+        float sy = oy + ((float)(py - y) + 0.5f) * sc - 0.5f;
+        if (sy < 0.0f) sy = 0.0f;
+        if (sy > (float)(sh - 1)) sy = (float)(sh - 1);
+        i32 y0 = (i32)sy;
+        i32 y1 = y0 + 1 < sh ? y0 + 1 : y0;
+        u32 fy = (u32)((sy - (float)y0) * 256.0f);
+        u32 ify = 256U - fy;
+        const u16 *r0 = src + (usize)y0 * sw;
+        const u16 *r1 = src + (usize)y1 * sw;
+        u32 *dst = g_backbuf + (usize)py * g_fb_w;
+        bool in_cy = (r > 0) && (py < y + r || py >= y + h - r);
+        float pfy = (float)py + 0.5f;
+
+        for (i32 px = c.x; px < c.x + c.w; px++) {
+            u32 cov_a = 255U;
+            if (in_cy && (px < x + r || px >= x + w - r)) {
+                float d = sdf_rrect((float)px + 0.5f, pfy, fcx, fcy, hw, hh, fr);
+                float cov = f_clamp01(0.5f - d);
+                if (cov <= 0.0f) continue;
+                cov_a = (u32)(cov * 255.0f);
+            }
+            float sx = ox + ((float)(px - x) + 0.5f) * sc - 0.5f;
+            if (sx < 0.0f) sx = 0.0f;
+            if (sx > (float)(sw - 1)) sx = (float)(sw - 1);
+            i32 x0 = (i32)sx;
+            i32 x1 = x0 + 1 < sw ? x0 + 1 : x0;
+            u32 fx = (u32)((sx - (float)x0) * 256.0f);
+            u32 ifx = 256U - fx;
+
+            u16 p00 = r0[x0], p10 = r0[x1], p01 = r1[x0], p11 = r1[x1];
+            u32 w00 = (ifx * ify) >> 8, w10 = (fx * ify) >> 8;
+            u32 w01 = (ifx * fy) >> 8,  w11 = (fx * fy) >> 8;
+
+            u32 cr = ((((p00 >> 11) & 0x1FU) * 255U / 31U) * w00 +
+                      (((p10 >> 11) & 0x1FU) * 255U / 31U) * w10 +
+                      (((p01 >> 11) & 0x1FU) * 255U / 31U) * w01 +
+                      (((p11 >> 11) & 0x1FU) * 255U / 31U) * w11) >> 8;
+            u32 cg = ((((p00 >> 5) & 0x3FU) * 255U / 63U) * w00 +
+                      (((p10 >> 5) & 0x3FU) * 255U / 63U) * w10 +
+                      (((p01 >> 5) & 0x3FU) * 255U / 63U) * w01 +
+                      (((p11 >> 5) & 0x3FU) * 255U / 63U) * w11) >> 8;
+            u32 cb = (((p00 & 0x1FU) * 255U / 31U) * w00 +
+                      ((p10 & 0x1FU) * 255U / 31U) * w10 +
+                      ((p01 & 0x1FU) * 255U / 31U) * w01 +
+                      ((p11 & 0x1FU) * 255U / 31U) * w11) >> 8;
+            u32 col = 0xFF000000U | (cr << 16) | (cg << 8) | cb;
+            dst[px] = (cov_a >= 255U) ? col : blend_over(dst[px], col, cov_a);
+        }
     }
 }
 
@@ -503,7 +652,19 @@ void gfx_present(Rect dirty) {
         for (i32 y = c.y; y < c.y + c.h; y++) {
             volatile u32 *dst = g_fb_hw + (usize)y * g_fb_stride + c.x;
             const u32 *src = g_backbuf + (usize)y * g_fb_w + c.x;
-            for (i32 i = 0; i < c.w; i++) dst[i] = src[i];
+            i32 n = c.w;
+            /* 128-bit SSE2 streaming copy into WC GOP framebuffer */
+            while (n >= 4) {
+                __asm__ volatile(
+                    "movdqu (%1), %%xmm0\n\t"
+                    "movdqu %%xmm0, (%0)\n\t"
+                    :: "r"(dst), "r"(src) : "xmm0", "memory"
+                );
+                dst += 4;
+                src += 4;
+                n -= 4;
+            }
+            while (n--) *dst++ = *src++;
         }
     } else {
         for (i32 y = c.y; y < c.y + c.h; y++) {
@@ -530,9 +691,12 @@ void gfx_fill_rect(i32 x, i32 y, i32 w, i32 h, u32 argb) {
     if (a == 0) return;
     if (a == 255) {
         u32 solid = argb | 0xFF000000U;
+        u64 solid64 = ((u64)solid << 32) | solid;
         for (i32 py = c.y; py < c.y + c.h; py++) {
             u32 *row = g_backbuf + (usize)py * g_fb_w + c.x;
-            for (i32 i = 0; i < c.w; i++) row[i] = solid;
+            i32 n = c.w;
+            while (n >= 2) { *(u64 *)row = solid64; row += 2; n -= 2; }
+            if (n) *row = solid;
         }
     } else {
         for (i32 py = c.y; py < c.y + c.h; py++) {
@@ -544,17 +708,6 @@ void gfx_fill_rect(i32 x, i32 y, i32 w, i32 h, u32 argb) {
 
 void gfx_hline(i32 x, i32 y, i32 w, u32 argb) { gfx_fill_rect(x, y, w, 1, argb); }
 void gfx_vline(i32 x, i32 y, i32 h, u32 argb) { gfx_fill_rect(x, y, 1, h, argb); }
-
-/* Exact SDF rounded-box distance (negative inside) */
-static inline float sdf_rrect(float px, float py, float cx, float cy, float hw, float hh, float r) {
-    float qx = (px > cx ? px - cx : cx - px) - (hw - r);
-    float qy = (py > cy ? py - cy : cy - py) - (hh - r);
-    float ox = qx > 0.0f ? qx : 0.0f;
-    float oy = qy > 0.0f ? qy : 0.0f;
-    float inside = (qx > qy ? qx : qy);
-    if (inside > 0.0f) inside = 0.0f;
-    return f_sqrt(ox * ox + oy * oy) + inside - r;
-}
 
 void gfx_fill_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, u32 argb) {
     if (w <= 0 || h <= 0) return;
@@ -696,50 +849,111 @@ void gfx_stroke_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, u32 argb) {
     }
 }
 
+void gfx_stroke_rrect_thick(i32 x, i32 y, i32 w, i32 h, i32 r, i32 thick, u32 argb) {
+    for (i32 i = 0; i < thick; i++) {
+        gfx_stroke_rrect(x + i, y + i, w - 2 * i, h - 2 * i, r > i ? r - i : 0, argb);
+    }
+}
+
+/* Fast 9-slice soft Gaussian drop shadow (zero sqrtss along straight edges!) */
 void gfx_draw_shadow_ex(i32 x, i32 y, i32 w, i32 h, i32 r, i32 spread, u8 max_alpha, i32 off_y) {
     if (spread <= 0 || max_alpha == 0) return;
-    Rect outer = { x - spread, y - spread + off_y, w + spread * 2, h + spread * 2 };
+    if (spread > 64) spread = 64;
+    i32 sy = y + off_y;
+    Rect outer = { x - spread, sy - spread, w + spread * 2, h + spread * 2 };
     Rect c = rect_intersect(outer, g_clip);
     if (c.w <= 0 || c.h <= 0) return;
 
-    float cx = (float)x + (float)w * 0.5f;
-    float cy = (float)(y + off_y) + (float)h * 0.5f;
-    float hw = (float)w * 0.5f;
-    float hh = (float)h * 0.5f;
-    float fr = (float)r;
+    u32 sh_rgb = g_th ? g_th->glass_shadow : 0x000000;
+    u8 lut[65];
     float inv_s = 1.0f / (float)spread;
+    for (i32 i = 0; i <= spread; i++) {
+        float t = 1.0f - (float)i * inv_s;
+        float g = t * t * (0.65f + 0.35f * t); /* smooth silky Gaussian-like falloff */
+        lut[i] = (u8)((float)max_alpha * g);
+    }
 
     i32 ix0 = x + r;
     i32 ix1 = x + w - r;
-    i32 iy0 = y + off_y + r;
-    i32 iy1 = y + off_y + h - r;
+    i32 iy0 = sy + r;
+    i32 iy1 = sy + h - r;
 
-    for (i32 py = c.y; py < c.y + c.h; py++) {
-        float fy = (float)py + 0.5f;
-        u32 *row = g_backbuf + (usize)py * g_fb_w;
-        bool inside_y = (py >= iy0 && py < iy1);
-        for (i32 px = c.x; px < c.x + c.w; px++) {
-            if (inside_y && px >= ix0 && px < ix1) {
-                px = ix1 - 1;
-                continue;
+    /* Top & bottom straight bands */
+    i32 bx0 = ix0 > c.x ? ix0 : c.x;
+    i32 bx1 = ix1 < c.x + c.w ? ix1 : c.x + c.w;
+    if (bx1 > bx0) {
+        for (i32 d = 1; d <= spread; d++) {
+            u32 a = lut[d];
+            if (!a) break;
+            i32 ty = sy - d;
+            if (ty >= c.y && ty < c.y + c.h) {
+                u32 *row = g_backbuf + (usize)ty * g_fb_w;
+                for (i32 px = bx0; px < bx1; px++) row[px] = blend_over(row[px], sh_rgb, a);
             }
-            float d = sdf_rrect((float)px + 0.5f, fy, cx, cy, hw, hh, fr);
-            if (d <= 0.0f || d >= (float)spread) continue;
-            float t = 1.0f - d * inv_s;
-            u32 a = (u32)((float)max_alpha * t * t);
-            if (a) row[px] = blend_over(row[px], 0x000000, a);
+            i32 by = sy + h - 1 + d;
+            if (by >= c.y && by < c.y + c.h) {
+                u32 *row = g_backbuf + (usize)by * g_fb_w;
+                for (i32 px = bx0; px < bx1; px++) row[px] = blend_over(row[px], sh_rgb, a);
+            }
+        }
+    }
+
+    /* Left & right straight bands */
+    i32 by0 = iy0 > c.y ? iy0 : c.y;
+    i32 by1 = iy1 < c.y + c.h ? iy1 : c.y + c.h;
+    if (by1 > by0) {
+        for (i32 py = by0; py < by1; py++) {
+            u32 *row = g_backbuf + (usize)py * g_fb_w;
+            for (i32 d = 1; d <= spread; d++) {
+                u32 a = lut[d];
+                if (!a) break;
+                i32 lx = x - d;
+                if (lx >= c.x && lx < c.x + c.w) row[lx] = blend_over(row[lx], sh_rgb, a);
+                i32 rx = x + w - 1 + d;
+                if (rx >= c.x && rx < c.x + c.w) row[rx] = blend_over(row[rx], sh_rgb, a);
+            }
+        }
+    }
+
+    /* 4 corner quadrants using exact SDF */
+    float cx = (float)x + (float)w * 0.5f;
+    float cy = (float)sy + (float)h * 0.5f;
+    float hw = (float)w * 0.5f;
+    float hh = (float)h * 0.5f;
+    float fr = (float)r;
+    i32 cs = r + spread;
+
+    Rect corners[4] = {
+        { x - spread, sy - spread, cs, cs },
+        { x + w - r,  sy - spread, cs, cs },
+        { x - spread, sy + h - r,  cs, cs },
+        { x + w - r,  sy + h - r,  cs, cs },
+    };
+    for (int q = 0; q < 4; q++) {
+        Rect qr = rect_intersect(corners[q], c);
+        for (i32 py = qr.y; py < qr.y + qr.h; py++) {
+            float fy = (float)py + 0.5f;
+            u32 *row = g_backbuf + (usize)py * g_fb_w;
+            for (i32 px = qr.x; px < qr.x + qr.w; px++) {
+                float d = sdf_rrect((float)px + 0.5f, fy, cx, cy, hw, hh, fr);
+                if (d <= 0.0f || d >= (float)spread) continue;
+                i32 idx = (i32)d;
+                if (idx > spread) idx = spread;
+                u32 a = lut[idx];
+                if (a) row[px] = blend_over(row[px], sh_rgb, a);
+            }
         }
     }
 }
 
 void gfx_draw_shadow(i32 x, i32 y, i32 w, i32 h, i32 r, i32 spread, u8 max_alpha) {
-    gfx_draw_shadow_ex(x, y, w, h, r, spread, max_alpha, 4);
+    gfx_draw_shadow_ex(x, y, w, h, r, spread, max_alpha, 6);
 }
 
 void gfx_frost_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb) {
     if (w <= 0 || h <= 0) return;
     if (!g_wallblur) {
-        gfx_fill_rrect(x, y, w, h, r, (tint_argb & 0x00FFFFFFU) | (230U << 24));
+        gfx_fill_rrect(x, y, w, h, r, (tint_argb & 0x00FFFFFFU) | (232U << 24));
         return;
     }
     i32 max_r = (w < h ? w : h) / 2;
@@ -751,6 +965,10 @@ void gfx_frost_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb) {
 
     u32 ta = (tint_argb >> 24) & 0xFFU;
     u32 trgb = tint_argb & 0x00FFFFFFU;
+    u32 ia = 255U - ta;
+    u32 sr_pre = ((trgb >> 16) & 0xFFU) * ta + 128U;
+    u32 sg_pre = ((trgb >> 8) & 0xFFU) * ta + 128U;
+    u32 sb_pre = (trgb & 0xFFU) * ta + 128U;
     i32 inner_y0 = y + r;
     i32 inner_y1 = y + h - r;
 
@@ -766,7 +984,11 @@ void gfx_frost_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb) {
         bool in_corner_y = (r > 0) && (py < inner_y0 || py >= inner_y1);
         if (!in_corner_y) {
             for (i32 px = c.x; px < c.x + c.w; px++) {
-                dst[px] = blend_over(blur[px], trgb, ta);
+                u32 bp = blur[px];
+                u32 br = (sr_pre + ((bp >> 16) & 0xFFU) * ia) >> 8;
+                u32 bg = (sg_pre + ((bp >> 8) & 0xFFU) * ia) >> 8;
+                u32 bb = (sb_pre + (bp & 0xFFU) * ia) >> 8;
+                dst[px] = 0xFF000000U | (br << 16) | (bg << 8) | bb;
             }
         } else {
             float fy = (float)py + 0.5f;
@@ -803,21 +1025,23 @@ void gfx_frost_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb) {
 
 void gfx_draw_frost_panel(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb) {
     gfx_frost_rrect(x, y, w, h, r, tint_argb);
+    bool light = g_th && g_th->is_light;
     i32 sheen_h = (h * 9) / 20;
     if (sheen_h > 0 && w > 2) {
         gfx_fill_rrect_vgrad(x + 1, y + 1, w - 2, sheen_h, r > 1 ? r - 1 : 0,
-                             ARGB(22, 255, 255, 255), ARGB(0, 255, 255, 255));
+                             light ? ARGB(68, 255, 255, 255) : ARGB(26, 255, 255, 255),
+                             ARGB(0, 255, 255, 255));
     }
-    gfx_stroke_rrect(x, y, w, h, r, ARGB(38, 255, 255, 255));
+    gfx_stroke_rrect(x, y, w, h, r, g_th ? g_th->glass_border : ARGB(42, 255, 255, 255));
     if (w > r * 2 + 2) {
-        gfx_hline(x + r, y, w - 2 * r, ARGB(70, 255, 255, 255));
+        gfx_hline(x + r, y, w - 2 * r, g_th ? g_th->glass_hi : ARGB(70, 255, 255, 255));
     }
 }
 
 void gfx_draw_glass_panel(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb, u32 border_argb, u32 top_spec_argb) {
     gfx_fill_rrect(x, y, w, h, r, tint_argb);
     gfx_fill_rrect_vgrad(x + 1, y + 1, w - 2, h / 2, r > 1 ? r - 1 : 0,
-                         ARGB(16, 255, 255, 255), ARGB(0, 255, 255, 255));
+                         ARGB(g_th && g_th->is_light ? 44 : 18, 255, 255, 255), ARGB(0, 255, 255, 255));
     gfx_stroke_rrect(x, y, w, h, r, border_argb);
     if (w > r * 2 + 4) {
         gfx_hline(x + r, y, w - 2 * r, top_spec_argb);
@@ -826,14 +1050,16 @@ void gfx_draw_glass_panel(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb, u32 
 
 void ui_card(i32 x, i32 y, i32 w, i32 h) {
     gfx_fill_rrect(x, y, w, h, 12, g_th->card_bg);
+    bool light = g_th->is_light;
     i32 sheen_h = (h * 2) / 5;
     if (sheen_h > 0 && w > 2) {
         gfx_fill_rrect_vgrad(x + 1, y + 1, w - 2, sheen_h, 11,
-                             ARGB(14, 255, 255, 255), ARGB(0, 255, 255, 255));
+                             light ? ARGB(55, 255, 255, 255) : ARGB(15, 255, 255, 255),
+                             ARGB(0, 255, 255, 255));
     }
-    gfx_stroke_rrect(x, y, w, h, 12, ARGB(26, 255, 255, 255));
+    gfx_stroke_rrect(x, y, w, h, 12, g_th->border_subtle);
     if (w > 24) {
-        gfx_hline(x + 12, y, w - 24, ARGB(40, 255, 255, 255));
+        gfx_hline(x + 12, y, w - 24, light ? ARGB(180, 255, 255, 255) : ARGB(44, 255, 255, 255));
     }
 }
 
@@ -1062,16 +1288,16 @@ void gfx_draw_line(i32 x0, i32 y0, i32 x1, i32 y1, u32 argb, i32 thick) {
 
 void gfx_draw_chevron(i32 cx, i32 cy, i32 sz, int dir, u32 argb, i32 thick) {
     i32 h = sz / 2;
-    if (dir == 0) { /* left */
+    if (dir == 0) {
         gfx_draw_line(cx + h / 2, cy - h, cx - h / 2, cy, argb, thick);
         gfx_draw_line(cx - h / 2, cy, cx + h / 2, cy + h, argb, thick);
-    } else if (dir == 1) { /* right */
+    } else if (dir == 1) {
         gfx_draw_line(cx - h / 2, cy - h, cx + h / 2, cy, argb, thick);
         gfx_draw_line(cx + h / 2, cy, cx - h / 2, cy + h, argb, thick);
-    } else if (dir == 2) { /* up */
+    } else if (dir == 2) {
         gfx_draw_line(cx - h, cy + h / 2, cx, cy - h / 2, argb, thick);
         gfx_draw_line(cx, cy - h / 2, cx + h, cy + h / 2, argb, thick);
-    } else { /* down */
+    } else {
         gfx_draw_line(cx - h, cy - h / 2, cx, cy + h / 2, argb, thick);
         gfx_draw_line(cx, cy + h / 2, cx + h, cy - h / 2, argb, thick);
     }
@@ -1172,7 +1398,7 @@ void gfx_draw_olive_logo_sz(i32 cx, i32 cy, i32 size, u32 accent) {
     float ax = 42.0f * s * s;
     float ay = 14.0f * s * s;
     u32 leaf = accent | 0xFF000000U;
-    u32 dark = ARGB(255, 20, 32, 16);
+    u32 dark = ARGB(255, 22, 34, 16);
 
     for (i32 py = cy - rad; py <= cy + rad; py++) {
         for (i32 px = cx - rad; px <= cx + rad; px++) {
@@ -1232,16 +1458,16 @@ void gfx_draw_power_icon(i32 cx, i32 cy, u32 rgb) {
 static void draw_icon_base(i32 x, i32 y, i32 size, i32 r, u32 top, u32 bot) {
     gfx_fill_rrect_vgrad(x, y, size, size, r, top, bot);
     gfx_fill_rrect_vgrad(x + 1, y + 1, size - 2, size / 2, r > 1 ? r - 1 : 0,
-                         ARGB(46, 255, 255, 255), ARGB(0, 255, 255, 255));
-    gfx_stroke_rrect(x, y, size, size, r, ARGB(60, 255, 255, 255));
+                         ARGB(50, 255, 255, 255), ARGB(0, 255, 255, 255));
+    gfx_stroke_rrect(x, y, size, size, r, ARGB(64, 255, 255, 255));
     if (size > r * 2 + 2) {
-        gfx_hline(x + r, y + size - 2, size - 2 * r, ARGB(40, 0, 0, 0));
+        gfx_hline(x + r, y + size - 2, size - 2 * r, ARGB(42, 0, 0, 0));
     }
 }
 
 void gfx_draw_dock_power_icon(i32 x, i32 y, i32 size) {
     i32 r = (i32)((float)size * 0.26f);
-    draw_icon_base(x, y, size, r, RGB(255, 110, 100), RGB(196, 48, 44));
+    draw_icon_base(x, y, size, r, RGB(248, 108, 98), RGB(192, 46, 42));
     gfx_draw_power_icon_sz(x + size / 2, y + size / 2, (i32)((float)size * 0.44f), RGB(255, 246, 244));
 }
 
@@ -1253,14 +1479,14 @@ void gfx_draw_app_icon(AppId id, i32 x, i32 y, i32 size) {
 
     switch (id) {
     case APP_TERMINAL: {
-        draw_icon_base(x, y, size, r, RGB(62, 68, 76), RGB(20, 23, 27));
+        draw_icon_base(x, y, size, r, RGB(58, 66, 72), RGB(18, 22, 26));
         i32 x0 = x + (i32)((float)size * 0.24f);
         i32 xm = x + (i32)((float)size * 0.44f);
         i32 yt = y + (i32)((float)size * 0.34f);
         i32 ym = y + (i32)((float)size * 0.50f);
         i32 yb = y + (i32)((float)size * 0.66f);
-        gfx_draw_line(x0, yt, xm, ym, g_th->accent, stroke_t);
-        gfx_draw_line(xm, ym, x0, yb, g_th->accent, stroke_t);
+        gfx_draw_line(x0, yt, xm, ym, RGB(168, 212, 96), stroke_t);
+        gfx_draw_line(xm, ym, x0, yb, RGB(168, 212, 96), stroke_t);
         i32 ux = x + (i32)((float)size * 0.52f);
         i32 uw = (i32)((float)size * 0.25f);
         i32 uh = (i32)(3.0f * s);
@@ -1300,7 +1526,7 @@ void gfx_draw_app_icon(AppId id, i32 x, i32 y, i32 size) {
         break;
     }
     case APP_NOTES: {
-        draw_icon_base(x, y, size, r, RGB(255, 216, 96), RGB(245, 160, 40));
+        draw_icon_base(x, y, size, r, RGB(255, 216, 96), RGB(242, 156, 38));
         i32 px = x + (i32)((float)size * 0.22f);
         i32 py = y + (i32)((float)size * 0.18f);
         i32 pw = (i32)((float)size * 0.56f);
@@ -1358,6 +1584,20 @@ void gfx_draw_app_icon(AppId id, i32 x, i32 y, i32 size) {
         fill_circle_f((float)bcx + 0.5f, (float)bcy + 0.5f, 2.2f * s, RGB(255, 255, 255));
         break;
     }
+    case APP_APPEARANCE: {
+        /* Handcrafted botanical-palette Appearance Studio icon */
+        draw_icon_base(x, y, size, r, RGB(246, 242, 232), RGB(196, 208, 178));
+        i32 cx = x + size / 2;
+        i32 cy = y + size / 2;
+        float orad = (float)size * 0.16f;
+        float dr = (float)size * 0.155f;
+        fill_circle_f((float)cx - orad, (float)cy - orad * 0.65f, dr, ARGB(220, 134, 178, 76));
+        fill_circle_f((float)cx + orad, (float)cy - orad * 0.65f, dr, ARGB(220, 82, 162, 232));
+        fill_circle_f((float)cx - orad * 0.55f, (float)cy + orad * 0.90f, dr, ARGB(220, 236, 152, 68));
+        fill_circle_f((float)cx + orad * 0.72f, (float)cy + orad * 0.80f, dr * 0.88f, ARGB(210, 128, 92, 196));
+        fill_circle_f((float)cx, (float)cy + (float)size * 0.02f, dr * 0.55f, ARGB(235, 252, 250, 244));
+        break;
+    }
     default:
         draw_icon_base(x, y, size, r, g_th->accent_hover, g_th->accent);
         break;
@@ -1371,7 +1611,7 @@ void gfx_draw_cursor(i32 x, i32 y, u32 accent) {
     static const float inner_x[7] = { 1.3f, 1.3f, 5.0f, 8.2f, 9.0f, 5.8f, 10.7f };
     static const float inner_y[7] = { 3.1f, 15.6f, 12.3f, 19.3f, 18.9f, 12.0f, 12.0f };
 
-    gfx_fill_polygon_aa(outer_x, outer_y, 7, x + 1, y + 2, ARGB(70, 0, 0, 0));
+    gfx_fill_polygon_aa(outer_x, outer_y, 7, x + 1, y + 2, ARGB(72, 0, 0, 0));
     gfx_fill_polygon_aa(outer_x, outer_y, 7, x, y, RGB(252, 252, 250));
     gfx_fill_polygon_aa(inner_x, inner_y, 7, x, y, RGB(18, 20, 22));
 }

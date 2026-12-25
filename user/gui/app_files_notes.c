@@ -161,7 +161,7 @@ static void files_draw(Window *win, i32 cx, i32 cy, i32 cw, i32 ch) {
     i32 side_w = cw > 480 ? 228 : cw / 3;
     i32 body_y = cy + 40;
     i32 body_h = ch - 40;
-    gfx_fill_rect(cx, body_y, side_w, body_h, ARGB(90, 0, 0, 0));
+    gfx_fill_rect(cx, body_y, side_w, body_h, g_th->sidebar_tint);
     gfx_vline(cx + side_w, body_y, body_h, g_th->border_subtle);
 
     for (i32 i = 0; i < g_fcount; i++) {
@@ -172,7 +172,7 @@ static void files_draw(Window *win, i32 cx, i32 cy, i32 cw, i32 ch) {
         if (sel) {
             gfx_fill_rrect(cx + 8, ry, side_w - 16, 32, 8, g_th->sel_bg);
         } else if (hov) {
-            gfx_fill_rrect(cx + 8, ry, side_w - 16, 32, 8, ARGB(18, 255, 255, 255));
+            gfx_fill_rrect(cx + 8, ry, side_w - 16, 32, 8, g_th->surface_hover);
         }
         /* Folded-corner document glyph */
         i32 dx = cx + 18, dy = ry + 9;

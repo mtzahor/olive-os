@@ -2,6 +2,7 @@
 #include <olive/syscall.h>
 #include "console/serial.h"
 #include "console/fb.h"
+#include "console/bootsplash.h"
 #include "console/kprintf.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/gdt.h"
@@ -36,6 +37,7 @@ extern void syscalls_set_shell_module(u64 phys, u64 size);
 extern void syscalls_set_ramfs_module(u64 phys, u64 size);
 extern void syscalls_set_desktop_module(u64 phys, u64 size);
 extern void syscalls_set_netd_module(u64 phys, u64 size);
+extern void syscalls_set_wallpaper_module(u64 phys, u64 size);
 extern CapObject g_cap_console;
 extern CapObject g_cap_sysinfo;
 
@@ -164,6 +166,9 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     serial_init();
     if (bi && bi->magic == OLIVE_BOOT_MAGIC) {
         fb_init(&bi->fb);
+        if (bi->desktop_size > 0 && bi->fb.width >= 640 && bi->fb.height >= 480) {
+            bootsplash_init(&bi->fb);
+        }
     }
 
     fb_set_colors(0xA8C66C, 0x141712);
@@ -206,6 +211,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
             heap_total_bytes() / 1024);
 
     kernel_selftest();
+    bootsplash_stage(1);
 
     acpi_init(bi->rsdp_phys);
     const AcpiInfo *ac = acpi_info();
@@ -226,6 +232,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     apic_init();
     smp_init_bsp();
     timer_init();
+    bootsplash_stage(2);
     kprintf("[APIC] Mode=%s  BSP APIC ID=%u  Detected cores=%u\n",
             apic_is_x2apic() ? "x2APIC" : "xAPIC",
             smp_bsp_apic_id(), smp_cpu_count());
@@ -239,8 +246,10 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     syscalls_set_ramfs_module(bi->ramfs_phys_base, bi->ramfs_size);
     syscalls_set_desktop_module(bi->desktop_phys_base, bi->desktop_size);
     syscalls_set_netd_module(bi->netd_phys_base, bi->netd_size);
+    syscalls_set_wallpaper_module(bi->wallpaper_phys_base, bi->wallpaper_size);
     sched_init_bsp();
     smp_start_aps();
+    bootsplash_stage(3);
 
     pci_set_fb_range(bi->fb.phys_base, bi->fb.size_bytes);
     pci_init();
@@ -250,6 +259,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     ps2_init();
     xhci_init();
     i2c_hid_init();
+    bootsplash_stage(4);
 
     /* Load Ring 3 bootstrap root server from boot RAM buffer */
     kassert(bi->init_phys_base != 0 && bi->init_size > 0);
@@ -287,6 +297,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     kprintf("[BOOT] Handing control to Ring 3 init (pid=%u cr3=0x%lx kcr3=0x%lx entry=%p stack=%p)\n",
             init_proc->pid, init_proc->pml4_phys, vmm_kernel_pml4(),
             (void *)init_entry, (void *)init_stack_top);
+    bootsplash_stage(5);
 
     sched_start_bsp();
 }

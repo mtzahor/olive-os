@@ -11,6 +11,7 @@
 static OliveFramebuffer g_fb;
 static bool g_fb_ok = false;
 static bool g_gui_active = false;
+static bool g_splash_mode = false;
 
 static u32 g_fg = 0xD8E2C8; /* soft olive-cream */
 static u32 g_bg = 0x141712; /* deep olive-charcoal */
@@ -129,14 +130,23 @@ void fb_set_colors(u32 fg_rgb, u32 bg_rgb) {
 
 void fb_set_gui_active(bool active) {
     g_gui_active = active;
+    if (active) g_splash_mode = false;
 }
 
 bool fb_is_gui_active(void) {
     return g_gui_active;
 }
 
+void fb_set_splash_mode(bool active) {
+    g_splash_mode = active;
+}
+
+bool fb_is_splash_mode(void) {
+    return g_splash_mode;
+}
+
 void fb_clear(void) {
-    if (!g_fb_ok || g_gui_active) return;
+    if (!g_fb_ok || g_gui_active || g_splash_mode) return;
     fill_rect(0, 0, g_fb.width, g_fb.height, g_bg);
     draw_header("BOOTING...");
     g_cur_col = 0;
@@ -144,7 +154,7 @@ void fb_clear(void) {
 }
 
 void fb_draw_status(const char *text) {
-    if (!g_fb_ok || g_gui_active) return;
+    if (!g_fb_ok || g_gui_active || g_splash_mode) return;
     draw_header(text);
 }
 
@@ -158,7 +168,7 @@ static void newline(void) {
 }
 
 void fb_putc(char c) {
-    if (!g_fb_ok || g_gui_active) return;
+    if (!g_fb_ok || g_gui_active || g_splash_mode) return;
     if (c == '\r') {
         g_cur_col = 0;
         return;
@@ -185,6 +195,6 @@ void fb_putc(char c) {
 }
 
 void fb_write(const char *s, usize len) {
-    if (!g_fb_ok || g_gui_active) return;
+    if (!g_fb_ok || g_gui_active || g_splash_mode) return;
     for (usize i = 0; i < len; i++) fb_putc(s[i]);
 }

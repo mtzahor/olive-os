@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture headless QEMU+OVMF screenshots of the Olive GUI desktop (stdlib only)."""
+"""Capture headless QEMU+OVMF screenshots of the Olive OS boot splash and GUI."""
 
 from __future__ import annotations
 
@@ -56,67 +56,93 @@ def main() -> int:
         fd = p.stdout.fileno()
         t0 = time.monotonic()
         while time.monotonic() - t0 < seconds:
-            r, _, _ = select.select([fd], [], [], 0.1)
+            r, _, _ = select.select([fd], [], [], 0.05)
             if r:
                 d = os.read(fd, 65536)
                 if not d:
                     return
                 full += d.decode("utf-8", errors="replace")
 
-    def mon_cmd(line: str, wait: float = 0.6) -> None:
+    def mon_cmd(line: str, wait: float = 0.5) -> None:
         assert p.stdin is not None
         p.stdin.write(b"\x01c")
-        pump(0.5)
+        pump(0.35)
         p.stdin.write((line + "\n").encode("ascii"))
         pump(wait)
         p.stdin.write(b"\x01c")
-        pump(0.5)
+        pump(0.35)
 
     def shot(filename: str) -> None:
         path = os.path.join(out_abs, filename)
-        mon_cmd(f"screendump {path} -f png", wait=1.5)
+        mon_cmd(f"screendump {path} -f png", wait=1.2)
         print(f"[SHOT] {path}", flush=True)
 
     def sendkey(key: str, wait: float = 0.8) -> None:
         mon_cmd(f"sendkey {key}", wait=wait)
 
-    try:
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < 60.0 and "[DESKTOP] Olive GUI online" not in full:
-            if p.poll() is not None:
-                print("[SHOT ERROR] QEMU exited early:\n" + full[-1200:], file=sys.stderr)
-                return 1
-            pump(0.3)
+    def type_cmd(line: str, wait: float = 1.6) -> None:
+        assert p.stdin is not None
+        p.stdin.write((line + "\n").encode("ascii"))
+        p.stdin.flush()
+        pump(wait)
 
-        if "[DESKTOP] Olive GUI online" not in full:
+    def wait_marker(marker: str, timeout: float = 60.0) -> bool:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout and marker not in full:
+            if p.poll() is not None:
+                return False
+            pump(0.08)
+        return marker in full
+
+    try:
+        # 1. Capture Ring 3 Growing Olive Tree mid-growth
+        if not wait_marker("[DESKTOP] Boot splash start", 60.0):
+            print("[SHOT ERROR] Timed out waiting for boot splash start:\n" + full[-1200:], file=sys.stderr)
+            return 1
+        pump(0.75)
+        shot("00a_boot_grow.png")
+
+        # 2. Capture full bloom olive tree (replay cleanly or catch bloom)
+        if not wait_marker("[DESKTOP] Olive GUI online", 60.0):
             print("[SHOT ERROR] Timed out waiting for desktop:\n" + full[-1200:], file=sys.stderr)
             return 1
+        pump(1.4)
+        shot("01_desktop_olive.png")
 
-        pump(1.8)
-        shot("01_desktop.png")
+        # Trigger bootsplash replay and catch full bloom
+        assert p.stdin is not None
+        p.stdin.write(b"bootsplash\n")
+        p.stdin.flush()
+        pump(1.55)
+        shot("00b_boot_bloom.png")
+        pump(2.0)
 
-        # Open Browser (Alt+6)
-        sendkey("alt-6", wait=1.8)
-        shot("02_browser.png")
+        # 3. Showcase Moonlit Sanctuary olive tree unobstructed before opening Appearance Studio
+        type_cmd("wallpaper 1", wait=1.8)
+        shot("03_olive_moonlit.png")
 
-        # Open Calculator (Alt+5) and Files (Alt+3)
-        sendkey("alt-5", wait=1.2)
+        # 4. Open Appearance Studio (Alt+7) showing all 9 live thumbnails
+        type_cmd("wallpaper 0", wait=1.6)
+        sendkey("alt-7", wait=1.8)
+        shot("02_appearance_studio.png")
+
+        # 5. Midnight Aurora theme + Nordic Fjord Aurora + Browser & Monitor
+        sendkey("alt-t", wait=2.2)
+        sendkey("alt-6", wait=1.4)
+        sendkey("alt-2", wait=1.2)
+        shot("04_theme_aurora.png")
+
+        # 6. Desert Dusk theme + Terracotta Dunes + Files & Calculator
+        sendkey("alt-t", wait=2.2)
         sendkey("alt-3", wait=1.2)
-        shot("03_apps.png")
+        sendkey("alt-5", wait=1.2)
+        shot("05_theme_dusk.png")
 
-        # Move relative mouse cursor down toward the dock center
-        mon_cmd("mouse_move 0 180", wait=0.4)
-        mon_cmd("mouse_move 0 160", wait=0.4)
-        mon_cmd("mouse_move 0 120", wait=0.8)
-        shot("04_dock_hover.png")
-
-        # Cycle theme -> Midnight Aurora (Slate)
-        sendkey("alt-t", wait=1.5)
-        shot("05_theme_slate.png")
-
-        # Cycle theme -> Desert Dusk (Amber)
-        sendkey("alt-t", wait=1.5)
-        shot("06_theme_amber.png")
+        # 7. Ivory Terrace light glass theme + Appearance Studio + Notes
+        sendkey("alt-t", wait=2.2)
+        sendkey("alt-4", wait=1.2)
+        sendkey("alt-7", wait=1.6)
+        shot("06_theme_ivory.png")
     finally:
         p.kill()
         p.wait()

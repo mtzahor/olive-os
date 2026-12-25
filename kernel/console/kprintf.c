@@ -153,7 +153,10 @@ usize klog_copy(char *dst, usize max_len) {
 
 NORETURN void kpanic(const char *fmt, ...) {
     cli();
-    /* Force-break console lock only? Keep direct output to avoid deadlock on panic. */
+    /* Force exit splash/GUI so kernel panics are always visible on screen */
+    fb_set_gui_active(false);
+    fb_set_splash_mode(false);
+    fb_clear();
     fb_set_colors(0xFF9C8A, 0x241111);
     fb_draw_status("KERNEL PANIC");
     emit_str_locked("\n[PANIC] ");

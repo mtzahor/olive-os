@@ -31,6 +31,7 @@ static u64 g_btn_events = 0;
 static u64 g_scroll_events = 0;
 
 static InputSource g_sources[MAX_SOURCES];
+static Thread *g_input_waiter = NULL;
 
 void input_init(u32 screen_w, u32 screen_h) {
     u64 flags = spin_lock_irqsave(&g_in_lock);
@@ -68,6 +69,11 @@ static void push_locked(const OliveInputEvent *ev) {
     g_q[g_tail] = *ev;
     g_tail = (g_tail + 1) % INPUT_QUEUE_CAP;
     g_count++;
+    if (g_input_waiter) {
+        Thread *w = g_input_waiter;
+        g_input_waiter = NULL;
+        sched_wake(w);
+    }
 }
 
 void input_push_key(u32 code, u32 mods) {
@@ -224,10 +230,23 @@ u32 input_poll(OliveInputEvent *out, u32 max_events, u64 timeout_ms) {
 
     u64 deadline = timer_now_ns() + timeout_ms * 1000000ULL;
     for (;;) {
+        u64 flags = spin_lock_irqsave(&g_in_lock);
+        if (g_count > 0) {
+            spin_unlock_irqrestore(&g_in_lock, flags);
+            return pop_batch(out, max_events);
+        }
+        g_input_waiter = sched_current();
+        spin_unlock_irqrestore(&g_in_lock, flags);
+
         u64 now = timer_now_ns();
-        if (now >= deadline) break;
+        if (now >= deadline) {
+            flags = spin_lock_irqsave(&g_in_lock);
+            if (g_input_waiter == sched_current()) g_input_waiter = NULL;
+            spin_unlock_irqrestore(&g_in_lock, flags);
+            break;
+        }
         u64 rem_ms = (deadline - now + 999999ULL) / 1000000ULL;
-        if (rem_ms > 10) rem_ms = 10;
+        if (rem_ms > 20) rem_ms = 20;
         if (rem_ms == 0) rem_ms = 1;
         sched_sleep_ms(rem_ms);
         n = pop_batch(out, max_events);

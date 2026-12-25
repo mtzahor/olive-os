@@ -51,6 +51,8 @@ static u64 g_desktop_mod_phys = 0;
 static u64 g_desktop_mod_size = 0;
 static u64 g_netd_mod_phys = 0;
 static u64 g_netd_mod_size = 0;
+static u64 g_wp_mod_phys = 0;
+static u64 g_wp_mod_size = 0;
 
 void syscalls_set_fb_info(const OliveFramebuffer *fb) {
     if (fb) g_fb_snapshot = *fb;
@@ -74,6 +76,11 @@ void syscalls_set_desktop_module(u64 phys, u64 size) {
 void syscalls_set_netd_module(u64 phys, u64 size) {
     g_netd_mod_phys = phys;
     g_netd_mod_size = size;
+}
+
+void syscalls_set_wallpaper_module(u64 phys, u64 size) {
+    g_wp_mod_phys = phys;
+    g_wp_mod_size = size;
 }
 
 static u64 g_rng_state = 0x9E3779B97F4A7C15ULL;
@@ -484,6 +491,7 @@ i64 syscall_dispatch(SyscallFrame *f) {
         else if (a1 == OLIVE_MOD_RAMFS) { mod_phys = g_ramfs_mod_phys; mod_size = g_ramfs_mod_size; }
         else if (a1 == OLIVE_MOD_DESKTOP) { mod_phys = g_desktop_mod_phys; mod_size = g_desktop_mod_size; }
         else if (a1 == OLIVE_MOD_NETD) { mod_phys = g_netd_mod_phys; mod_size = g_netd_mod_size; }
+        else if (a1 == OLIVE_MOD_WALLPAPERS) { mod_phys = g_wp_mod_phys; mod_size = g_wp_mod_size; }
         else return OLIVE_ERR_NOTFOUND;
         if (mod_phys == 0) return OLIVE_ERR_NOTFOUND;
         if (!copy_to_user(proc, a2, &mod_size, sizeof(mod_size))) {
@@ -501,6 +509,7 @@ i64 syscall_dispatch(SyscallFrame *f) {
         else if (a1 == OLIVE_MOD_RAMFS) { mod_phys = g_ramfs_mod_phys; mod_size = g_ramfs_mod_size; }
         else if (a1 == OLIVE_MOD_DESKTOP) { mod_phys = g_desktop_mod_phys; mod_size = g_desktop_mod_size; }
         else if (a1 == OLIVE_MOD_NETD) { mod_phys = g_netd_mod_phys; mod_size = g_netd_mod_size; }
+        else if (a1 == OLIVE_MOD_WALLPAPERS) { mod_phys = g_wp_mod_phys; mod_size = g_wp_mod_size; }
         else return OLIVE_ERR_NOTFOUND;
         if (mod_phys == 0) return OLIVE_ERR_NOTFOUND;
         if (a3 < mod_size) return OLIVE_ERR_NOMEM;
