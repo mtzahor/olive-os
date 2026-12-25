@@ -14,6 +14,10 @@
 #include "acpi/apic.h"
 #include "pci/pci.h"
 #include "gpu/intel_xe.h"
+#include "audio/intel_hda.h"
+#include "storage/blk.h"
+#include "storage/ufs.h"
+#include "storage/nvme.h"
 #include "input/kbd.h"
 #include "input/hid_parse.h"
 #include "input/pointer.h"
@@ -88,7 +92,15 @@ static void kernel_selftest(void) {
     kassert(intel_xe_selftest());
     kprintf("[TEST] Intel Xe GPU self-tests: PASS\n");
 
-    kprintf("[TEST] Kernel self-tests passed (PMM, VMM, Heap, HID, WiFiCrypto, RTW89, IntelXe)\n");
+    /* Intel HDA audio verb/Q15 synthesizer self-test */
+    kassert(intel_hda_selftest());
+    kprintf("[TEST] Intel HDA audio self-tests: PASS\n");
+
+    /* Block layer, FAT32 (LFN + 8.3), and UFSHCI descriptor self-test */
+    kassert(blk_selftest());
+    kprintf("[TEST] Storage/FAT32/UFS self-tests: PASS\n");
+
+    kprintf("[TEST] Kernel self-tests passed (PMM, VMM, Heap, HID, WiFiCrypto, RTW89, IntelXe, HDA, Storage)\n");
 }
 
 static void format_uptime(u64 secs, char *buf, usize cap) {
@@ -261,6 +273,10 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     pci_set_fb_range(bi->fb.phys_base, bi->fb.size_bytes);
     pci_init();
     intel_xe_init(&bi->fb);
+    intel_hda_init();
+    blk_init();
+    ufs_init();
+    nvme_init();
     net_hw_init(bi->rtw_fw_phys_base, bi->rtw_fw_size);
     kbd_init();
     input_init(bi->fb.width, bi->fb.height);
@@ -295,6 +311,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     kassert(init_thr != NULL);
 
     kassert(thread_create_kernel("heartbeat", heartbeat_thread, NULL) != NULL);
+    intel_hda_start_thread();
     ps2_start_poll_thread();
     xhci_start_poll_thread();
     i2c_hid_start_poll_thread();

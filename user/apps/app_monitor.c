@@ -11,7 +11,7 @@ static OliveSysInfo g_si;
 static OliveGpuInfo g_gpu;
 static OliveGpuBenchResult g_bench;
 static bool g_has_bench = false;
-static char g_diag_buf[4096];
+static char g_diag_buf[6144];
 static i32  g_diag_tab = -1;
 static u64  g_diag_ts = 0;
 
@@ -27,6 +27,16 @@ static void refresh_diag(u64 now_ns) {
     sys_diag_text(APP_CAP_SYSINFO, kind, g_diag_buf, sizeof(g_diag_buf));
     if (g_tab == 4) {
         usize len = u_strlen(g_diag_buf);
+        if (len + 64 < sizeof(g_diag_buf)) {
+            a_append(g_diag_buf, &len, sizeof(g_diag_buf), "\nAudio (Intel HDA):\n");
+            sys_diag_text(APP_CAP_SYSINFO, OLIVE_DIAG_AUDIO, g_diag_buf + len, sizeof(g_diag_buf) - len);
+        }
+        len = u_strlen(g_diag_buf);
+        if (len + 64 < sizeof(g_diag_buf)) {
+            a_append(g_diag_buf, &len, sizeof(g_diag_buf), "\nStorage (UFS / NVMe / USB):\n");
+            sys_diag_text(APP_CAP_SYSINFO, OLIVE_DIAG_STORAGE, g_diag_buf + len, sizeof(g_diag_buf) - len);
+        }
+        len = u_strlen(g_diag_buf);
         if (len + 64 < sizeof(g_diag_buf)) {
             a_append(g_diag_buf, &len, sizeof(g_diag_buf), "\nNetwork & WiFi (RTL8851BE):\n");
             sys_diag_text(APP_CAP_SYSINFO, OLIVE_DIAG_NET, g_diag_buf + len, sizeof(g_diag_buf) - len);
@@ -95,7 +105,7 @@ static ARect tab_r(i32 w, int i) {
 }
 
 static void mon_draw(i32 w, i32 h) {
-    static const char *tabs[6] = { "Overview", "GPU", "Processes", "PCIe", "Input/Net", "Caps" };
+    static const char *tabs[6] = { "Overview", "GPU", "Processes", "PCIe", "I/O & Net", "Caps" };
     for (int i = 0; i < 6; i++) {
         ARect tr = tab_r(w, i);
         bool act = (g_tab == i);

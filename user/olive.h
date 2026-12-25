@@ -4,6 +4,8 @@
 #include <olive/input.h>
 #include <olive/net.h>
 #include <olive/gpu.h>
+#include <olive/audio.h>
+#include <olive/storage.h>
 
 static inline i64 syscall4(u64 num, u64 a0, u64 a1, u64 a2, u64 a3) {
     i64 ret;
@@ -188,6 +190,18 @@ static inline i64 sys_gpu_info(u32 sysinfo_cap, OliveGpuInfo *out) {
 }
 static inline i64 sys_gpu_ctl(u32 sysinfo_cap, u32 op, u64 arg1, u64 arg2) {
     return syscall4(SYS_GPU_CTL, sysinfo_cap, op, arg1, arg2);
+}
+static inline i64 sys_audio_info(u32 sysinfo_cap, OliveAudioInfo *out) {
+    return syscall4(SYS_AUDIO_INFO, sysinfo_cap, (u64)out, 0, 0);
+}
+static inline i64 sys_audio_ctl(u32 sysinfo_cap, u32 op, u64 arg1, u64 arg2) {
+    return syscall4(SYS_AUDIO_CTL, sysinfo_cap, op, arg1, arg2);
+}
+static inline i64 sys_storage_info(u32 sysinfo_cap, OliveStorageInfo *out) {
+    return syscall4(SYS_STORAGE_INFO, sysinfo_cap, (u64)out, 0, 0);
+}
+static inline i64 sys_storage_ctl(u32 sysinfo_cap, u32 op, u64 req_ptr) {
+    return syscall4(SYS_STORAGE_CTL, sysinfo_cap, op, req_ptr, 0);
 }
 
 static inline int u_strcmp(const char *a, const char *b) {

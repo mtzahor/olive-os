@@ -15,7 +15,9 @@ REQUIRED_MARKERS = [
     "[TEST] WiFi crypto (PBKDF2, PRF-384, AES-KW, AES-CCMP): PASS",
     "[TEST] rtw89 self-tests: PASS",
     "[TEST] Intel Xe GPU self-tests: PASS",
-    "[TEST] Kernel self-tests passed (PMM, VMM, Heap, HID, WiFiCrypto, RTW89, IntelXe)",
+    "[TEST] Intel HDA audio self-tests: PASS",
+    "[TEST] Storage/FAT32/UFS self-tests: PASS",
+    "[TEST] Kernel self-tests passed (PMM, VMM, Heap, HID, WiFiCrypto, RTW89, IntelXe, HDA, Storage)",
     "S5=1(",
     "[SMP]  Brought up 3/3 APs (4 total cores online)",
     "[PCI]  Enumerated",
@@ -59,6 +61,19 @@ REQUIRED_MARKERS = [
     "Driver:",
     "GPU Blitter Benchmark:",
     "Verify:   PASS",
+    "[HDA]",
+    "[UFS]",
+    "[NVMe]",
+    "USB MSC",
+    "Audio (Intel HDA):",
+    "playing Olive chime",
+    "volume set to 80%",
+    "ufs0l0",
+    "nvme0n1",
+    "usb0",
+    "OLIVE",
+    "KERNEL.ELF",
+    "Olive OS",
     "SSE2/FPU PASS",
     "olive-gui-ok",
     "Shutting down...",
@@ -69,7 +84,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ovmf", required=True)
     parser.add_argument("--image", required=True)
-    parser.add_argument("--timeout", type=float, default=25.0)
+    parser.add_argument("--timeout", type=float, default=35.0)
     args = parser.parse_args()
 
     cmd = [
@@ -81,6 +96,16 @@ def main() -> int:
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-kbd,bus=xhci.0",
         "-device", "usb-mouse,bus=xhci.0",
+        "-audiodev", "none,id=snd0",
+        "-device", "ich9-intel-hda,id=hda0",
+        "-device", "hda-duplex,bus=hda0.0,audiodev=snd0",
+        "-drive", f"id=ufs0,if=none,format=raw,readonly=on,file.locking=off,file={args.image}",
+        "-device", "ufs,id=ufsc0",
+        "-device", "ufs-lu,bus=ufsc0,drive=ufs0,lun=0",
+        "-drive", f"id=nvme0,if=none,format=raw,readonly=on,file.locking=off,file={args.image}",
+        "-device", "nvme,drive=nvme0,serial=OLIVENVME01",
+        "-drive", f"id=usb0,if=none,format=raw,readonly=on,file.locking=off,file={args.image}",
+        "-device", "usb-storage,bus=xhci.0,drive=usb0",
         "-netdev", "user,id=net0",
         "-device", "e1000e,netdev=net0",
         "-drive", f"if=pflash,format=raw,readonly=on,file={args.ovmf}",
@@ -103,7 +128,9 @@ def main() -> int:
     sent_cmds = False
     shutdown_sent_at: float | None = None
     commands = [
-        "help", "cpus", "lspci", "gpu", "gpubench", "lsusb", "input", "net", "ping 10.0.2.2", "caps",
+        "help", "cpus", "lspci", "gpu", "gpubench", "audio", "chime", "volume 80",
+        "lsblk", "diskls 0 /", "diskls 0 /EFI/OLIVE", "diskcat 0 /README.TXT",
+        "lsusb", "input", "net", "ping 10.0.2.2", "caps",
         "ls", "write NOTE.TXT hello-microkernel", "cat NOTE.TXT", "rm NOTE.TXT",
         "ps", "ipcbench", "fputest", "echo olive-gui-ok", "shutdown",
     ]

@@ -345,6 +345,113 @@ static void cmd_brightness(const char *arg) {
     }
 }
 
+static u32 parse_u32_tok(const char **s, bool *ok) {
+    const char *p = skip_ws(*s);
+    u32 val = 0; bool any = false;
+    while (*p >= '0' && *p <= '9') { val = val * 10U + (u32)(*p - '0'); any = true; p++; }
+    *s = p;
+    if (ok) *ok = any;
+    return val;
+}
+
+static void cmd_volume(const char *arg) {
+    if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
+    OliveAudioInfo ai; a_memset(&ai, 0, sizeof(ai));
+    if (sys_audio_info(APP_CAP_SYSINFO, &ai) != OLIVE_OK || !(ai.flags & OLIVE_AUDIO_FLAG_PRESENT)) {
+        term_println_c("  no Intel HDA audio device", 4);
+        return;
+    }
+    const char *s = skip_ws(arg);
+    if (!*s) {
+        char line[64]; usize p = 0;
+        a_append(line, &p, sizeof(line), "  volume: ");
+        p += a_fmt_u64(line + p, sizeof(line) - p, ai.volume_pct);
+        a_append(line, &p, sizeof(line), (ai.flags & OLIVE_AUDIO_FLAG_MUTED) ? "% [MUTED]" : "%");
+        term_println_c(line, 1);
+        return;
+    }
+    if (u_strcmp(s, "mute") == 0) {
+        sys_audio_ctl(APP_CAP_SYSINFO, OLIVE_AUDIO_OP_SET_MUTE, 1, 0);
+        term_println_c("  audio muted", 1);
+        return;
+    }
+    if (u_strcmp(s, "unmute") == 0) {
+        sys_audio_ctl(APP_CAP_SYSINFO, OLIVE_AUDIO_OP_SET_MUTE, 0, 0);
+        term_println_c("  audio unmuted", 1);
+        return;
+    }
+    bool ok = false;
+    u32 pct = parse_u32_tok(&s, &ok);
+    if (!ok || pct > 100U) { term_println_c("  usage: volume [0..100|mute|unmute]", 4); return; }
+    sys_audio_ctl(APP_CAP_SYSINFO, OLIVE_AUDIO_OP_SET_VOLUME, pct, 0);
+    char line[48]; usize p = 0;
+    a_append(line, &p, sizeof(line), "  volume set to ");
+    p += a_fmt_u64(line + p, sizeof(line) - p, pct);
+    a_append(line, &p, sizeof(line), "%");
+    term_println_c(line, 1);
+}
+
+static void cmd_beep(const char *arg) {
+    if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
+    const char *s = skip_ws(arg);
+    bool ok1 = false, ok2 = false;
+    u32 freq = parse_u32_tok(&s, &ok1);
+    u32 ms = parse_u32_tok(&s, &ok2);
+    if (!ok1) freq = 440U;
+    if (!ok2) ms = 220U;
+    i64 rc = sys_audio_ctl(APP_CAP_SYSINFO, OLIVE_AUDIO_OP_PLAY_TONE, freq, ms);
+    term_println_c(rc == OLIVE_OK ? "  playing tone" : "  audio unavailable", rc == OLIVE_OK ? 1 : 4);
+}
+
+static void cmd_diskls(const char *arg) {
+    if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
+    const char *s = skip_ws(arg);
+    bool ok = false;
+    u32 vol = parse_u32_tok(&s, &ok);
+    if (!ok) vol = 0;
+    char path[128];
+    parse_tok(s, path, sizeof(path));
+    if (!path[0]) a_strcpy(path, "/", sizeof(path));
+
+    OliveDirEntry ents[32];
+    OliveStorListReq req; a_memset(&req, 0, sizeof(req));
+    req.vol_id = vol; req.max_entries = 32; req.entries_ptr = (u64)ents;
+    a_strcpy(req.path, path, sizeof(req.path));
+    i64 cnt = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_LIST, (u64)&req);
+    if (cnt < 0) { term_println_c("  volume or path not found", 5); return; }
+    if (cnt == 0) { term_println_c("  (empty directory)", 2); return; }
+    for (i64 i = 0; i < cnt; i++) {
+        char line[96]; usize p = 0;
+        a_append(line, &p, sizeof(line), ents[i].is_dir ? "  [D] " : "      ");
+        a_append(line, &p, sizeof(line), ents[i].name);
+        if (!ents[i].is_dir) {
+            while (p < 36) line[p++] = ' ';
+            p += a_fmt_u64(line + p, sizeof(line) - p, ents[i].size);
+            a_append(line, &p, sizeof(line), " B");
+        }
+        term_println_c(line, ents[i].is_dir ? 3 : 0);
+    }
+}
+
+static void cmd_diskcat(const char *arg) {
+    if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
+    const char *s = skip_ws(arg);
+    bool ok = false;
+    u32 vol = parse_u32_tok(&s, &ok);
+    char path[128];
+    parse_tok(s, path, sizeof(path));
+    if (!ok || !path[0]) { term_println_c("  usage: diskcat <vol> <path>", 4); return; }
+
+    char buf[1025]; a_memset(buf, 0, sizeof(buf));
+    OliveStorReadReq req; a_memset(&req, 0, sizeof(req));
+    req.vol_id = vol; req.offset = 0; req.max_len = 1024; req.buf_ptr = (u64)buf;
+    a_strcpy(req.path, path, sizeof(req.path));
+    i64 got = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&req);
+    if (got < 0) { term_println_c("  file not found", 5); return; }
+    buf[got] = 0;
+    term_println_c(buf, 0);
+}
+
 static int find_app_id(const char *s) {
     static const char *names[APP_COUNT] = {
         "terminal","monitor","files","notes","calc","browser","appearance",
@@ -375,7 +482,9 @@ static void exec_cmd(const char *raw) {
 
     if (u_strcmp(cmd, "help") == 0) {
         term_println_c("Core:     help  uname  sysinfo  uptime  mem  cpus  ps  caps  apps", 0);
-        term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  input  klog  ipcbench  fputest", 0);
+        term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  audio  volume  beep  chime", 0);
+        term_println_c("Storage:  lsblk  diskls [vol] [path]  diskcat <vol> <path>  (read-only FAT32)", 0);
+        term_println_c("Diag:     input  klog  ipcbench  fputest", 0);
         term_println_c("RAMFS:    ls  cat <f>  write <f> <txt>  rm <f>", 0);
         term_println_c("Apps:     open <name>  kill <name>  crash [pf|div0|ud]", 0);
         term_println_c("Desktop:  theme <0-3>  wallpaper <0-8>  bootsplash  fps  clear", 0);
@@ -418,6 +527,16 @@ static void exec_cmd(const char *raw) {
     else if (u_strcmp(cmd, "gpu") == 0) print_diag(OLIVE_DIAG_GPU, "Graphics & Display Engine:");
     else if (u_strcmp(cmd, "gpubench") == 0) cmd_gpubench();
     else if (starts_with(cmd, "brightness")) cmd_brightness(cmd + 10);
+    else if (u_strcmp(cmd, "audio") == 0) print_diag(OLIVE_DIAG_AUDIO, "Audio (Intel HDA):");
+    else if (starts_with(cmd, "volume")) cmd_volume(cmd + 6);
+    else if (starts_with(cmd, "beep")) cmd_beep(cmd + 4);
+    else if (u_strcmp(cmd, "chime") == 0) {
+        i64 rc = sys_audio_ctl(APP_CAP_SYSINFO, OLIVE_AUDIO_OP_PLAY_CHIME, 0, 0);
+        term_println_c(rc == OLIVE_OK ? "  playing Olive chime" : "  audio unavailable", rc == OLIVE_OK ? 1 : 4);
+    }
+    else if (u_strcmp(cmd, "lsblk") == 0) print_diag(OLIVE_DIAG_STORAGE, "Storage (UFS / NVMe / USB):");
+    else if (starts_with(cmd, "diskls")) cmd_diskls(cmd + 6);
+    else if (starts_with(cmd, "diskcat")) cmd_diskcat(cmd + 7);
     else if (u_strcmp(cmd, "lsusb") == 0 || u_strcmp(cmd, "usb") == 0) print_diag(OLIVE_DIAG_USB, "USB xHCI:");
     else if (u_strcmp(cmd, "input") == 0) print_diag(OLIVE_DIAG_INPUT, "Input & Touchpad:");
     else if (u_strcmp(cmd, "ps") == 0) print_diag(OLIVE_DIAG_PROCS, "Threads:");

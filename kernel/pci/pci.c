@@ -329,6 +329,7 @@ const char *pci_class_name(u8 c, u8 s, u8 p) {
     case 0x01:
         if (s == 0x06) return "SATA/AHCI";
         if (s == 0x08) return "NVMe";
+        if (s == 0x09) return "UFS";
         return "Storage";
     case 0x02: return "Network";
     case 0x03: return "Display";

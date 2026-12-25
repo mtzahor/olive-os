@@ -112,8 +112,12 @@ typedef enum {
 #define SYS_WIFI_CTL       87  /* (cap_sysinfo, OliveWifiCtl *ctl) -> 0 or err */
 #define SYS_GPU_INFO       88  /* (cap_sysinfo, OliveGpuInfo *out) -> 0 */
 #define SYS_GPU_CTL        89  /* (cap_sysinfo, op, arg1, arg2) -> 0 or err */
+#define SYS_AUDIO_INFO     90  /* (cap_sysinfo, OliveAudioInfo *out) -> 0 */
+#define SYS_AUDIO_CTL      91  /* (cap_sysinfo, op, arg1, arg2) -> 0 or err */
+#define SYS_STORAGE_INFO   92  /* (cap_sysinfo, OliveStorageInfo *out) -> 0 */
+#define SYS_STORAGE_CTL    93  /* (cap_sysinfo, op, req_ptr) -> count/bytes or err */
 
-#define SYS_MAX            92
+#define SYS_MAX            96
 
 /* Diagnostic snapshot kinds for SYS_DIAG_TEXT */
 #define OLIVE_DIAG_KLOG    0
@@ -126,6 +130,8 @@ typedef enum {
 #define OLIVE_DIAG_NET       7
 #define OLIVE_DIAG_WIFI_SCAN 8
 #define OLIVE_DIAG_GPU       9
+#define OLIVE_DIAG_AUDIO     10
+#define OLIVE_DIAG_STORAGE   11
 
 /* Boot module indices */
 #define OLIVE_MOD_SHELL      0

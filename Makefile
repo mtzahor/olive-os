@@ -106,6 +106,11 @@ KERNEL_C_SRCS := \
 	kernel/pci/pci.c \
 	kernel/gpu/intel_xe.c \
 	kernel/gpu/intel_xe_bcs.c \
+	kernel/audio/intel_hda.c \
+	kernel/storage/blk.c \
+	kernel/storage/fat32.c \
+	kernel/storage/ufs.c \
+	kernel/storage/nvme.c \
 	kernel/input/kbd.c \
 	kernel/input/hid_parse.c \
 	kernel/input/pointer.c \
@@ -198,14 +203,26 @@ GUI_CFLAGS := $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -Iuser/gui
 APPS_CFLAGS := $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -Iuser/apps -Iuser/gui
 NETD_CFLAGS := $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -Iuser/netd
 
+QEMU_AUDIODEV ?= $(if $(filter Darwin,$(shell uname -s)),coreaudio,none)
+
 QEMU_FLAGS := \
 	-machine q35,accel=tcg \
 	-cpu qemu64,+apic,+x2apic \
 	-smp 4 \
 	-m 512M \
+	-audiodev $(QEMU_AUDIODEV),id=snd0 \
+	-device ich9-intel-hda,id=hda0 \
+	-device hda-duplex,bus=hda0.0,audiodev=snd0 \
 	-device qemu-xhci,id=xhci \
 	-device usb-kbd,bus=xhci.0 \
 	-device usb-mouse,bus=xhci.0 \
+	-drive id=ufs0,if=none,format=raw,readonly=on,file.locking=off,file=$(IMAGE_OUT) \
+	-device ufs,id=ufsc0 \
+	-device ufs-lu,bus=ufsc0,drive=ufs0,lun=0 \
+	-drive id=nvme0,if=none,format=raw,readonly=on,file.locking=off,file=$(IMAGE_OUT) \
+	-device nvme,drive=nvme0,serial=OLIVENVME01 \
+	-drive id=usb0,if=none,format=raw,readonly=on,file.locking=off,file=$(IMAGE_OUT) \
+	-device usb-storage,bus=xhci.0,drive=usb0 \
 	-netdev user,id=net0 \
 	-device e1000e,netdev=net0 \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
@@ -243,15 +260,15 @@ $(KERNEL_OUT): $(KERNEL_OBJS) kernel/linker.ld
 	@mkdir -p $(dir $@)
 	$(LD) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS)
 
-$(BUILD)/user/shell.o: user/shell.c user/olive.h include/olive/syscall.h include/olive/gpu.h include/olive/types.h
+$(BUILD)/user/shell.o: user/shell.c user/olive.h include/olive/syscall.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -c $< -o $@
 
-$(BUILD)/user/gui/%.o: user/gui/%.c user/gui/gui.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/types.h
+$(BUILD)/user/gui/%.o: user/gui/%.c user/gui/gui.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(GUI_CFLAGS) -c $< -o $@
 
-$(BUILD)/user/apps/%.o: user/apps/%.c user/apps/app_sdk.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/types.h
+$(BUILD)/user/apps/%.o: user/apps/%.c user/apps/app_sdk.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(APPS_CFLAGS) -c $< -o $@
 
@@ -308,6 +325,7 @@ $(IMAGE_OUT): $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(D
 		EFI/OLIVE/DESKTOP.ELF=$(DESKTOP_OUT) \
 		EFI/OLIVE/APPS.ELF=$(APPS_OUT) \
 		EFI/OLIVE/NETD.ELF=$(NETD_OUT) \
+		README.TXT=README.md \
 		$(if $(wildcard $(RTW_FW)),EFI/OLIVE/RTW8851B.BIN=$(RTW_FW),) \
 		$(if $(wildcard $(WP_PAK)),EFI/OLIVE/WALLPAPR.PAK=$(WP_PAK),)
 
@@ -317,7 +335,7 @@ run: $(IMAGE_OUT)
 
 run-headless: $(IMAGE_OUT)
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
-	$(QEMU) $(QEMU_FLAGS) -display none -serial stdio
+	$(QEMU) $(subst -audiodev $(QEMU_AUDIODEV),-audiodev none,$(QEMU_FLAGS)) -display none -serial stdio
 
 test: $(IMAGE_OUT)
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi

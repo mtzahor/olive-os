@@ -20,7 +20,7 @@ static inline i32 wm_dock_icon_sz(void){ return (g_fb_w >= 1600U) ? 50 : 44; }
 static const OliveAppMeta g_app_meta[APP_COUNT] = {
     [APP_TERMINAL]   = { "terminal",   "Terminal",          "olive-sh",     "System",   690, 468, 420, 280, 1, 1, 1, 1 },
     [APP_MONITOR]    = { "monitor",    "System Monitor",    "isolated",     "System",   560, 488, 380, 320, 1, 0, 1, 1 },
-    [APP_FILES]      = { "files",      "Files",             "ramfs",        "System",   700, 456, 460, 300, 0, 1, 0, 1 },
+    [APP_FILES]      = { "files",      "Files",             "ramfs & ro",   "System",   700, 456, 460, 300, 1, 1, 0, 1 },
     [APP_NOTES]      = { "notes",      "Notes",             "NOTES.TXT",    "Work",     580, 444, 380, 280, 0, 1, 0, 1 },
     [APP_CALC]       = { "calc",       "Calculator",        "sci",          "Work",     304, 480, 290, 440, 0, 0, 0, 1 },
     [APP_BROWSER]    = { "browser",    "Olive Browser",     "TLS 1.3",      "Internet", 880, 572, 560, 380, 1, 0, 1, 1 },
@@ -96,6 +96,7 @@ static u64    g_last_sec = 0;
 static u64    g_last_tick_ns = 0;
 
 static WmPerfStats g_perf;
+static OliveAudioInfo g_audio_info;
 static u64    g_perf_win_ns = 0;
 static u32    g_perf_frames_sec = 0;
 
@@ -210,8 +211,9 @@ static Rect menubar_gpu_pill_rect(void) {
 }
 static Rect power_menu_rect(void) { return (Rect){ (i32)g_fb_w - 180, MENUBAR_H + 6, 170, 12 + 2 * 36 }; }
 static Rect theme_menu_rect(void) {
-    i32 extra = (g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT) ? 44 : 0;
-    return (Rect){ (i32)g_fb_w - 252, MENUBAR_H + 6, 212, 12 + (THEME_COUNT + 1) * 34 + extra };
+    i32 extra = ((g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT) ? 44 : 0) +
+                ((g_audio_info.flags & OLIVE_AUDIO_FLAG_PRESENT) ? 44 : 0);
+    return (Rect){ (i32)g_fb_w - 266, MENUBAR_H + 6, 236, 12 + (THEME_COUNT + 1) * 34 + extra };
 }
 static Rect ctx_menu_rect(void)   { return (Rect){ g_ctx_x, g_ctx_y, 228, 12 + 6 * 32 }; }
 static Rect launcher_rect(void) {
@@ -576,6 +578,33 @@ static void layout_default_windows(void) {
     }
 }
 
+static void wm_refresh_audio(void) {
+    g_memset(&g_audio_info, 0, sizeof(g_audio_info));
+    sys_audio_info(INIT_CAP_SYSINFO, &g_audio_info);
+}
+
+static void wm_set_volume(u32 pct) {
+    if (pct > 100U) pct = 100U;
+    if (sys_audio_ctl(INIT_CAP_SYSINFO, OLIVE_AUDIO_OP_SET_VOLUME, pct, 0) == OLIVE_OK) {
+        wm_refresh_audio();
+        char msg[40]; usize p = 0;
+        g_append(msg, &p, sizeof(msg), "Volume: ");
+        p += g_fmt_u64(msg + p, sizeof(msg) - p, g_audio_info.volume_pct);
+        g_append(msg, &p, sizeof(msg), "%");
+        wm_show_toast(msg);
+        g_dirty_all = true;
+    }
+}
+
+static void wm_toggle_mute(void) {
+    u32 nm = (g_audio_info.flags & OLIVE_AUDIO_FLAG_MUTED) ? 0U : 1U;
+    if (sys_audio_ctl(INIT_CAP_SYSINFO, OLIVE_AUDIO_OP_SET_MUTE, nm, 0) == OLIVE_OK) {
+        wm_refresh_audio();
+        wm_show_toast(nm ? "Audio Muted" : "Audio Unmuted");
+        g_dirty_all = true;
+    }
+}
+
 void wm_init(void) {
     g_cur_x = (i32)g_fb_w / 2;
     g_cur_y = (i32)g_fb_h / 2;
@@ -583,6 +612,7 @@ void wm_init(void) {
     g_cur_saved = false;
     g_last_tick_ns = sys_get_time_ns();
     g_perf_win_ns = g_last_tick_ns;
+    wm_refresh_audio();
 
     apply_wallpaper_immediate((int)g_th->default_wp);
     layout_default_windows();
@@ -877,7 +907,30 @@ void wm_handle_event(const OliveInputEvent *ev) {
             if (pt_in_rect(ev->x, ev->y, tr)) {
                 int rel_y = ev->y - tr.y - 6;
                 int bl_top = (THEME_COUNT + 1) * 34;
-                if ((g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT) && rel_y >= bl_top) {
+                bool has_bl = (g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT) != 0;
+                bool has_au = (g_audio_info.flags & OLIVE_AUDIO_FLAG_PRESENT) != 0;
+                int au_top = bl_top + (has_bl ? 44 : 0);
+                if (has_au && rel_y >= au_top) {
+                    i32 rx = ev->x - tr.x;
+                    if (rx >= 10 && rx < 34) {
+                        wm_toggle_mute();
+                    } else if (rx >= 38 && rx < 62) {
+                        u32 cur = g_audio_info.volume_pct > 10U ? g_audio_info.volume_pct - 10U : 0U;
+                        wm_set_volume(cur);
+                    } else if (rx >= 66 && rx <= tr.w - 86) {
+                        i32 bw = tr.w - 152;
+                        u32 pct = (u32)(((rx - 66) * 100) / (bw > 0 ? bw : 1));
+                        wm_set_volume(pct);
+                    } else if (rx > tr.w - 86 && rx < tr.w - 58) {
+                        u32 cur = g_audio_info.volume_pct < 90U ? g_audio_info.volume_pct + 10U : 100U;
+                        wm_set_volume(cur);
+                    } else {
+                        sys_audio_ctl(INIT_CAP_SYSINFO, OLIVE_AUDIO_OP_PLAY_CHIME, 0, 0);
+                        wm_show_toast("Audio Chime");
+                    }
+                    return;
+                }
+                if (has_bl && rel_y >= bl_top) {
                     i32 rx = ev->x - (tr.x + 10);
                     i32 bar_x = 34, bar_w = tr.w - 110;
                     if (rx < bar_x) {
@@ -1049,6 +1102,20 @@ void wm_handle_event(const OliveInputEvent *ev) {
             if ((ev->code == '=' || ev->code == '+') && (g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT)) {
                 u32 cur = g_gpu_info.brightness_pct < 90U ? g_gpu_info.brightness_pct + 10U : 100U;
                 wm_set_brightness(cur);
+                return;
+            }
+            if (ev->code == '[' && (g_audio_info.flags & OLIVE_AUDIO_FLAG_PRESENT)) {
+                u32 cur = g_audio_info.volume_pct > 10U ? g_audio_info.volume_pct - 10U : 0U;
+                wm_set_volume(cur);
+                return;
+            }
+            if (ev->code == ']' && (g_audio_info.flags & OLIVE_AUDIO_FLAG_PRESENT)) {
+                u32 cur = g_audio_info.volume_pct < 90U ? g_audio_info.volume_pct + 10U : 100U;
+                wm_set_volume(cur);
+                return;
+            }
+            if ((ev->code == 'm' || ev->code == 'M') && (g_audio_info.flags & OLIVE_AUDIO_FLAG_PRESENT)) {
+                wm_toggle_mute();
                 return;
             }
         }
@@ -1616,6 +1683,32 @@ static void draw_menus(void) {
             pp += g_fmt_u64(ps + pp, sizeof(ps) - pp, pct);
             g_append(ps, &pp, sizeof(ps), "%");
             gfx_draw_text(&g_font_ui12, r.x + r.w - 42, by + 8, ps, g_th->text_secondary);
+        }
+        if (g_audio_info.flags & OLIVE_AUDIO_FLAG_PRESENT) {
+            i32 extra_bl = (g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT) ? 44 : 0;
+            i32 ay = r.y + 6 + (THEME_COUNT + 1) * 34 + extra_bl + 6;
+            gfx_hline(r.x + 12, ay - 4, r.w - 24, g_th->border_subtle);
+            bool muted = (g_audio_info.flags & OLIVE_AUDIO_FLAG_MUTED) != 0;
+            Rect muteb = { r.x + 10, ay + 4, 24, 24 };
+            Rect vdec  = { r.x + 38, ay + 4, 22, 24 };
+            Rect vinc  = { r.x + r.w - 82, ay + 4, 22, 24 };
+            Rect testb = { r.x + r.w - 54, ay + 4, 44, 24 };
+            gfx_fill_rrect(muteb.x, muteb.y, muteb.w, muteb.h, 6, muted ? g_th->danger : g_th->pill_bg);
+            gfx_fill_rrect(vdec.x, vdec.y, vdec.w, vdec.h, 6, g_th->pill_bg);
+            gfx_fill_rrect(vinc.x, vinc.y, vinc.w, vinc.h, 6, g_th->pill_bg);
+            gfx_fill_rrect(testb.x, testb.y, testb.w, testb.h, 6, g_th->accent_soft);
+            gfx_draw_text_center(&g_font_ui12, muteb, "M", muted ? RGB(255,255,255) : g_th->text_primary);
+            gfx_draw_text_center(&g_font_ui14, vdec, "-", g_th->text_primary);
+            gfx_draw_text_center(&g_font_ui14, vinc, "+", g_th->text_primary);
+            char vs[12]; usize vp = 0;
+            if (muted) g_append(vs, &vp, sizeof(vs), "Mute");
+            else { vp += g_fmt_u64(vs + vp, sizeof(vs) - vp, g_audio_info.volume_pct); g_append(vs, &vp, sizeof(vs), "%"); }
+            gfx_draw_text_center(&g_font_ui12, testb, vs, g_th->accent);
+            i32 bx = r.x + 66, bw = r.w - 152;
+            gfx_fill_rrect(bx, ay + 13, bw, 6, 3, g_th->term_bg);
+            u32 pct = muted ? 0U : (g_audio_info.volume_pct > 100U ? 100U : g_audio_info.volume_pct);
+            i32 fw = (bw * (i32)pct) / 100;
+            if (fw > 0) gfx_fill_rrect(bx, ay + 13, fw, 6, 3, g_th->info);
         }
     }
     if (g_ctx_menu) {

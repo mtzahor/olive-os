@@ -2,6 +2,8 @@
 #include <olive/input.h>
 #include <olive/net.h>
 #include <olive/gpu.h>
+#include <olive/audio.h>
+#include <olive/storage.h>
 #include "cap/cap.h"
 #include "cap/ipc.h"
 #include "cap/irq.h"
@@ -22,6 +24,8 @@
 #include "pci/pci.h"
 #include "gpu/intel_xe.h"
 #include "gpu/intel_xe_internal.h"
+#include "audio/intel_hda.h"
+#include "storage/blk.h"
 #include "usb/xhci.h"
 #include "net/rtw89.h"
 #include "net/rtw89_probe.h"
@@ -645,6 +649,8 @@ i64 syscall_dispatch(SyscallFrame *f) {
         case OLIVE_DIAG_NET:       n = net_hw_status_text(tmp, (usize)a3); break;
         case OLIVE_DIAG_WIFI_SCAN: n = rtw89_wifi_scan_text(tmp, (usize)a3); break;
         case OLIVE_DIAG_GPU:       n = intel_xe_status_text(tmp, (usize)a3); break;
+        case OLIVE_DIAG_AUDIO:     n = intel_hda_status_text(tmp, (usize)a3); break;
+        case OLIVE_DIAG_STORAGE:   n = blk_status_text(tmp, (usize)a3); break;
         default:
             kfree(tmp);
             return OLIVE_ERR_INVAL;
@@ -950,6 +956,92 @@ i64 syscall_dispatch(SyscallFrame *f) {
         default:
             return OLIVE_ERR_INVAL;
         }
+    }
+
+    case SYS_AUDIO_INFO: {
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        if (rc != OLIVE_OK) return rc;
+        OliveAudioInfo ai;
+        intel_hda_get_info(&ai);
+        if (!copy_to_user(proc, a1, &ai, sizeof(ai))) return OLIVE_ERR_FAULT;
+        return OLIVE_OK;
+    }
+
+    case SYS_AUDIO_CTL: {
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        if (rc != OLIVE_OK) return rc;
+        u32 op = (u32)a1;
+        if (op == OLIVE_AUDIO_OP_WRITE_PCM) {
+            usize len = (usize)a3;
+            if (len == 0) return 0;
+            if (len > 8192U) len = 8192U;
+            u8 *tmp = (u8 *)kmalloc(len);
+            if (!tmp) return OLIVE_ERR_NOMEM;
+            if (!copy_from_user(proc, tmp, a2, len)) {
+                kfree(tmp);
+                return OLIVE_ERR_FAULT;
+            }
+            i64 r = intel_hda_ctl(op, 0, 0, tmp, len);
+            kfree(tmp);
+            return r;
+        }
+        return intel_hda_ctl(op, a2, a3, NULL, 0);
+    }
+
+    case SYS_STORAGE_INFO: {
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        if (rc != OLIVE_OK) return rc;
+        OliveStorageInfo *si = (OliveStorageInfo *)kzalloc(sizeof(OliveStorageInfo));
+        if (!si) return OLIVE_ERR_NOMEM;
+        blk_get_info(si);
+        bool ok = copy_to_user(proc, a1, si, sizeof(*si));
+        kfree(si);
+        return ok ? OLIVE_OK : OLIVE_ERR_FAULT;
+    }
+
+    case SYS_STORAGE_CTL: {
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        if (rc != OLIVE_OK) return rc;
+        u32 op = (u32)a1;
+        if (op == OLIVE_STOR_OP_LIST) {
+            OliveStorListReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            req.path[sizeof(req.path) - 1] = 0;
+            u32 max_e = req.max_entries;
+            if (max_e == 0) return 0;
+            if (max_e > 64U) max_e = 64U;
+            OliveDirEntry *ents = (OliveDirEntry *)kzalloc((usize)max_e * sizeof(OliveDirEntry));
+            if (!ents) return OLIVE_ERR_NOMEM;
+            i64 cnt = blk_list_dir(req.vol_id, req.path, ents, max_e);
+            if (cnt > 0 && !copy_to_user(proc, req.entries_ptr, ents, (usize)cnt * sizeof(OliveDirEntry))) {
+                kfree(ents);
+                return OLIVE_ERR_FAULT;
+            }
+            kfree(ents);
+            return cnt;
+        }
+        if (op == OLIVE_STOR_OP_READ) {
+            OliveStorReadReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            req.path[sizeof(req.path) - 1] = 0;
+            u32 max_l = req.max_len;
+            if (max_l == 0) return 0;
+            if (max_l > 16384U) max_l = 16384U;
+            u8 *buf = (u8 *)kzalloc(max_l);
+            if (!buf) return OLIVE_ERR_NOMEM;
+            i64 got = blk_read_file(req.vol_id, req.path, req.offset, buf, max_l);
+            if (got > 0 && !copy_to_user(proc, req.buf_ptr, buf, (usize)got)) {
+                kfree(buf);
+                return OLIVE_ERR_FAULT;
+            }
+            kfree(buf);
+            return got;
+        }
+        return OLIVE_ERR_INVAL;
     }
 
     case SYS_POWEROFF: {
