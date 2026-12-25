@@ -4,14 +4,38 @@
 #define MENUBAR_H      30
 #define TITLEBAR_H     38
 #define DOCK_H         68
-#define DOCK_ICON_SZ   46
+#define DOCK_ICON_SZ   44
 #define DOCK_PAD       12
 #define DOCK_MARGIN_B  12
-#define DOCK_GAP       10
+#define DOCK_GAP       9
 #define WIN_RADIUS     16
 #define DOCK_RADIUS    22
 
 #define CUR_SAVE_SZ    32
+#define MAX_DOCK_SLOTS (APP_COUNT + 2) /* launcher + up to 15 apps + power */
+
+static const OliveAppMeta g_app_meta[APP_COUNT] = {
+    [APP_TERMINAL]   = { "terminal",   "Terminal",          "olive-sh",     "System",   690, 468, 420, 280, 1, 1, 1, 1 },
+    [APP_MONITOR]    = { "monitor",    "System Monitor",    "isolated",     "System",   560, 488, 380, 320, 1, 0, 1, 1 },
+    [APP_FILES]      = { "files",      "Files",             "ramfs",        "System",   700, 456, 460, 300, 0, 1, 0, 1 },
+    [APP_NOTES]      = { "notes",      "Notes",             "NOTES.TXT",    "Work",     580, 444, 380, 280, 0, 1, 0, 1 },
+    [APP_CALC]       = { "calc",       "Calculator",        "sci",          "Work",     304, 480, 290, 440, 0, 0, 0, 1 },
+    [APP_BROWSER]    = { "browser",    "Olive Browser",     "TLS 1.3",      "Internet", 880, 572, 560, 380, 1, 0, 1, 1 },
+    [APP_APPEARANCE] = { "appearance", "Appearance Studio", "themes",       "System",   820, 580, 640, 460, 1, 0, 0, 1 },
+    [APP_CLOCK]      = { "clock",      "Clock",             "timer",        "Work",     430, 458, 360, 390, 0, 0, 0, 0 },
+    [APP_PAINT]      = { "paint",      "Paint Studio",      "canvas",       "Create",   680, 496, 460, 340, 0, 0, 0, 0 },
+    [APP_CALENDAR]   = { "calendar",   "Calendar",          "monthly",      "Work",     580, 462, 440, 360, 0, 0, 0, 0 },
+    [APP_CONVERTER]  = { "converter",  "Converter",         "units & hex",  "Work",     480, 442, 380, 360, 0, 0, 0, 0 },
+    [APP_2048]       = { "2048",       "2048",              "puzzle",       "Games",    376, 480, 320, 410, 0, 0, 0, 0 },
+    [APP_MINES]      = { "mines",      "Minesweeper",       "classic",      "Games",    396, 476, 330, 400, 0, 0, 0, 0 },
+    [APP_SNAKE]      = { "snake",      "Snake",             "arcade",       "Games",    476, 462, 380, 360, 0, 0, 0, 0 },
+    [APP_CRASHLAB]   = { "crashlab",   "Crash Lab",         "sandbox",      "System",   560, 450, 420, 360, 1, 0, 0, 0 },
+};
+
+const OliveAppMeta *wm_app_meta(AppId id) {
+    if (id >= APP_COUNT) return NULL;
+    return &g_app_meta[id];
+}
 
 static Window g_wins[APP_COUNT];
 static AppId  g_focused = APP_TERMINAL;
@@ -34,21 +58,26 @@ static bool   g_dirty_cursor_only = false;
 static bool   g_power_menu = false;
 static bool   g_theme_menu = false;
 static bool   g_ctx_menu = false;
+static bool   g_launcher_open = false;
+static char   g_launcher_query[24];
+static usize  g_launcher_qlen = 0;
+static int    g_launcher_hover = -1;
+static int    g_launcher_list[APP_COUNT];
+static int    g_launcher_cnt = 0;
+
 static i32    g_ctx_x = 0, g_ctx_y = 0;
-static i32    g_hover_dock = -1; /* 0..APP_COUNT-1, APP_COUNT=power */
+static i32    g_hover_dock = -1;
 static i32    g_hover_menu_idx = -1;
-static float  s_dock_scale[APP_COUNT + 1];
+static float  s_dock_scale[MAX_DOCK_SLOTS];
 static u32    s_corner[4][(WIN_RADIUS + 1) * (WIN_RADIUS + 1)];
 static u8     s_corner_valid[4][(WIN_RADIUS + 1) * (WIN_RADIUS + 1)];
 
-/* Edge snap preview while dragging: 0=none, 1=left, 2=right, 3=maximize */
 static int    g_snap_zone = 0;
 
-/* Wallpaper management & smooth crossfade */
 static int    g_cur_wp = 0;
 static bool   g_wp_fading = false;
 static u64    g_wp_fade_start_ns = 0;
-static u32   *g_wp_target_buf = NULL; /* VMO-backed target during crossfade */
+static u32   *g_wp_target_buf = NULL;
 static usize  g_wp_target_px = 0;
 
 static char   g_toast[64];
@@ -62,33 +91,62 @@ static char   g_input_badge[24] = "PS/2 + USB";
 static u64    g_last_sec = 0;
 static u64    g_last_tick_ns = 0;
 
-/* Display server performance telemetry */
 static WmPerfStats g_perf;
 static u64    g_perf_win_ns = 0;
 static u32    g_perf_frames_sec = 0;
 
-static inline float wm_absf(float x) { return x < 0.0f ? -x : x; }
+/* Dock dynamic layout: [Launcher=-1] | [apps...] | [Power=-2] */
+static int g_dock_ids[MAX_DOCK_SLOTS];
+static int g_dock_count = 0;
 
+static inline float wm_absf(float x) { return x < 0.0f ? -x : x; }
 static inline float wm_sqrtf(float x) {
     if (x <= 0.0f) return 0.0f;
     float r;
     __asm__ volatile("sqrtss %1, %0" : "=x"(r) : "x"(x));
     return r;
 }
-
 static inline float wm_expf_neg(float x) {
-    /* Fast smooth Gaussian approximation exp(-x) for x >= 0 */
     if (x <= 0.0f) return 1.0f;
     if (x >= 6.0f) return 0.0f;
     float d = 1.0f + x * 0.5f + x * x * 0.125f + x * x * x * 0.025f;
     return 1.0f / (d * d);
 }
-
 static inline u32 wm_lerp_rgb(u32 a, u32 b, u32 t256) {
     u32 it = 256U - t256;
     u32 rb = (((a & 0x00FF00FFU) * it) + ((b & 0x00FF00FFU) * t256)) >> 8;
     u32 g  = (((a & 0x0000FF00U) * it) + ((b & 0x0000FF00U) * t256)) >> 8;
     return 0xFF000000U | (rb & 0x00FF00FFU) | (g & 0x0000FF00U);
+}
+
+static char to_lower_c(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+static bool str_contains_ci(const char *hay, const char *needle) {
+    if (!needle || !needle[0]) return true;
+    for (usize i = 0; hay[i]; i++) {
+        usize j = 0;
+        while (needle[j] && hay[i + j] && to_lower_c(hay[i + j]) == to_lower_c(needle[j])) j++;
+        if (!needle[j]) return true;
+    }
+    return false;
+}
+
+static void rebuild_dock_list(void) {
+    int n = 0;
+    g_dock_ids[n++] = -1; /* Launcher */
+    /* Core 7 favorites */
+    for (int i = 0; i < APP_COUNT; i++) {
+        if (g_app_meta[i].is_dock_fav) g_dock_ids[n++] = i;
+    }
+    /* Plus any currently open non-favorite app */
+    for (int i = 0; i < APP_COUNT; i++) {
+        if (!g_app_meta[i].is_dock_fav && g_wins[i].open) {
+            g_dock_ids[n++] = i;
+        }
+    }
+    g_dock_ids[n++] = -2; /* Power */
+    g_dock_count = n;
 }
 
 static void refresh_input_badge(void) {
@@ -110,52 +168,45 @@ static void refresh_input_badge(void) {
 }
 
 static Rect dock_rect(void) {
-    i32 items = APP_COUNT + 1; /* 7 apps + divider + power */
-    i32 w = DOCK_PAD * 2 + items * DOCK_ICON_SZ + (items - 1) * DOCK_GAP + 16;
+    rebuild_dock_list();
+    i32 n = g_dock_count;
+    i32 gap_extra = 28; /* 2 dividers */
+    i32 w = DOCK_PAD * 2 + n * DOCK_ICON_SZ + (n - 1) * DOCK_GAP + gap_extra;
     i32 x = ((i32)g_fb_w - w) / 2;
     i32 y = (i32)g_fb_h - DOCK_H - DOCK_MARGIN_B;
     return (Rect){ x, y, w, DOCK_H };
 }
 
-static Rect dock_item_rect(int idx) {
+static Rect dock_item_rect(int slot) {
     Rect d = dock_rect();
-    i32 extra = (idx == APP_COUNT) ? 16 : 0;
-    i32 x = d.x + DOCK_PAD + idx * (DOCK_ICON_SZ + DOCK_GAP) + extra;
+    i32 extra = 0;
+    if (slot >= 1) extra += 14;
+    if (slot == g_dock_count - 1) extra += 14;
+    i32 x = d.x + DOCK_PAD + slot * (DOCK_ICON_SZ + DOCK_GAP) + extra;
     i32 y = d.y + (DOCK_H - DOCK_ICON_SZ) / 2 - 2;
     return (Rect){ x, y, DOCK_ICON_SZ, DOCK_ICON_SZ };
 }
 
 static Rect dock_redraw_rect(void) {
     Rect d = dock_rect();
-    return (Rect){ d.x - 36, d.y - 68, d.w + 72, d.h + 84 };
+    return (Rect){ d.x - 40, d.y - 68, d.w + 80, d.h + 84 };
 }
 
-static Rect menubar_theme_btn_rect(void) {
-    return (Rect){ (i32)g_fb_w - 68, 4, 26, 22 };
-}
-
-static Rect menubar_power_btn_rect(void) {
-    return (Rect){ (i32)g_fb_w - 36, 4, 26, 22 };
-}
-
+static Rect menubar_theme_btn_rect(void) { return (Rect){ (i32)g_fb_w - 68, 4, 26, 22 }; }
+static Rect menubar_power_btn_rect(void) { return (Rect){ (i32)g_fb_w - 36, 4, 26, 22 }; }
 static Rect menubar_net_pill_rect(void) {
     i32 ilw = gfx_text_w(&g_font_ui12, g_input_badge);
     i32 ix = (i32)g_fb_w - 82 - ilw - 14;
     return (Rect){ ix - 140, 4, 132, 22 };
 }
-
-static Rect power_menu_rect(void) {
-    return (Rect){ (i32)g_fb_w - 180, MENUBAR_H + 6, 170, 12 + 2 * 36 };
+static Rect power_menu_rect(void) { return (Rect){ (i32)g_fb_w - 180, MENUBAR_H + 6, 170, 12 + 2 * 36 }; }
+static Rect theme_menu_rect(void) { return (Rect){ (i32)g_fb_w - 252, MENUBAR_H + 6, 212, 12 + (THEME_COUNT + 1) * 34 }; }
+static Rect ctx_menu_rect(void)   { return (Rect){ g_ctx_x, g_ctx_y, 228, 12 + 6 * 32 }; }
+static Rect launcher_rect(void) {
+    i32 w = g_fb_w >= 860 ? 760 : (i32)g_fb_w - 48;
+    i32 h = g_fb_h >= 620 ? 500 : (i32)g_fb_h - 110;
+    return (Rect){ ((i32)g_fb_w - w) / 2, ((i32)g_fb_h - h) / 2 - 14, w, h };
 }
-
-static Rect theme_menu_rect(void) {
-    return (Rect){ (i32)g_fb_w - 252, MENUBAR_H + 6, 212, 12 + (THEME_COUNT + 1) * 34 };
-}
-
-static Rect ctx_menu_rect(void) {
-    return (Rect){ g_ctx_x, g_ctx_y, 214, 12 + 6 * 32 };
-}
-
 static Rect snap_rect_for_zone(int zone) {
     i32 top = MENUBAR_H + 10;
     i32 bot = (i32)g_fb_h - DOCK_H - DOCK_MARGIN_B - 10;
@@ -165,53 +216,83 @@ static Rect snap_rect_for_zone(int zone) {
     return (Rect){ 12, top, (i32)g_fb_w - 24, h };
 }
 
-void wm_request_redraw(void) {
-    g_dirty_all = true;
+static void crash_btn_rects(const Window *w, Rect *out_restart, Rect *out_close) {
+    i32 cx = w->rect.x + 1, cy = w->rect.y + TITLEBAR_H;
+    i32 cw = w->rect.w - 2, ch = w->rect.h - TITLEBAR_H - 1;
+    i32 card_h = 248;
+    if (card_h > ch - 20) card_h = ch - 20;
+    i32 card_y = cy + (ch - card_h) / 2;
+    i32 bw = 138, bh = 36, gap = 14;
+    i32 bx = cx + (cw - (bw * 2 + gap)) / 2;
+    i32 by = card_y + card_h - bh - 24;
+    *out_restart = (Rect){ bx, by, bw, bh };
+    *out_close = (Rect){ bx + bw + gap, by, bw, bh };
 }
 
+void wm_request_redraw(void) { g_dirty_all = true; }
 void wm_request_redraw_rect(Rect r) {
     if (g_dirty_all) return;
     g_dirty_rect = rect_union(g_dirty_rect, r);
 }
-
 void wm_show_toast(const char *msg) {
     g_strcpy_lim(g_toast, msg, sizeof(g_toast));
     u64 now = sys_get_time_ns();
     g_toast_start_ns = now;
-    g_toast_until_ns = now + 2200000000ULL;
+    g_toast_until_ns = now + 2400000000ULL;
     g_dirty_all = true;
 }
-
 void wm_open_power_menu(bool open) {
     g_power_menu = open;
-    if (open) { g_theme_menu = false; g_ctx_menu = false; }
+    if (open) { g_theme_menu = false; g_ctx_menu = false; g_launcher_open = false; }
     g_dirty_all = true;
 }
-
 void wm_open_theme_menu(bool open) {
     g_theme_menu = open;
-    if (open) { g_power_menu = false; g_ctx_menu = false; }
+    if (open) { g_power_menu = false; g_ctx_menu = false; g_launcher_open = false; }
     g_dirty_all = true;
 }
-
-void wm_get_cursor(i32 *x, i32 *y, u32 *btns) {
-    if (x) *x = g_cur_x;
-    if (y) *y = g_cur_y;
-    if (btns) *btns = g_cur_btns;
+void wm_toggle_launcher(void) {
+    g_launcher_open = !g_launcher_open;
+    if (g_launcher_open) {
+        g_power_menu = g_theme_menu = g_ctx_menu = false;
+        g_launcher_qlen = 0;
+        g_launcher_query[0] = 0;
+        g_launcher_hover = -1;
+    }
+    g_dirty_all = true;
 }
-
+void wm_get_cursor(i32 *x, i32 *y, u32 *btns) {
+    if (x) *x = g_cur_x; if (y) *y = g_cur_y; if (btns) *btns = g_cur_btns;
+}
 u64 wm_get_event_counts(u64 *out_moves, u64 *out_clicks) {
     if (out_moves) *out_moves = g_evt_moves;
     if (out_clicks) *out_clicks = g_evt_clicks;
     return g_evt_moves + g_evt_clicks;
 }
+void wm_get_perf_stats(WmPerfStats *out) { if (out) *out = g_perf; }
+int  wm_get_wallpaper(void) { return g_cur_wp; }
+Rect wm_get_window_rect(AppId id) { return (id < APP_COUNT) ? g_wins[id].rect : (Rect){ 0, 0, 0, 0 }; }
+bool wm_is_window_open(AppId id) { return (id < APP_COUNT) && g_wins[id].open; }
+bool wm_is_window_crashed(AppId id) { return (id < APP_COUNT) && g_wins[id].crashed; }
+u32  wm_get_fault_vec(AppId id) { return (id < APP_COUNT) ? g_wins[id].crash_vec : 0; }
+AppId wm_focused_app(void) { return g_focused; }
 
-void wm_get_perf_stats(WmPerfStats *out) {
-    if (out) *out = g_perf;
+void wm_set_subtitle(AppId id, const char *sub) {
+    if (id >= APP_COUNT || !sub) return;
+    g_strcpy_lim(g_wins[id].subtitle, sub, sizeof(g_wins[id].subtitle));
+    wm_request_redraw_rect((Rect){ g_wins[id].rect.x, g_wins[id].rect.y, g_wins[id].rect.w, TITLEBAR_H + 2 });
 }
 
-int wm_get_wallpaper(void) {
-    return g_cur_wp;
+void wm_sync_app_summaries(OliveAppSummary out[APP_COUNT]) {
+    for (int i = 0; i < APP_COUNT; i++) {
+        g_memset(&out[i], 0, sizeof(OliveAppSummary));
+        g_strcpy_lim(out[i].title, g_app_meta[i].title, sizeof(out[i].title));
+        g_strcpy_lim(out[i].subtitle, g_wins[i].subtitle, sizeof(out[i].subtitle));
+        out[i].pid = g_wins[i].crashed ? g_wins[i].crash_pid : host_get_pid((AppId)i);
+        out[i].open = g_wins[i].open ? 1U : 0U;
+        out[i].crashed = g_wins[i].crashed ? 1U : 0U;
+        out[i].fault_vec = g_wins[i].crash_vec;
+    }
 }
 
 static bool ensure_wp_target_buf(void) {
@@ -247,7 +328,6 @@ void wm_set_wallpaper(int idx) {
         return;
     }
     if (idx == g_cur_wp && !g_wp_fading) return;
-
     const OliveWpEntry *meta = wp_meta(idx);
     if (g_wp_prev && ensure_wp_target_buf()) {
         if (!wp_decode_to(idx, g_wp_target_buf, g_fb_w, g_fb_h)) return;
@@ -255,13 +335,13 @@ void wm_set_wallpaper(int idx) {
         g_cur_wp = idx;
         g_wp_fading = true;
         g_wp_fade_start_ns = sys_get_time_ns();
-        /* Immediately update blur to target so glass shifts harmoniously during fade */
         g_memcpy(g_wallpaper, g_wp_target_buf, g_wp_target_px * 4);
         gfx_build_blur();
         g_memcpy(g_wallpaper, g_wp_prev, g_wp_target_px * 4);
     } else {
         apply_wallpaper_immediate(idx);
     }
+    host_send_theme_all(g_theme_id, g_cur_wp);
     if (meta) wm_show_toast(meta->name);
     g_dirty_all = true;
 }
@@ -271,11 +351,9 @@ void wm_set_theme(ThemeId id) {
     g_theme_id = id;
     g_th = &g_themes[id];
     int def_wp = (int)g_th->default_wp;
-    if (wp_count() > 0 && def_wp < wp_count()) {
-        wm_set_wallpaper(def_wp);
-    } else {
-        gfx_build_wallpaper(g_th);
-    }
+    if (wp_count() > 0 && def_wp < wp_count()) wm_set_wallpaper(def_wp);
+    else gfx_build_wallpaper(g_th);
+    host_send_theme_all(g_theme_id, g_cur_wp);
     wm_show_toast(g_th->name);
     g_dirty_all = true;
 }
@@ -290,129 +368,162 @@ void wm_play_bootsplash(void) {
 
 void wm_focus_app(AppId id) {
     if (id >= APP_COUNT) return;
+    if (g_focused != id) {
+        host_send_focus(g_focused, false);
+        g_focused = id;
+        host_send_focus(g_focused, true);
+    }
     g_wins[id].z_order = g_next_z++;
-    g_focused = id;
+    g_dirty_all = true;
+}
+
+void wm_open_app_with_arg(AppId id, const char *arg) {
+    if (id >= APP_COUNT) return;
+    Window *w = &g_wins[id];
+    g_launcher_open = false;
+    if (w->crashed) {
+        w->crashed = false;
+        w->open = true;
+        w->minimized = false;
+        w->open_anim = 0.80f;
+        host_spawn(id, w->rect.w - 2, w->rect.h - TITLEBAR_H - 1, arg);
+    } else if (!w->open) {
+        w->open = true;
+        w->minimized = false;
+        w->open_anim = 0.80f;
+        if (!host_is_running(id)) {
+            host_spawn(id, w->rect.w - 2, w->rect.h - TITLEBAR_H - 1, arg);
+        }
+    } else {
+        w->minimized = false;
+        if (!host_is_running(id)) {
+            host_spawn(id, w->rect.w - 2, w->rect.h - TITLEBAR_H - 1, arg);
+        } else if (arg && arg[0]) {
+            host_send_open_file(id, arg, NULL, 0);
+        }
+    }
+    wm_focus_app(id);
+    host_broadcast_summaries();
     g_dirty_all = true;
 }
 
 void wm_open_app(AppId id) {
+    wm_open_app_with_arg(id, NULL);
+}
+
+void wm_close_app(AppId id) {
     if (id >= APP_COUNT) return;
-    Window *w = &g_wins[id];
-    if (!w->open || w->minimized) {
-        w->open = true;
-        w->minimized = false;
-        w->open_anim = 0.78f;
-        w->open_vel = 0.0f;
+    host_close(id);
+    g_wins[id].open = false;
+    g_wins[id].minimized = false;
+    g_wins[id].crashed = false;
+    if (g_focused == id) {
+        for (int i = 0; i < APP_COUNT; i++) {
+            if (g_wins[i].open && !g_wins[i].minimized) {
+                wm_focus_app((AppId)i);
+                break;
+            }
+        }
     }
+    host_broadcast_summaries();
+    g_dirty_all = true;
+}
+
+void wm_restart_app(AppId id) {
+    if (id >= APP_COUNT) return;
+    host_close(id);
+    g_wins[id].crashed = false;
+    g_wins[id].open = true;
+    g_wins[id].minimized = false;
+    g_wins[id].open_anim = 0.78f;
+    host_spawn(id, g_wins[id].rect.w - 2, g_wins[id].rect.h - TITLEBAR_H - 1, NULL);
     wm_focus_app(id);
-    if (id == APP_FILES) app_files_refresh();
+    host_broadcast_summaries();
+    wm_show_toast("App restarted in fresh process");
+    g_dirty_all = true;
+}
+
+void wm_on_app_crashed(AppId id, const OliveProcStatus *pst) {
+    if (id >= APP_COUNT || !pst) return;
+    Window *w = &g_wins[id];
+    w->open = true;
+    w->minimized = false;
+    w->crashed = true;
+    w->crash_pid = pst->pid;
+    w->crash_vec = pst->fault_vec;
+    w->crash_exit = pst->exit_code;
+    w->crash_rip = pst->fault_rip;
+    w->crash_cr2 = pst->fault_cr2;
+    w->hover_crash_btn = 0;
+
+    char msg[64];
+    usize p = 0;
+    g_append(msg, &p, sizeof(msg), g_app_meta[id].title);
+    g_append(msg, &p, sizeof(msg), " crashed - isolated safely");
+    wm_show_toast(msg);
+    host_broadcast_summaries();
+    g_dirty_all = true;
 }
 
 static void layout_default_windows(void) {
     i32 sw = (i32)g_fb_w;
     i32 sh = (i32)g_fb_h;
-    i32 work_top = MENUBAR_H + 22;
-    i32 work_bot = sh - DOCK_H - DOCK_MARGIN_B - 24;
+    i32 work_top = MENUBAR_H + 20;
+    i32 work_bot = sh - DOCK_H - DOCK_MARGIN_B - 20;
     i32 work_h = work_bot - work_top;
     if (work_h < 340) work_h = 340;
 
-    /* Airy editorial default: single crisp frosted Terminal so >45% of
-     * the Ancient Olive Grove wallpaper breathes openly around it. */
-    i32 term_w = (sw * 54) / 100;
-    i32 term_h = (work_h * 76) / 100;
-    if (term_w < 540) term_w = 540;
-    if (term_h < 380) term_h = 380;
-    i32 term_x = sw >= 1100 ? 64 : 24;
-    i32 term_y = work_top + (work_h - term_h) / 2 - 10;
+    /* Staggered balanced defaults so opening several apps looks curated */
+    for (int i = 0; i < APP_COUNT; i++) {
+        const OliveAppMeta *m = &g_app_meta[i];
+        i32 w = m->def_w;
+        i32 h = m->def_h;
+        if (w > sw - 36) w = sw - 36;
+        if (h > work_h) h = work_h;
+        i32 x = (sw - w) / 2 + ((i % 5) - 2) * 34;
+        i32 y = work_top + (work_h - h) / 2 + ((i % 3) - 1) * 18;
+        if (x < 16) x = 16;
+        if (y < MENUBAR_H + 8) y = MENUBAR_H + 8;
+        if (x + w > sw - 16) x = sw - w - 16;
+        if (y + h > work_bot) y = work_bot - h;
 
-    g_wins[APP_TERMINAL] = (Window){
-        .id = APP_TERMINAL,
-        .title = "Terminal",
-        .subtitle = "olive-sh",
-        .rect = { term_x, term_y, term_w, term_h },
-        .target_rect = { term_x, term_y, term_w, term_h },
-        .open = true,
-        .open_anim = 1.0f,
-        .min_w = 400, .min_h = 280,
-        .z_order = 2,
-        .vt = app_terminal_vtable(),
-    };
-    g_wins[APP_MONITOR] = (Window){
-        .id = APP_MONITOR,
-        .title = "System Monitor",
-        .subtitle = "live",
-        .rect = { sw - 468, work_top + 6, 434, work_h - 12 },
-        .target_rect = { sw - 468, work_top + 6, 434, work_h - 12 },
-        .open = false,
-        .open_anim = 1.0f,
-        .min_w = 340, .min_h = 300,
-        .z_order = 1,
-        .vt = app_monitor_vtable(),
-    };
-    g_wins[APP_FILES] = (Window){
-        .id = APP_FILES,
-        .title = "Files",
-        .subtitle = "ramfs",
-        .rect = { (sw - 700) / 2, work_top + 28, 700, 456 },
-        .target_rect = { (sw - 700) / 2, work_top + 28, 700, 456 },
-        .open = false,
-        .open_anim = 1.0f,
-        .min_w = 460, .min_h = 300,
-        .z_order = 0,
-        .vt = app_files_vtable(),
-    };
-    g_wins[APP_NOTES] = (Window){
-        .id = APP_NOTES,
-        .title = "Notes",
-        .subtitle = "NOTES.TXT",
-        .rect = { 96, work_top + 48, 560, 432 },
-        .target_rect = { 96, work_top + 48, 560, 432 },
-        .open = false,
-        .open_anim = 1.0f,
-        .min_w = 380, .min_h = 280,
-        .z_order = 0,
-        .vt = app_notes_vtable(),
-    };
-    g_wins[APP_CALC] = (Window){
-        .id = APP_CALC,
-        .title = "Calculator",
-        .subtitle = "",
-        .rect = { sw - 344, work_top + 56, 304, 436 },
-        .target_rect = { sw - 344, work_top + 56, 304, 436 },
-        .open = false,
-        .open_anim = 1.0f,
-        .min_w = 270, .min_h = 390,
-        .z_order = 0,
-        .vt = app_calc_vtable(),
-    };
-    i32 bw = sw >= 1000 ? 920 : sw - 40;
-    i32 bh = sh >= 720 ? 592 : sh - 130;
-    g_wins[APP_BROWSER] = (Window){
-        .id = APP_BROWSER,
-        .title = "Olive Browser",
-        .subtitle = "TLS 1.3",
-        .rect = { (sw - bw) / 2, work_top + 10, bw, bh },
-        .target_rect = { (sw - bw) / 2, work_top + 10, bw, bh },
-        .open = false,
-        .open_anim = 1.0f,
-        .min_w = 560, .min_h = 380,
-        .z_order = 0,
-        .vt = app_browser_vtable(),
-    };
-    i32 aw = sw >= 1000 ? 840 : sw - 48;
-    i32 ah = sh >= 720 ? 600 : sh - 136;
-    g_wins[APP_APPEARANCE] = (Window){
-        .id = APP_APPEARANCE,
-        .title = "Appearance Studio",
-        .subtitle = "themes & walls",
-        .rect = { (sw - aw) / 2, work_top + 8, aw, ah },
-        .target_rect = { (sw - aw) / 2, work_top + 8, aw, ah },
-        .open = false,
-        .open_anim = 1.0f,
-        .min_w = 640, .min_h = 460,
-        .z_order = 0,
-        .vt = app_appearance_vtable(),
-    };
+        g_wins[i] = (Window){
+            .id = (AppId)i,
+            .title = m->title,
+            .rect = { x, y, w, h },
+            .target_rect = { x, y, w, h },
+            .open = false,
+            .open_anim = 1.0f,
+            .min_w = m->min_w,
+            .min_h = m->min_h,
+            .z_order = 0,
+        };
+        g_strcpy_lim(g_wins[i].subtitle, m->subtitle, sizeof(g_wins[i].subtitle));
+    }
+
+    /* Editorial default: single airy frosted Terminal on the left */
+    i32 tw = (sw * 54) / 100;
+    i32 th = (work_h * 78) / 100;
+    if (tw < 560) tw = 560;
+    if (th < 400) th = 400;
+    i32 tx = sw >= 1100 ? 58 : 24;
+    i32 ty = work_top + (work_h - th) / 2 - 8;
+    g_wins[APP_TERMINAL].rect = (Rect){ tx, ty, tw, th };
+    g_wins[APP_TERMINAL].target_rect = (Rect){ tx, ty, tw, th };
+    g_wins[APP_TERMINAL].open = true;
+    g_wins[APP_TERMINAL].z_order = 2;
+
+    /* Curated non-overlapping placements for multi-app showcases on 1280x800 */
+    g_wins[APP_MONITOR].rect = (Rect){ sw - 540, work_top + 12, 512, work_h - 24 };
+    g_wins[APP_CLOCK].rect = (Rect){ 48, work_top + 38, 430, 458 };
+    g_wins[APP_PAINT].rect = (Rect){ sw - 708, work_top + 22, 672, 496 };
+    g_wins[APP_CALENDAR].rect = (Rect){ 36, work_top + 42, 494, 456 };
+    g_wins[APP_CONVERTER].rect = (Rect){ 548, work_top + 42, 376, 456 };
+    g_wins[APP_CALC].rect = (Rect){ sw - 338, work_top + 30, 304, 480 };
+    g_wins[APP_2048].rect = (Rect){ 36, work_top + 28, 376, 480 };
+    g_wins[APP_MINES].rect = (Rect){ 432, work_top + 28, 396, 480 };
+    g_wins[APP_SNAKE].rect = (Rect){ 848, work_top + 28, 396, 480 };
+    g_wins[APP_CRASHLAB].rect = (Rect){ 54, work_top + 40, 560, 450 };
 }
 
 void wm_init(void) {
@@ -424,25 +535,21 @@ void wm_init(void) {
     g_perf_win_ns = g_last_tick_ns;
 
     apply_wallpaper_immediate((int)g_th->default_wp);
-
-    app_terminal_init();
-    app_monitor_init();
-    app_files_init();
-    app_notes_init();
-    app_calc_init();
-    app_browser_init();
-    app_appearance_init();
-
     layout_default_windows();
     refresh_input_badge();
-    for (int i = 0; i <= APP_COUNT; i++) s_dock_scale[i] = 1.0f;
+    for (int i = 0; i < MAX_DOCK_SLOTS; i++) s_dock_scale[i] = 1.0f;
     g_focused = APP_TERMINAL;
     g_dirty_all = true;
+
+    host_init();
+    host_spawn(APP_TERMINAL, g_wins[APP_TERMINAL].rect.w - 2,
+               g_wins[APP_TERMINAL].rect.h - TITLEBAR_H - 1, NULL);
 }
 
 static void animate_window_to(Window *w, Rect target) {
     w->target_rect = target;
     w->animating_rect = true;
+    host_send_resize(w->id, target.w - 2, target.h - TITLEBAR_H - 1);
     g_dirty_all = true;
 }
 
@@ -489,20 +596,42 @@ static void cycle_focus_next(void) {
     }
 }
 
+static void launcher_rebuild_list(void) {
+    g_launcher_cnt = 0;
+    for (int i = 0; i < APP_COUNT; i++) {
+        if (str_contains_ci(g_app_meta[i].title, g_launcher_query) ||
+            str_contains_ci(g_app_meta[i].category, g_launcher_query) ||
+            str_contains_ci(g_app_meta[i].slug, g_launcher_query)) {
+            g_launcher_list[g_launcher_cnt++] = i;
+        }
+    }
+}
+
+static Rect launcher_card_rect(int slot) {
+    Rect lr = launcher_rect();
+    const int cols = 5;
+    i32 pad = 28;
+    i32 gap_x = 12, gap_y = 12;
+    i32 cw = (lr.w - pad * 2 - gap_x * (cols - 1)) / cols;
+    i32 ch = 104;
+    i32 gx = slot % cols;
+    i32 gy = slot / cols;
+    return (Rect){ lr.x + pad + gx * (cw + gap_x), lr.y + 84 + gy * (ch + gap_y), cw, ch };
+}
+
 bool wm_is_animating(void) {
-    if (g_wp_fading) return true;
-    if (g_toast_until_ns != 0) return true;
+    if (g_wp_fading || g_toast_until_ns != 0) return true;
     for (int i = 0; i < APP_COUNT; i++) {
         if (g_wins[i].dragging || g_wins[i].resizing || g_wins[i].animating_rect) return true;
         if (g_wins[i].open && g_wins[i].open_anim < 0.998f) return true;
     }
-    for (int i = 0; i <= APP_COUNT; i++) {
+    for (int i = 0; i < g_dock_count; i++) {
         float target = 1.0f;
         if (g_hover_dock >= 0) {
             Rect ir = dock_item_rect(i);
             i32 cx = ir.x + DOCK_ICON_SZ / 2;
             float dist = wm_absf((float)(g_cur_x - cx)) / 68.0f;
-            target = 1.0f + 0.24f * wm_expf_neg(dist * dist * 1.4f);
+            target = 1.0f + 0.22f * wm_expf_neg(dist * dist * 1.4f);
         }
         if (wm_absf(target - s_dock_scale[i]) > 0.004f) return true;
     }
@@ -515,7 +644,17 @@ void wm_handle_event(const OliveInputEvent *ev) {
         g_cur_y = ev->y;
         g_evt_moves++;
 
-        /* Dragging or resizing window */
+        if (g_launcher_open) {
+            launcher_rebuild_list();
+            int h = -1;
+            for (int i = 0; i < g_launcher_cnt; i++) {
+                if (pt_in_rect(ev->x, ev->y, launcher_card_rect(i))) { h = i; break; }
+            }
+            if (h != g_launcher_hover) { g_launcher_hover = h; g_dirty_all = true; }
+            else g_dirty_cursor_only = true;
+            return;
+        }
+
         for (int i = 0; i < APP_COUNT; i++) {
             Window *w = &g_wins[i];
             if (w->dragging) {
@@ -547,20 +686,19 @@ void wm_handle_event(const OliveInputEvent *ev) {
                 w->rect.w = nw;
                 w->rect.h = nh;
                 w->target_rect = w->rect;
+                host_send_resize(w->id, nw - 2, nh - TITLEBAR_H - 1);
                 g_dirty_all = true;
                 return;
             }
         }
 
         bool need_scene = false;
-
-        /* Dock hover band */
         Rect dzone = dock_rect();
         dzone.x -= 16; dzone.w += 32; dzone.y -= 18; dzone.h += 24;
         int new_dock = -1;
         if (pt_in_rect(ev->x, ev->y, dzone)) {
             i32 best_d = 9999;
-            for (int i = 0; i <= APP_COUNT; i++) {
+            for (int i = 0; i < g_dock_count; i++) {
                 Rect ir = dock_item_rect(i);
                 i32 cx = ir.x + DOCK_ICON_SZ / 2;
                 i32 d = ev->x > cx ? ev->x - cx : cx - ev->x;
@@ -573,22 +711,12 @@ void wm_handle_event(const OliveInputEvent *ev) {
             need_scene = true;
         }
 
-        /* Hover states on open menus */
         int hmi = -1;
-        if (g_power_menu && pt_in_rect(ev->x, ev->y, power_menu_rect())) {
-            hmi = (ev->y - power_menu_rect().y - 6) / 36;
-        } else if (g_theme_menu && pt_in_rect(ev->x, ev->y, theme_menu_rect())) {
-            hmi = (ev->y - theme_menu_rect().y - 6) / 34;
-        } else if (g_ctx_menu && pt_in_rect(ev->x, ev->y, ctx_menu_rect())) {
-            hmi = (ev->y - ctx_menu_rect().y - 6) / 32;
-        }
-        if (hmi != g_hover_menu_idx) {
-            g_hover_menu_idx = hmi;
-            need_scene = true;
-            g_dirty_all = true;
-        }
+        if (g_power_menu && pt_in_rect(ev->x, ev->y, power_menu_rect())) hmi = (ev->y - power_menu_rect().y - 6) / 36;
+        else if (g_theme_menu && pt_in_rect(ev->x, ev->y, theme_menu_rect())) hmi = (ev->y - theme_menu_rect().y - 6) / 34;
+        else if (g_ctx_menu && pt_in_rect(ev->x, ev->y, ctx_menu_rect())) hmi = (ev->y - ctx_menu_rect().y - 6) / 32;
+        if (hmi != g_hover_menu_idx) { g_hover_menu_idx = hmi; need_scene = true; g_dirty_all = true; }
 
-        /* Hover state on window traffic lights */
         for (int i = 0; i < APP_COUNT; i++) {
             Window *w = &g_wins[i];
             if (!w->open || w->minimized) continue;
@@ -598,24 +726,27 @@ void wm_handle_event(const OliveInputEvent *ev) {
                 wm_request_redraw_rect((Rect){ w->rect.x, w->rect.y, 120, TITLEBAR_H + 4 });
                 need_scene = true;
             }
-        }
-
-        /* Forward hover moves to top window content (only dirty window if needed) */
-        Window *tw = top_window_at(ev->x, ev->y);
-        if (tw && tw->vt && tw->vt->on_mouse) {
-            Rect cr = { tw->rect.x, tw->rect.y + TITLEBAR_H, tw->rect.w, tw->rect.h - TITLEBAR_H };
-            if (pt_in_rect(ev->x, ev->y, cr)) {
-                tw->vt->on_mouse(tw, ev->x - cr.x, ev->y - cr.y, ev->dx, ev->dy, ev->buttons,
-                                 OLIVE_EVT_MOUSE_MOVE, 0, false);
-                if (tw->id == APP_MONITOR || tw->id == APP_APPEARANCE || tw->id == APP_CALC ||
-                    tw->id == APP_FILES || tw->id == APP_BROWSER) {
-                    wm_request_redraw_rect(tw->rect);
+            if (w->crashed) {
+                Rect rb, cb;
+                crash_btn_rects(w, &rb, &cb);
+                u8 hb = pt_in_rect(ev->x, ev->y, rb) ? 1 : (pt_in_rect(ev->x, ev->y, cb) ? 2 : 0);
+                if (hb != w->hover_crash_btn) {
+                    w->hover_crash_btn = hb;
+                    wm_request_redraw_rect(w->rect);
                     need_scene = true;
                 }
             }
         }
 
-        /* Pure pointer movement uses instant cursor-under blit (<0.05 ms!) */
+        Window *tw = top_window_at(ev->x, ev->y);
+        if (tw && !tw->crashed && host_is_running(tw->id)) {
+            Rect cr = { tw->rect.x + 1, tw->rect.y + TITLEBAR_H, tw->rect.w - 2, tw->rect.h - TITLEBAR_H - 1 };
+            if (pt_in_rect(ev->x, ev->y, cr)) {
+                host_send_mouse(tw->id, ev->x - cr.x, ev->y - cr.y, ev->dx, ev->dy,
+                                ev->buttons, OLIVE_EVT_MOUSE_MOVE, 0, false);
+            }
+        }
+
         if (!need_scene && !g_dirty_all && g_dirty_rect.w <= 0) {
             g_dirty_cursor_only = true;
         }
@@ -641,6 +772,29 @@ void wm_handle_event(const OliveInputEvent *ev) {
                 w->resizing = false;
             }
             if (g_snap_zone != 0) { g_snap_zone = 0; g_dirty_all = true; }
+            Window *tw = top_window_at(ev->x, ev->y);
+            if (tw && !tw->crashed && host_is_running(tw->id)) {
+                Rect cr = { tw->rect.x + 1, tw->rect.y + TITLEBAR_H, tw->rect.w - 2, tw->rect.h - TITLEBAR_H - 1 };
+                host_send_mouse(tw->id, ev->x - cr.x, ev->y - cr.y, 0, 0, ev->buttons,
+                                OLIVE_EVT_MOUSE_BTN, ev->code, false);
+            }
+            return;
+        }
+
+        if (g_launcher_open) {
+            Rect lr = launcher_rect();
+            if (pt_in_rect(ev->x, ev->y, lr)) {
+                launcher_rebuild_list();
+                for (int i = 0; i < g_launcher_cnt; i++) {
+                    if (pt_in_rect(ev->x, ev->y, launcher_card_rect(i))) {
+                        wm_open_app((AppId)g_launcher_list[i]);
+                        return;
+                    }
+                }
+                return;
+            }
+            g_launcher_open = false;
+            g_dirty_all = true;
             return;
         }
 
@@ -649,15 +803,8 @@ void wm_handle_event(const OliveInputEvent *ev) {
             if (pt_in_rect(ev->x, ev->y, pr)) {
                 int idx = (ev->y - pr.y - 6) / 36;
                 g_power_menu = false;
-                if (idx == 0) {
-                    app_terminal_print("\n[system] rebooting...\n");
-                    wm_render();
-                    sys_reboot(INIT_CAP_SYSINFO);
-                } else if (idx == 1) {
-                    app_terminal_print("\n[system] shutting down...\n");
-                    wm_render();
-                    sys_poweroff(INIT_CAP_SYSINFO);
-                }
+                if (idx == 0) { wm_render(); sys_reboot(INIT_CAP_SYSINFO); }
+                else if (idx == 1) { wm_render(); sys_poweroff(INIT_CAP_SYSINFO); }
                 g_dirty_all = true;
                 return;
             }
@@ -681,10 +828,10 @@ void wm_handle_event(const OliveInputEvent *ev) {
             if (pt_in_rect(ev->x, ev->y, cr)) {
                 int idx = (ev->y - cr.y - 6) / 32;
                 g_ctx_menu = false;
-                if (idx == 0) wm_open_app(APP_TERMINAL);
-                else if (idx == 1) wm_open_app(APP_BROWSER);
-                else if (idx == 2) wm_open_app(APP_FILES);
-                else if (idx == 3) wm_open_app(APP_NOTES);
+                if (idx == 0) wm_toggle_launcher();
+                else if (idx == 1) wm_open_app(APP_TERMINAL);
+                else if (idx == 2) wm_open_app(APP_PAINT);
+                else if (idx == 3) wm_open_app(APP_CRASHLAB);
                 else if (idx == 4) wm_open_app(APP_APPEARANCE);
                 else if (idx == 5) wm_set_theme((ThemeId)((g_theme_id + 1) % THEME_COUNT));
                 g_dirty_all = true;
@@ -695,35 +842,26 @@ void wm_handle_event(const OliveInputEvent *ev) {
         }
 
         if (ev->y < MENUBAR_H) {
-            if (pt_in_rect(ev->x, ev->y, menubar_power_btn_rect())) {
-                wm_open_power_menu(!g_power_menu);
-                return;
-            }
-            if (pt_in_rect(ev->x, ev->y, menubar_theme_btn_rect())) {
-                wm_open_theme_menu(!g_theme_menu);
-                return;
-            }
-            if (pt_in_rect(ev->x, ev->y, menubar_net_pill_rect())) {
-                wm_open_app(APP_BROWSER);
-                app_browser_navigate("olive://network");
-                return;
-            }
+            if (pt_in_rect(ev->x, ev->y, menubar_power_btn_rect())) { wm_open_power_menu(!g_power_menu); return; }
+            if (pt_in_rect(ev->x, ev->y, menubar_theme_btn_rect())) { wm_open_theme_menu(!g_theme_menu); return; }
+            if (pt_in_rect(ev->x, ev->y, menubar_net_pill_rect())) { wm_open_app_with_arg(APP_BROWSER, "olive://network"); return; }
             return;
         }
 
         if (pt_in_rect(ev->x, ev->y, dock_rect())) {
-            for (int i = 0; i <= APP_COUNT; i++) {
+            for (int i = 0; i < g_dock_count; i++) {
                 Rect ir = dock_item_rect(i);
                 ir.x -= 4; ir.w += 8; ir.y -= 6; ir.h += 12;
                 if (pt_in_rect(ev->x, ev->y, ir)) {
-                    if (i == APP_COUNT) {
-                        wm_open_power_menu(true);
-                    } else {
-                        Window *dw = &g_wins[i];
-                        if (dw->open && !dw->minimized && g_focused == (AppId)i) {
+                    int id = g_dock_ids[i];
+                    if (id == -1) wm_toggle_launcher();
+                    else if (id == -2) wm_open_power_menu(true);
+                    else {
+                        Window *dw = &g_wins[id];
+                        if (dw->open && !dw->minimized && g_focused == (AppId)id && !dw->crashed) {
                             dw->minimized = true;
                         } else {
-                            wm_open_app((AppId)i);
+                            wm_open_app((AppId)id);
                         }
                         g_dirty_all = true;
                     }
@@ -749,7 +887,7 @@ void wm_handle_event(const OliveInputEvent *ev) {
 
             if (ev->y < w->rect.y + TITLEBAR_H) {
                 int ctrl = hit_win_ctrl(w, ev->x, ev->y);
-                if (ctrl == 1) { w->open = false; g_dirty_all = true; return; }
+                if (ctrl == 1) { wm_close_app(w->id); return; }
                 if (ctrl == 2) { w->minimized = true; g_dirty_all = true; return; }
                 if (ctrl == 3) { toggle_maximize(w); return; }
 
@@ -770,11 +908,18 @@ void wm_handle_event(const OliveInputEvent *ev) {
                 return;
             }
 
-            if (w->vt && w->vt->on_mouse) {
-                Rect cr = { w->rect.x, w->rect.y + TITLEBAR_H, w->rect.w, w->rect.h - TITLEBAR_H };
-                w->vt->on_mouse(w, ev->x - cr.x, ev->y - cr.y, 0, 0, ev->buttons,
+            if (w->crashed) {
+                Rect rb, cb;
+                crash_btn_rects(w, &rb, &cb);
+                if (pt_in_rect(ev->x, ev->y, rb)) { wm_restart_app(w->id); return; }
+                if (pt_in_rect(ev->x, ev->y, cb)) { wm_close_app(w->id); return; }
+                return;
+            }
+
+            if (host_is_running(w->id)) {
+                Rect cr = { w->rect.x + 1, w->rect.y + TITLEBAR_H, w->rect.w - 2, w->rect.h - TITLEBAR_H - 1 };
+                host_send_mouse(w->id, ev->x - cr.x, ev->y - cr.y, 0, 0, ev->buttons,
                                 OLIVE_EVT_MOUSE_BTN, ev->code, true);
-                wm_request_redraw_rect(w->rect);
             }
             return;
         }
@@ -795,41 +940,50 @@ void wm_handle_event(const OliveInputEvent *ev) {
 
     if (ev->type == OLIVE_EVT_MOUSE_SCROLL) {
         Window *w = top_window_at(g_cur_x, g_cur_y);
-        if (w && w->vt && w->vt->on_scroll) {
-            w->vt->on_scroll(w, ev->dy);
-            wm_request_redraw_rect(w->rect);
+        if (w && !w->crashed && host_is_running(w->id)) {
+            host_send_scroll(w->id, ev->dy);
         }
         return;
     }
 
     if (ev->type == OLIVE_EVT_KEY_DOWN) {
+        if ((ev->mods & OLIVE_MOD_ALT) && ev->code == ' ') {
+            wm_toggle_launcher();
+            return;
+        }
         if ((ev->mods & OLIVE_MOD_ALT) && ev->code == OLIVE_KEY_TAB) {
             cycle_focus_next();
             return;
         }
         if (ev->mods & OLIVE_MOD_ALT) {
-            if (ev->code >= '1' && ev->code <= '7') {
-                wm_open_app((AppId)(ev->code - '1'));
-                return;
-            }
-            if (ev->code == 't' || ev->code == 'T') {
-                wm_set_theme((ThemeId)((g_theme_id + 1) % THEME_COUNT));
-                return;
-            }
-            if (ev->code == 'p' || ev->code == 'P') {
-                wm_open_power_menu(!g_power_menu);
-                return;
-            }
+            if (ev->code >= '1' && ev->code <= '7') { wm_open_app((AppId)(ev->code - '1')); return; }
+            if (ev->code == '8') { wm_open_app(APP_CLOCK); return; }
+            if (ev->code == '9') { wm_open_app(APP_PAINT); return; }
+            if (ev->code == '0') { wm_open_app(APP_CRASHLAB); return; }
+            if (ev->code == 't' || ev->code == 'T') { wm_set_theme((ThemeId)((g_theme_id + 1) % THEME_COUNT)); return; }
+            if (ev->code == 'p' || ev->code == 'P') { wm_open_power_menu(!g_power_menu); return; }
         }
-        if (ev->code == OLIVE_KEY_ESC && (g_power_menu || g_theme_menu || g_ctx_menu)) {
-            g_power_menu = g_theme_menu = g_ctx_menu = false;
+        if (ev->code == OLIVE_KEY_ESC && (g_power_menu || g_theme_menu || g_ctx_menu || g_launcher_open)) {
+            g_power_menu = g_theme_menu = g_ctx_menu = g_launcher_open = false;
+            g_dirty_all = true;
+            return;
+        }
+        if (g_launcher_open) {
+            if (ev->code == '\n' || ev->code == '\r') {
+                launcher_rebuild_list();
+                if (g_launcher_cnt > 0) wm_open_app((AppId)g_launcher_list[0]);
+            } else if (ev->code == '\b' || ev->code == 127) {
+                if (g_launcher_qlen > 0) g_launcher_query[--g_launcher_qlen] = 0;
+            } else if (ev->code >= 0x20 && ev->code < 0x7F && g_launcher_qlen + 1 < sizeof(g_launcher_query)) {
+                g_launcher_query[g_launcher_qlen++] = (char)ev->code;
+                g_launcher_query[g_launcher_qlen] = 0;
+            }
             g_dirty_all = true;
             return;
         }
         Window *fw = &g_wins[g_focused];
-        if (fw->open && !fw->minimized && fw->vt && fw->vt->on_key) {
-            fw->vt->on_key(fw, ev->code, ev->mods);
-            wm_request_redraw_rect(fw->rect);
+        if (fw->open && !fw->minimized && !fw->crashed && host_is_running(fw->id)) {
+            host_send_key(fw->id, ev->code, ev->mods);
         }
     }
 }
@@ -845,18 +999,15 @@ void wm_tick(u64 now_ns) {
         g_last_sec = sec;
         sys_sysinfo(INIT_CAP_SYSINFO, &g_sysinfo);
         if (g_has_netd && (sec % 2 == 0)) netd_get_status(&g_net_status);
-        /* Only repaint menubar strip for clock tick! */
         wm_request_redraw_rect((Rect){ 0, 0, (i32)g_fb_w, MENUBAR_H + 2 });
     }
 
-    /* Update rolling 1-second FPS telemetry */
     if (now_ns - g_perf_win_ns >= 1000000000ULL) {
         g_perf.fps = g_perf_frames_sec;
         g_perf_frames_sec = 0;
         g_perf_win_ns = now_ns;
     }
 
-    /* Wallpaper smooth 320ms crossfade */
     if (g_wp_fading && g_wp_prev && g_wp_target_buf) {
         float t = (float)(now_ns - g_wp_fade_start_ns) / 320000000.0f;
         if (t >= 1.0f) {
@@ -869,15 +1020,15 @@ void wm_tick(u64 now_ns) {
         g_dirty_all = true;
     }
 
-    /* Continuous Gaussian dock magnification wave */
     float k_dock = 1.0f - wm_expf_neg(dt * 18.0f);
-    for (int i = 0; i <= APP_COUNT; i++) {
+    rebuild_dock_list();
+    for (int i = 0; i < g_dock_count; i++) {
         float target = 1.0f;
         if (g_hover_dock >= 0) {
             Rect ir = dock_item_rect(i);
             i32 cx = ir.x + DOCK_ICON_SZ / 2;
             float dist = wm_absf((float)(g_cur_x - cx)) / 68.0f;
-            target = 1.0f + 0.24f * wm_expf_neg(dist * dist * 1.4f);
+            target = 1.0f + 0.22f * wm_expf_neg(dist * dist * 1.4f);
         }
         float diff = target - s_dock_scale[i];
         if (wm_absf(diff) > 0.004f) {
@@ -888,7 +1039,6 @@ void wm_tick(u64 now_ns) {
         }
     }
 
-    /* Smooth window rect & pop-in spring animations */
     float k_win = 1.0f - wm_expf_neg(dt * 20.0f);
     for (int i = 0; i < APP_COUNT; i++) {
         Window *w = &g_wins[i];
@@ -914,9 +1064,6 @@ void wm_tick(u64 now_ns) {
             }
             g_dirty_all = true;
         }
-        if (w->open && !w->minimized && w->vt && w->vt->on_tick) {
-            w->vt->on_tick(w, now_ns);
-        }
     }
 
     if (g_toast_until_ns != 0 && now_ns > g_toast_until_ns) {
@@ -930,7 +1077,6 @@ static void draw_menubar(void) {
     gfx_hline(0, MENUBAR_H - 1, (i32)g_fb_w, g_th->border_subtle);
     if (!g_th->is_light) gfx_hline(0, MENUBAR_H, (i32)g_fb_w, ARGB(14, 255, 255, 255));
 
-    /* Left: Olive mark + wordmark + focused app title + calm telemetry */
     gfx_draw_olive_logo_sz(18, MENUBAR_H / 2, 16, g_th->accent);
     i32 x = 34;
     x = gfx_draw_text(&g_font_ui15b, x, (MENUBAR_H - g_font_ui15b.line_height) / 2, "Olive", g_th->text_primary);
@@ -938,34 +1084,40 @@ static void draw_menubar(void) {
     if (g_wins[g_focused].open) {
         x = gfx_draw_text(&g_font_ui14, x, (MENUBAR_H - g_font_ui14.line_height) / 2,
                           g_wins[g_focused].title, g_th->text_secondary);
-        x += 18;
+        x += 14;
+        u32 fpid = g_wins[g_focused].crashed ? g_wins[g_focused].crash_pid : host_get_pid(g_focused);
+        if (fpid > 0 && g_fb_w >= 1024) {
+            char pb[20];
+            usize pp = 0;
+            g_append(pb, &pp, sizeof(pb), "pid ");
+            pp += g_fmt_u64(pb + pp, sizeof(pb) - pp, fpid);
+            x = gfx_draw_text(&g_font_ui12, x, (MENUBAR_H - g_font_ui12.line_height) / 2, pb, g_th->text_muted);
+            x += 16;
+        }
     }
     if (g_fb_w >= 960) {
-        char info[56];
+        int running = 0;
+        for (int i = 0; i < APP_COUNT; i++) if (host_is_running((AppId)i)) running++;
+        char info[64];
         usize p = 0;
         p += g_fmt_u64(info + p, sizeof(info) - p, g_sysinfo.cpu_count);
         g_append(info, &p, sizeof(info), "c  ");
-        u64 total_mb = g_sysinfo.total_mem_bytes / (1024 * 1024);
         u64 used_mb = (g_sysinfo.total_mem_bytes - g_sysinfo.free_mem_bytes) / (1024 * 1024);
+        u64 total_mb = g_sysinfo.total_mem_bytes / (1024 * 1024);
         p += g_fmt_u64(info + p, sizeof(info) - p, used_mb);
         g_append(info, &p, sizeof(info), "/");
         p += g_fmt_u64(info + p, sizeof(info) - p, total_mb);
-        g_append(info, &p, sizeof(info), " MiB");
-        gfx_draw_text(&g_font_ui12, x, (MENUBAR_H - g_font_ui12.line_height) / 2,
-                      info, g_th->text_muted);
+        g_append(info, &p, sizeof(info), " MiB  ");
+        p += g_fmt_u64(info + p, sizeof(info) - p, (u64)running);
+        g_append(info, &p, sizeof(info), " apps");
+        gfx_draw_text(&g_font_ui12, x, (MENUBAR_H - g_font_ui12.line_height) / 2, info, g_th->text_muted);
     }
 
-    /* Center: Uptime clock */
     u64 secs = (sys_get_time_ns() - g_boot_ns) / 1000000000ULL;
-    u64 mins = secs / 60;
-    u64 hrs = mins / 60;
+    u64 mins = secs / 60, hrs = mins / 60;
     char clk[32];
     usize cp = 0;
-    if (hrs > 0) {
-        if (hrs < 10) g_append(clk, &cp, sizeof(clk), "0");
-        cp += g_fmt_u64(clk + cp, sizeof(clk) - cp, hrs);
-        g_append(clk, &cp, sizeof(clk), ":");
-    }
+    if (hrs > 0) { if (hrs < 10) g_append(clk, &cp, sizeof(clk), "0"); cp += g_fmt_u64(clk + cp, sizeof(clk) - cp, hrs); g_append(clk, &cp, sizeof(clk), ":"); }
     u64 dm = mins % 60, ds = secs % 60;
     if (dm < 10) g_append(clk, &cp, sizeof(clk), "0");
     cp += g_fmt_u64(clk + cp, sizeof(clk) - cp, dm);
@@ -973,17 +1125,13 @@ static void draw_menubar(void) {
     if (ds < 10) g_append(clk, &cp, sizeof(clk), "0");
     cp += g_fmt_u64(clk + cp, sizeof(clk) - cp, ds);
     i32 lw = gfx_text_w(&g_font_ui15b, clk);
-    gfx_draw_text(&g_font_ui15b, ((i32)g_fb_w - lw) / 2, (MENUBAR_H - g_font_ui15b.line_height) / 2,
-                  clk, g_th->text_primary);
+    gfx_draw_text(&g_font_ui15b, ((i32)g_fb_w - lw) / 2, (MENUBAR_H - g_font_ui15b.line_height) / 2, clk, g_th->text_primary);
 
-    /* Right: clickable Net/WiFi pill + Input badge + Theme button + Power button */
     i32 ilw = gfx_text_w(&g_font_ui12, g_input_badge);
     i32 ix = (i32)g_fb_w - 82 - ilw - 14;
     if (g_fb_w >= 1000 && g_has_netd) {
         Rect np = menubar_net_pill_rect();
-        if (pt_in_rect(g_cur_x, g_cur_y, np)) {
-            gfx_fill_rrect(np.x, np.y, np.w, np.h, 6, g_th->surface_hover);
-        }
+        if (pt_in_rect(g_cur_x, g_cur_y, np)) gfx_fill_rrect(np.x, np.y, np.w, np.h, 6, g_th->surface_hover);
         char ip_s[24];
         if (g_net_status.dhcp_ok && g_net_status.ip) gui_fmt_ipv4(g_net_status.ip, ip_s, sizeof(ip_s));
         else if (g_net_status.has_nic) g_strcpy_lim(ip_s, "No DHCP", sizeof(ip_s));
@@ -995,40 +1143,83 @@ static void draw_menubar(void) {
         gfx_draw_arc(gx, gy, 9, 2, 0.875f, 0.125f, net_col);
         gfx_draw_arc(gx, gy, 5, 2, 0.875f, 0.125f, net_col);
         gfx_fill_circle(gx, gy - 1, 2, net_col);
-        gfx_draw_text(&g_font_ui12, ip_x, (MENUBAR_H - g_font_ui12.line_height) / 2,
-                      ip_s, g_th->text_secondary);
+        gfx_draw_text(&g_font_ui12, ip_x, (MENUBAR_H - g_font_ui12.line_height) / 2, ip_s, g_th->text_secondary);
     }
     gfx_fill_circle(ix, MENUBAR_H / 2, 3, g_th->ok);
-    gfx_draw_text(&g_font_ui12, ix + 9, (MENUBAR_H - g_font_ui12.line_height) / 2,
-                  g_input_badge, g_th->text_secondary);
+    gfx_draw_text(&g_font_ui12, ix + 9, (MENUBAR_H - g_font_ui12.line_height) / 2, g_input_badge, g_th->text_secondary);
 
     Rect tb = menubar_theme_btn_rect();
-    if (g_theme_menu || pt_in_rect(g_cur_x, g_cur_y, tb)) {
-        gfx_fill_rrect(tb.x, tb.y, tb.w, tb.h, 6, g_th->surface_hover);
-    }
+    if (g_theme_menu || pt_in_rect(g_cur_x, g_cur_y, tb)) gfx_fill_rrect(tb.x, tb.y, tb.w, tb.h, 6, g_th->surface_hover);
     gfx_fill_circle(tb.x + tb.w / 2, tb.y + tb.h / 2, 6, g_th->accent);
     gfx_stroke_circle(tb.x + tb.w / 2, tb.y + tb.h / 2, 6, g_th->border_light);
 
     Rect pb = menubar_power_btn_rect();
-    if (g_power_menu || pt_in_rect(g_cur_x, g_cur_y, pb)) {
-        gfx_fill_rrect(pb.x, pb.y, pb.w, pb.h, 6, ARGB(52, 239, 98, 92));
-    }
-    gfx_draw_power_icon(pb.x + pb.w / 2, pb.y + pb.h / 2,
-                        g_power_menu ? g_th->danger : g_th->text_primary);
+    if (g_power_menu || pt_in_rect(g_cur_x, g_cur_y, pb)) gfx_fill_rrect(pb.x, pb.y, pb.w, pb.h, 6, ARGB(52, 239, 98, 92));
+    gfx_draw_power_icon(pb.x + pb.w / 2, pb.y + pb.h / 2, g_power_menu ? g_th->danger : g_th->text_primary);
+}
+
+static void draw_crash_shield(Window *w, i32 cx, i32 cy, i32 cw, i32 ch) {
+    i32 card_w = cw - 48;
+    if (card_w > 460) card_w = 460;
+    i32 card_h = 248;
+    if (card_h > ch - 20) card_h = ch - 20;
+    i32 card_x = cx + (cw - card_w) / 2;
+    i32 card_y = cy + (ch - card_h) / 2;
+
+    gfx_draw_shadow_ex(card_x, card_y, card_w, card_h, 16, 18, g_th->is_light ? 38 : 80, 6);
+    gfx_fill_rrect(card_x, card_y, card_w, card_h, 16, g_th->card_bg_alt);
+    gfx_stroke_rrect(card_x, card_y, card_w, card_h, 16, g_th->warn);
+
+    gfx_draw_shield_icon(card_x + card_w / 2, card_y + 38, 40, g_th->ok);
+
+    Rect t_r = { card_x + 16, card_y + 66, card_w - 32, 26 };
+    gfx_draw_text_center(&g_font_ui15b, t_r, "Process Isolated by Olive Crash Shield", g_th->text_primary);
+
+    Rect s_r = { card_x + 16, card_y + 92, card_w - 32, 20 };
+    gfx_draw_text_center(&g_font_ui12, s_r, "Kernel, compositor, and other apps remain completely safe.", g_th->text_secondary);
+
+    /* Technical fault summary pill */
+    Rect info_r = { card_x + 24, card_y + 122, card_w - 48, 52 };
+    gfx_fill_rrect(info_r.x, info_r.y, info_r.w, info_r.h, 10, g_th->term_bg);
+    gfx_stroke_rrect(info_r.x, info_r.y, info_r.w, info_r.h, 10, g_th->border_subtle);
+
+    char l1[96], l2[96];
+    usize p1 = 0, p2 = 0;
+    g_append(l1, &p1, sizeof(l1), g_app_meta[w->id].title);
+    g_append(l1, &p1, sizeof(l1), " (PID ");
+    p1 += g_fmt_u64(l1 + p1, sizeof(l1) - p1, w->crash_pid);
+    g_append(l1, &p1, sizeof(l1), ")  -  ");
+    g_append(l1, &p1, sizeof(l1), w->crash_vec || w->crash_exit <= -128 ? wm_fault_name(w->crash_vec) : "Terminated");
+
+    g_append(l2, &p2, sizeof(l2), "exit=");
+    p2 += g_fmt_i64(l2 + p2, sizeof(l2) - p2, w->crash_exit);
+    g_append(l2, &p2, sizeof(l2), "  RIP=0x");
+    p2 += g_fmt_hex(l2 + p2, sizeof(l2) - p2, w->crash_rip, 8);
+    g_append(l2, &p2, sizeof(l2), "  CR2=0x");
+    p2 += g_fmt_hex(l2 + p2, sizeof(l2) - p2, w->crash_cr2, 8);
+
+    gfx_draw_text_trunc(&g_font_ui12, info_r.x + 12, info_r.y + 8, info_r.w - 24, l1, g_th->warn);
+    gfx_draw_text_trunc(&g_font_mono13, info_r.x + 12, info_r.y + 28, info_r.w - 24, l2, g_th->text_muted);
+
+    Rect rb, cb;
+    crash_btn_rects(w, &rb, &cb);
+    gfx_fill_rrect(rb.x, rb.y, rb.w, rb.h, 10, w->hover_crash_btn == 1 ? g_th->accent_hover : g_th->accent);
+    gfx_draw_text_center(&g_font_ui14, rb, "Restart App", g_th->accent_text);
+
+    gfx_fill_rrect(cb.x, cb.y, cb.w, cb.h, 10, w->hover_crash_btn == 2 ? g_th->surface_hover : g_th->pill_bg);
+    gfx_stroke_rrect(cb.x, cb.y, cb.w, cb.h, 10, g_th->border_subtle);
+    gfx_draw_text_center(&g_font_ui14, cb, "Close", g_th->text_primary);
 }
 
 static void draw_window(Window *w) {
     bool active = (w->id == g_focused);
     Rect r = w->rect;
 
-    /* Two-tier fast 9-slice Gaussian shadow */
-    gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, WIN_RADIUS, active ? 32 : 22,
-                       active ? (g_th->is_light ? 62 : 108) : (g_th->is_light ? 38 : 66),
-                       active ? 14 : 9);
+    gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, WIN_RADIUS, active ? 30 : 20,
+                       active ? (g_th->is_light ? 60 : 104) : (g_th->is_light ? 36 : 64), active ? 13 : 8);
     gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, WIN_RADIUS, 5,
-                       active ? (g_th->is_light ? 38 : 74) : (g_th->is_light ? 22 : 42), 2);
+                       active ? (g_th->is_light ? 36 : 70) : (g_th->is_light ? 20 : 40), 2);
 
-    /* Save 4 corner background patches so AA rounded mask clips apps cleanly */
     const i32 ps = WIN_RADIUS + 1;
     i32 qx[4] = { r.x, r.x + r.w - ps, r.x, r.x + r.w - ps };
     i32 qy[4] = { r.y, r.y, r.y + r.h - ps, r.y + r.h - ps };
@@ -1048,11 +1239,9 @@ static void draw_window(Window *w) {
         }
     }
 
-    /* True frosted translucent glass window surface over blurred wallpaper */
     gfx_frost_rrect(r.x, r.y, r.w, r.h, WIN_RADIUS,
                     active ? g_th->win_glass : (g_th->win_glass & 0x00FFFFFFU) | (218U << 24));
 
-    /* Unified frosted titlebar strip */
     Rect prev_clip = gfx_get_clip();
     gfx_set_clip(rect_intersect((Rect){ r.x, r.y, r.w, TITLEBAR_H }, prev_clip));
     gfx_fill_rrect_vgrad(r.x, r.y, r.w, TITLEBAR_H + WIN_RADIUS, WIN_RADIUS,
@@ -1061,7 +1250,6 @@ static void draw_window(Window *w) {
     gfx_set_clip(prev_clip);
     gfx_hline(r.x + 1, r.y + TITLEBAR_H - 1, r.w - 2, g_th->border_subtle);
 
-    /* Refined traffic-light window controls */
     i32 cy = r.y + TITLEBAR_H / 2;
     u32 idle_dot = g_th->is_light ? RGB(204, 200, 192) : RGB(62, 66, 64);
     u32 cols[3] = {
@@ -1069,65 +1257,69 @@ static void draw_window(Window *w) {
         active ? RGB(245, 190, 72) : idle_dot,
         active ? RGB(92, 204, 108) : idle_dot,
     };
-    u32 hi_cols[3] = {
-        ARGB(115, 255, 178, 170),
-        ARGB(115, 255, 236, 168),
-        ARGB(115, 176, 248, 186),
-    };
     for (int i = 0; i < 3; i++) {
         i32 cx = r.x + 20 + i * 20;
-        u32 fill = (w->hover_ctrl == i + 1)
-                       ? (i == 0 ? RGB(255, 118, 110) : (i == 1 ? RGB(255, 208, 96) : RGB(118, 224, 130)))
-                       : cols[i];
-        gfx_fill_circle(cx, cy, 6, fill);
-        if (active || w->hover_ctrl == i + 1) gfx_fill_circle(cx, cy - 2, 3, hi_cols[i]);
+        gfx_fill_circle(cx, cy, 6, cols[i]);
         gfx_stroke_circle(cx, cy, 6, ARGB(g_th->is_light ? 44 : 68, 0, 0, 0));
         if (w->hover_ctrl > 0) {
             u32 gc = ARGB(205, 24, 24, 24);
-            if (i == 0) {
-                gfx_draw_line(cx - 2, cy - 2, cx + 2, cy + 2, gc, 1);
-                gfx_draw_line(cx + 2, cy - 2, cx - 2, cy + 2, gc, 1);
-            } else if (i == 1) {
-                gfx_hline(cx - 3, cy, 6, gc);
-            } else {
-                gfx_draw_line(cx - 2, cy + 2, cx + 2, cy - 2, gc, 1);
-            }
+            if (i == 0) { gfx_draw_line(cx - 2, cy - 2, cx + 2, cy + 2, gc, 1); gfx_draw_line(cx + 2, cy - 2, cx - 2, cy + 2, gc, 1); }
+            else if (i == 1) gfx_hline(cx - 3, cy, 6, gc);
+            else gfx_draw_line(cx - 2, cy + 2, cx + 2, cy - 2, gc, 1);
         }
     }
 
-    /* Clean centered title + quiet subtle subtitle (no heavy pill box) */
     i32 tw = gfx_text_w(&g_font_ui15b, w->title);
-    i32 tx = r.x + (r.w - tw) / 2;
-    gfx_draw_text(&g_font_ui15b, tx, r.y + (TITLEBAR_H - g_font_ui15b.line_height) / 2,
+    gfx_draw_text(&g_font_ui15b, r.x + (r.w - tw) / 2, r.y + (TITLEBAR_H - g_font_ui15b.line_height) / 2,
                   w->title, active ? g_th->text_primary : g_th->text_secondary);
-    if (w->subtitle && w->subtitle[0]) {
-        i32 sw = gfx_text_w(&g_font_ui12, w->subtitle);
-        gfx_draw_text(&g_font_ui12, r.x + r.w - sw - 16,
+
+    /* Subtle right-side subtitle + isolated PID tag */
+    char sub[36];
+    usize sp = 0;
+    if (w->crashed) {
+        g_append(sub, &sp, sizeof(sub), "crashed");
+    } else {
+        g_append(sub, &sp, sizeof(sub), w->subtitle);
+        u32 pid = host_get_pid(w->id);
+        if (pid > 0 && r.w >= 340) {
+            if (sp > 0) g_append(sub, &sp, sizeof(sub), "  #");
+            else g_append(sub, &sp, sizeof(sub), "#");
+            sp += g_fmt_u64(sub + sp, sizeof(sub) - sp, pid);
+        }
+    }
+    if (sub[0]) {
+        i32 sw = gfx_text_w(&g_font_ui12, sub);
+        gfx_draw_text(&g_font_ui12, r.x + r.w - sw - 14,
                       r.y + (TITLEBAR_H - g_font_ui12.line_height) / 2,
-                      w->subtitle, g_th->text_muted);
+                      sub, w->crashed ? g_th->warn : g_th->text_muted);
     }
 
-    /* Content clipped cleanly inside window bounds */
     Rect content = rect_intersect((Rect){ r.x + 1, r.y + TITLEBAR_H, r.w - 2, r.h - TITLEBAR_H - 1 }, prev_clip);
     if (content.w > 0 && content.h > 0) {
         gfx_set_clip(content);
-        if (w->vt && w->vt->draw) {
-            w->vt->draw(w, r.x + 1, r.y + TITLEBAR_H, r.w - 2, r.h - TITLEBAR_H - 1);
+        if (w->crashed) {
+            draw_crash_shield(w, r.x + 1, r.y + TITLEBAR_H, r.w - 2, r.h - TITLEBAR_H - 1);
+        } else {
+            u32 sw = 0, sh = 0, sstride = 0;
+            const u32 *px = host_get_pixels(w->id, &sw, &sh, &sstride);
+            if (px) {
+                i32 bw = (i32)sw < (r.w - 2) ? (i32)sw : (r.w - 2);
+                i32 bh = (i32)sh < (r.h - TITLEBAR_H - 1) ? (i32)sh : (r.h - TITLEBAR_H - 1);
+                gfx_blit_premul_surface(r.x + 1, r.y + TITLEBAR_H, bw, bh, px, (i32)sstride);
+            } else {
+                gfx_draw_text_center(&g_font_ui12, (Rect){ r.x + 1, r.y + TITLEBAR_H, r.w - 2, r.h - TITLEBAR_H - 1 },
+                                     "Starting isolated process...", g_th->text_muted);
+            }
         }
         gfx_set_clip(prev_clip);
     }
 
-    /* Crisp dual-rim border + top specular highlight */
-    gfx_stroke_rrect(r.x, r.y, r.w, r.h, WIN_RADIUS, active ? g_th->win_border : g_th->border_subtle);
-    gfx_hline(r.x + WIN_RADIUS, r.y, r.w - 2 * WIN_RADIUS,
-              active ? g_th->glass_hi : g_th->border_subtle);
+    gfx_stroke_rrect(r.x, r.y, r.w, r.h, WIN_RADIUS, w->crashed ? g_th->warn : (active ? g_th->win_border : g_th->border_subtle));
+    gfx_hline(r.x + WIN_RADIUS, r.y, r.w - 2 * WIN_RADIUS, active ? g_th->glass_hi : g_th->border_subtle);
 
-    /* Apply exact AA rounded corner mask over all 4 corners */
     float fcx = (float)r.x + (float)r.w * 0.5f;
     float fcy = (float)r.y + (float)r.h * 0.5f;
-    float hw = (float)r.w * 0.5f;
-    float hh = (float)r.h * 0.5f;
-    float fr = (float)WIN_RADIUS;
+    float hw = (float)r.w * 0.5f, hh = (float)r.h * 0.5f, fr = (float)WIN_RADIUS;
     for (int q = 0; q < 4; q++) {
         for (i32 dy = 0; dy < ps; dy++) {
             i32 py = qy[q] + dy;
@@ -1162,63 +1354,107 @@ static void draw_window(Window *w) {
 }
 
 static void draw_dock(void) {
-    static const char *labels[APP_COUNT + 1] = {
-        "Terminal", "Monitor", "Files", "Notes", "Calculator", "Browser", "Appearance", "Power"
-    };
     Rect d = dock_rect();
     gfx_draw_shadow_ex(d.x, d.y, d.w, d.h, DOCK_RADIUS, 24, g_th->is_light ? 52 : 96, 10);
     gfx_draw_frost_panel(d.x, d.y, d.w, d.h, DOCK_RADIUS, g_th->glass_tint);
 
-    i32 hov_top = d.y;
-    i32 hov_cx = d.x;
+    i32 hov_top = d.y, hov_cx = d.x;
+    const char *hov_lbl = NULL;
 
-    for (int i = 0; i < APP_COUNT; i++) {
+    for (int i = 0; i < g_dock_count; i++) {
+        int id = g_dock_ids[i];
         Rect ir = dock_item_rect(i);
         float sc = s_dock_scale[i];
         i32 sz = (i32)((float)DOCK_ICON_SZ * sc);
         i32 cx_slot = ir.x + DOCK_ICON_SZ / 2;
         i32 ix = cx_slot - sz / 2;
         i32 iy = (ir.y + DOCK_ICON_SZ) - sz;
-        if (sc > 1.04f) {
-            gfx_draw_shadow_ex(ix, iy, sz, sz, (i32)((float)sz * 0.26f), 10, g_th->is_light ? 44 : 78, 5);
-        }
-        gfx_draw_app_icon((AppId)i, ix, iy, sz);
+        if (sc > 1.04f) gfx_draw_shadow_ex(ix, iy, sz, sz, (i32)((float)sz * 0.26f), 10, g_th->is_light ? 44 : 78, 5);
 
-        if (g_hover_dock == i) { hov_top = iy; hov_cx = cx_slot; }
-
-        if (g_wins[i].open) {
-            bool is_f = (g_focused == (AppId)i && !g_wins[i].minimized);
-            if (is_f) {
-                gfx_fill_rrect(cx_slot - 6, d.y + d.h - 7, 12, 3, 2, g_th->accent);
-            } else {
-                gfx_fill_circle(cx_slot, d.y + d.h - 6, 2, g_th->text_muted);
+        if (id == -1) {
+            gfx_draw_launcher_icon(ix, iy, sz);
+            gfx_vline(ir.x + DOCK_ICON_SZ + 11, d.y + 14, d.h - 28, g_th->border_subtle);
+            if (g_hover_dock == i) { hov_top = iy; hov_cx = cx_slot; hov_lbl = "All Apps (Alt+Space)"; }
+            if (g_launcher_open) gfx_fill_rrect(cx_slot - 6, d.y + d.h - 7, 12, 3, 2, g_th->accent);
+        } else if (id == -2) {
+            gfx_vline(ir.x - 11, d.y + 14, d.h - 28, g_th->border_subtle);
+            gfx_draw_dock_power_icon(ix, iy, sz);
+            if (g_hover_dock == i) { hov_top = iy; hov_cx = cx_slot; hov_lbl = "Power"; }
+        } else {
+            gfx_draw_app_icon((AppId)id, ix, iy, sz);
+            if (g_hover_dock == i) { hov_top = iy; hov_cx = cx_slot; hov_lbl = g_app_meta[id].title; }
+            if (g_wins[id].open) {
+                if (g_wins[id].crashed) {
+                    gfx_fill_circle(cx_slot, d.y + d.h - 6, 3, g_th->warn);
+                } else if (g_focused == (AppId)id && !g_wins[id].minimized) {
+                    gfx_fill_rrect(cx_slot - 6, d.y + d.h - 7, 12, 3, 2, g_th->accent);
+                } else {
+                    gfx_fill_circle(cx_slot, d.y + d.h - 6, 2, g_th->text_muted);
+                }
             }
         }
     }
 
-    Rect pr = dock_item_rect(APP_COUNT);
-    gfx_vline(pr.x - 13, d.y + 14, d.h - 28, g_th->border_subtle);
-    float psc = s_dock_scale[APP_COUNT];
-    i32 psz = (i32)((float)DOCK_ICON_SZ * psc);
-    i32 pcx = pr.x + DOCK_ICON_SZ / 2;
-    i32 pix = pcx - psz / 2;
-    i32 piy = (pr.y + DOCK_ICON_SZ) - psz;
-    if (psc > 1.04f) {
-        gfx_draw_shadow_ex(pix, piy, psz, psz, (i32)((float)psz * 0.26f), 10, g_th->is_light ? 44 : 78, 5);
-    }
-    gfx_draw_dock_power_icon(pix, piy, psz);
-    if (g_hover_dock == APP_COUNT) { hov_top = piy; hov_cx = pcx; }
-
-    if (g_hover_dock >= 0 && g_hover_dock <= APP_COUNT) {
-        const char *txt = labels[g_hover_dock];
-        i32 tw = gfx_text_w(&g_font_ui12, txt) + 20;
+    if (hov_lbl) {
+        i32 tw = gfx_text_w(&g_font_ui12, hov_lbl) + 20;
         i32 tx = hov_cx - tw / 2;
         i32 ty = hov_top - 14 - 26;
         if (ty < MENUBAR_H + 4) ty = d.y - 38;
         gfx_draw_shadow_ex(tx, ty, tw, 26, 10, 10, g_th->is_light ? 46 : 86, 4);
-        gfx_draw_frost_panel(tx, ty, tw, 26, 10, (g_th->glass_tint & 0x00FFFFFFU) | (212U << 24));
-        gfx_draw_text_center(&g_font_ui12, (Rect){ tx, ty, tw, 26 }, txt, g_th->text_primary);
+        gfx_draw_frost_panel(tx, ty, tw, 26, 10, (g_th->glass_tint & 0x00FFFFFFU) | (216U << 24));
+        gfx_draw_text_center(&g_font_ui12, (Rect){ tx, ty, tw, 26 }, hov_lbl, g_th->text_primary);
     }
+}
+
+static void draw_launcher(void) {
+    Rect lr = launcher_rect();
+    gfx_fill_rect(0, MENUBAR_H, (i32)g_fb_w, (i32)g_fb_h - MENUBAR_H, ARGB(g_th->is_light ? 64 : 112, 0, 0, 0));
+    gfx_draw_shadow_ex(lr.x, lr.y, lr.w, lr.h, 24, 34, g_th->is_light ? 64 : 120, 12);
+    gfx_draw_frost_panel(lr.x, lr.y, lr.w, lr.h, 24, (g_th->glass_tint & 0x00FFFFFFU) | (222U << 24));
+
+    /* Search box */
+    Rect sb = { lr.x + 28, lr.y + 24, lr.w - 56, 40 };
+    gfx_fill_rrect(sb.x, sb.y, sb.w, sb.h, 12, g_th->term_bg);
+    gfx_stroke_rrect(sb.x, sb.y, sb.w, sb.h, 12, g_th->border_subtle);
+    if (g_launcher_qlen == 0) {
+        gfx_draw_text(&g_font_ui14, sb.x + 16, sb.y + (sb.h - g_font_ui14.line_height) / 2,
+                      "Search 15 isolated Olive OS apps... (type to filter, Esc to close)", g_th->text_muted);
+    } else {
+        gfx_draw_text(&g_font_ui14, sb.x + 16, sb.y + (sb.h - g_font_ui14.line_height) / 2,
+                      g_launcher_query, g_th->text_primary);
+    }
+
+    launcher_rebuild_list();
+    for (int i = 0; i < g_launcher_cnt; i++) {
+        int id = g_launcher_list[i];
+        Rect cr = launcher_card_rect(i);
+        bool hov = (g_launcher_hover == i);
+        if (hov) {
+            gfx_fill_rrect(cr.x, cr.y, cr.w, cr.h, 14, g_th->surface_hover);
+            gfx_stroke_rrect(cr.x, cr.y, cr.w, cr.h, 14, g_th->border_subtle);
+        }
+        i32 isz = 48;
+        i32 ix = cr.x + (cr.w - isz) / 2;
+        i32 iy = cr.y + 12;
+        gfx_draw_app_icon((AppId)id, ix, iy, isz);
+
+        /* Status dot (green = running, amber = crashed) */
+        if (g_wins[id].crashed) gfx_fill_circle(ix + isz - 4, iy + 4, 4, g_th->warn);
+        else if (host_is_running((AppId)id)) gfx_fill_circle(ix + isz - 4, iy + 4, 4, g_th->ok);
+
+        Rect tr = { cr.x + 4, cr.y + 66, cr.w - 8, 18 };
+        gfx_draw_text_center(&g_font_ui12, tr, g_app_meta[id].title, g_th->text_primary);
+        Rect sr = { cr.x + 4, cr.y + 82, cr.w - 8, 16 };
+        gfx_draw_text_center(&g_font_ui12, sr, g_app_meta[id].category, g_th->text_muted);
+    }
+
+    /* Footer count */
+    char foot[72];
+    usize fp = 0;
+    fp += g_fmt_u64(foot + fp, sizeof(foot) - fp, (u64)g_launcher_cnt);
+    g_append(foot, &fp, sizeof(foot), " isolated Ring 3 processes  -  hardware CR3 & Crash Shield active");
+    Rect fr = { lr.x + 28, lr.y + lr.h - 32, lr.w - 56, 20 };
+    gfx_draw_text_center(&g_font_ui12, fr, foot, g_th->text_muted);
 }
 
 static void draw_menus(void) {
@@ -1231,14 +1467,9 @@ static void draw_menus(void) {
         for (int i = 0; i < 2; i++) {
             Rect ir = { r.x + 6, r.y + 6 + i * 36, r.w - 12, 34 };
             bool hov = (g_hover_menu_idx == i);
-            if (hov) {
-                gfx_fill_rrect(ir.x, ir.y, ir.w, ir.h, 7,
-                               i == 1 ? ARGB(220, 224, 82, 76) : g_th->sel_bg);
-            }
-            u32 fg = hov ? (i == 1 ? RGB(255, 255, 255) : g_th->accent_text)
-                         : (i == 1 ? g_th->danger : g_th->text_primary);
-            gfx_draw_text(&g_font_ui14, ir.x + 12, ir.y + (ir.h - g_font_ui14.line_height) / 2,
-                          items[i], fg);
+            if (hov) gfx_fill_rrect(ir.x, ir.y, ir.w, ir.h, 7, i == 1 ? ARGB(220, 224, 82, 76) : g_th->sel_bg);
+            u32 fg = hov ? (i == 1 ? RGB(255, 255, 255) : g_th->accent_text) : (i == 1 ? g_th->danger : g_th->text_primary);
+            gfx_draw_text(&g_font_ui14, ir.x + 12, ir.y + (ir.h - g_font_ui14.line_height) / 2, items[i], fg);
         }
     }
     if (g_theme_menu) {
@@ -1256,28 +1487,21 @@ static void draw_menus(void) {
             gfx_fill_circle(ir.x + 26, ir.y + 16, 4, g_themes[i].accent);
             gfx_draw_text(&g_font_ui14, ir.x + 38, ir.y + (ir.h - g_font_ui14.line_height) / 2,
                           g_themes[i].name, hov ? g_th->accent_text : g_th->text_primary);
-            if (cur) {
-                u32 chk = hov ? g_th->accent_text : g_th->accent;
-                i32 cx = ir.x + ir.w - 18, cy = ir.y + 16;
-                gfx_draw_line_aa(cx - 4, cy, cx - 1, cy + 3, chk);
-                gfx_draw_line_aa(cx - 1, cy + 3, cx + 5, cy - 4, chk);
-            }
         }
         Rect ar = { r.x + 6, r.y + 6 + THEME_COUNT * 34, r.w - 12, 32 };
         gfx_hline(r.x + 12, ar.y - 1, r.w - 24, g_th->border_subtle);
-        bool ah = (g_hover_menu_idx == THEME_COUNT);
-        if (ah) gfx_fill_rrect(ar.x, ar.y, ar.w, ar.h, 7, g_th->sel_bg);
+        if (g_hover_menu_idx == THEME_COUNT) gfx_fill_rrect(ar.x, ar.y, ar.w, ar.h, 7, g_th->sel_bg);
         gfx_draw_text(&g_font_ui14, ar.x + 12, ar.y + (ar.h - g_font_ui14.line_height) / 2,
-                      "Wallpapers & Studio...", ah ? g_th->accent_text : g_th->accent);
+                      "Wallpapers & Studio...", g_hover_menu_idx == THEME_COUNT ? g_th->accent_text : g_th->accent);
     }
     if (g_ctx_menu) {
         Rect r = ctx_menu_rect();
         gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, 12, 18, g_th->is_light ? 56 : 112, 8);
         gfx_draw_frost_panel(r.x, r.y, r.w, r.h, 12, menu_tint);
         static const char *items[6] = {
-            "Open Terminal", "Open Browser", "Open Files", "New Note", "Change Wallpaper", "Next Theme"
+            "All Apps...", "Open Terminal", "Paint Studio", "Crash Lab", "Change Wallpaper", "Next Theme"
         };
-        static const char *hints[6] = { "Alt+1", "Alt+6", "Alt+3", "Alt+4", "Alt+7", "Alt+T" };
+        static const char *hints[6] = { "Alt+Spc", "Alt+1", "Alt+9", "Alt+0", "Alt+7", "Alt+T" };
         for (int i = 0; i < 6; i++) {
             Rect ir = { r.x + 6, r.y + 6 + i * 32, r.w - 12, 30 };
             bool hov = (g_hover_menu_idx == i);
@@ -1285,8 +1509,7 @@ static void draw_menus(void) {
             gfx_draw_text(&g_font_ui14, ir.x + 12, ir.y + (ir.h - g_font_ui14.line_height) / 2,
                           items[i], hov ? g_th->accent_text : g_th->text_primary);
             i32 hw = gfx_text_w(&g_font_ui12, hints[i]);
-            gfx_draw_text(&g_font_ui12, ir.x + ir.w - hw - 10,
-                          ir.y + (ir.h - g_font_ui12.line_height) / 2,
+            gfx_draw_text(&g_font_ui12, ir.x + ir.w - hw - 10, ir.y + (ir.h - g_font_ui12.line_height) / 2,
                           hints[i], hov ? g_th->accent_text : g_th->text_muted);
         }
     }
@@ -1297,16 +1520,14 @@ static void save_cursor_under(i32 x, i32 y) {
         i32 py = y + dy;
         for (i32 dx = 0; dx < CUR_SAVE_SZ; dx++) {
             i32 px = x + dx;
-            if (px >= 0 && py >= 0 && px < (i32)g_fb_w && py < (i32)g_fb_h) {
+            if (px >= 0 && py >= 0 && px < (i32)g_fb_w && py < (i32)g_fb_h)
                 g_cur_under[dy * CUR_SAVE_SZ + dx] = g_backbuf[(usize)py * g_fb_w + px];
-            }
         }
     }
     g_drawn_cur_x = x;
     g_drawn_cur_y = y;
     g_cur_saved = true;
 }
-
 static void restore_cursor_under(void) {
     if (!g_cur_saved) return;
     for (i32 dy = 0; dy < CUR_SAVE_SZ; dy++) {
@@ -1327,8 +1548,6 @@ void wm_render(void) {
     if (!full_scene && !partial_scene && !g_dirty_cursor_only) return;
 
     u64 t0 = sys_get_time_ns();
-
-    /* Fast path: cursor-only update (zero scene re-render!) */
     if (!full_scene && !partial_scene && g_dirty_cursor_only) {
         Rect old_r = { g_drawn_cur_x - 2, g_drawn_cur_y - 2, CUR_SAVE_SZ + 2, CUR_SAVE_SZ + 2 };
         Rect new_r = { g_cur_x - 2, g_cur_y - 2, CUR_SAVE_SZ + 2, CUR_SAVE_SZ + 2 };
@@ -1355,7 +1574,6 @@ void wm_render(void) {
         return;
     }
 
-    /* Restore old cursor-under without inflating partial dirty clip */
     Rect old_c = { g_drawn_cur_x - 2, g_drawn_cur_y - 2, CUR_SAVE_SZ + 2, CUR_SAVE_SZ + 2 };
     Rect new_c = { g_cur_x - 2, g_cur_y - 2, CUR_SAVE_SZ + 2, CUR_SAVE_SZ + 2 };
     bool had_cur = g_cur_saved;
@@ -1365,39 +1583,30 @@ void wm_render(void) {
     gfx_set_clip(clip);
     gfx_blit_wallpaper(clip);
 
-    /* Snap-zone frosted preview overlay when dragging to screen edges */
     if (g_snap_zone > 0) {
         Rect sr = snap_rect_for_zone(g_snap_zone);
         gfx_draw_frost_panel(sr.x, sr.y, sr.w, sr.h, WIN_RADIUS, g_th->accent_soft);
         gfx_stroke_rrect_thick(sr.x, sr.y, sr.w, sr.h, WIN_RADIUS, 2, g_th->accent);
     }
 
-    /* Sort open visible windows by ascending z_order */
     int order[APP_COUNT];
     int n = 0;
-    for (int i = 0; i < APP_COUNT; i++) {
-        if (g_wins[i].open && !g_wins[i].minimized) order[n++] = i;
-    }
-    for (int i = 0; i < n; i++) {
-        for (int j = i + 1; j < n; j++) {
-            if (g_wins[order[j]].z_order < g_wins[order[i]].z_order) {
-                int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
-            }
-        }
-    }
+    for (int i = 0; i < APP_COUNT; i++) if (g_wins[i].open && !g_wins[i].minimized) order[n++] = i;
+    for (int i = 0; i < n; i++)
+        for (int j = i + 1; j < n; j++)
+            if (g_wins[order[j]].z_order < g_wins[order[i]].z_order) { int tmp = order[i]; order[i] = order[j]; order[j] = tmp; }
+
     for (int i = 0; i < n; i++) {
         Window *w = &g_wins[order[i]];
         Rect wr = { w->rect.x - 36, w->rect.y - 36, w->rect.w + 72, w->rect.h + 72 };
-        if (full_scene || rect_intersect(wr, clip).w > 0) {
-            draw_window(w);
-        }
+        if (full_scene || rect_intersect(wr, clip).w > 0) draw_window(w);
     }
 
     if (full_scene || clip.y <= MENUBAR_H + 2) draw_menubar();
     if (full_scene || rect_intersect(dock_redraw_rect(), clip).w > 0) draw_dock();
+    if (g_launcher_open) draw_launcher();
     if (g_power_menu || g_theme_menu || g_ctx_menu) draw_menus();
 
-    /* Smooth animated frosted toast pill */
     if (g_toast_until_ns != 0) {
         u64 now = sys_get_time_ns();
         float age = (float)(now - g_toast_start_ns) / 220000000.0f;
@@ -1407,10 +1616,9 @@ void wm_render(void) {
         i32 tx = ((i32)g_fb_w - tw) / 2;
         i32 ty = (i32)g_fb_h - DOCK_H - DOCK_MARGIN_B - 50 + slide;
         gfx_draw_shadow_ex(tx, ty, tw, 34, 17, 14, g_th->is_light ? 44 : 96, 5);
-        gfx_draw_frost_panel(tx, ty, tw, 34, 17, (g_th->glass_tint & 0x00FFFFFFU) | (212U << 24));
+        gfx_draw_frost_panel(tx, ty, tw, 34, 17, (g_th->glass_tint & 0x00FFFFFFU) | (216U << 24));
         gfx_fill_circle(tx + 16, ty + 17, 3, g_th->accent);
-        gfx_draw_text(&g_font_ui14, tx + 27, ty + (34 - g_font_ui14.line_height) / 2,
-                      g_toast, g_th->text_primary);
+        gfx_draw_text(&g_font_ui14, tx + 27, ty + (34 - g_font_ui14.line_height) / 2, g_toast, g_th->text_primary);
     }
 
     gfx_reset_clip();

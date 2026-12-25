@@ -153,6 +153,44 @@ int main(void) {
 
     u_print("\n[INIT] ALL RING-3 CHECKS PASSED - OLIVE MICROKERNEL READY\n");
 
+    /* 6b. Automated Ring 3 crash-isolation self-test (#PF and #DE) */
+    {
+        u64 apps_sz = 0;
+        if (sys_boot_mod_info(INIT_CAP_SYSINFO, OLIVE_MOD_APPS, &apps_sz) == OLIVE_OK && apps_sz > 0) {
+            i64 a_vmo = sys_vmo_create((usize)apps_sz);
+            check(a_vmo > 0, "vmo_create apps selftest");
+            u64 a_va = 0;
+            check(sys_vmo_map((u32)a_vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &a_va) == OLIVE_OK,
+                  "vmo_map apps selftest");
+            check(sys_boot_mod_read(INIT_CAP_SYSINFO, OLIVE_MOD_APPS, (void *)a_va, (usize)apps_sz)
+                      == (i64)apps_sz, "boot_mod_read apps selftest");
+
+            const u64 args[2] = { 0xDEAD0001ULL, 0xDEAD0002ULL };
+            const u32 want_vec[2] = { 14U, 0U };
+            const i64 want_exit[2] = { -142, -128 };
+            const char *names[2] = { "selftest-pf", "selftest-de" };
+
+            for (int k = 0; k < 2; k++) {
+                u32 cp = 0, ct = 0;
+                u64 centry = 0;
+                check(sys_proc_create(names[k], &cp) > 1 && cp > 0, "proc_create crash test");
+                check(sys_proc_load_elf(cp, (const void *)a_va, (usize)apps_sz, &centry) == OLIVE_OK,
+                      "proc_load_elf crash test");
+                check(sys_proc_start(cp, centry, args[k], &ct) == OLIVE_OK, "proc_start crash test");
+                i64 code = sys_thread_join(ct);
+                OliveProcStatus pst;
+                check(sys_proc_status(cp, &pst) == OLIVE_OK, "proc_status crash test");
+                check(pst.crashed == 1 && pst.fault_vec == want_vec[k] && code == want_exit[k],
+                      "crash isolation status mismatch");
+                sys_cap_close(ct);
+                sys_cap_close(cp);
+            }
+            sys_vmo_unmap(a_va, (usize)apps_sz);
+            sys_cap_close((u32)a_vmo);
+            u_print("[INIT] PASS: Ring 3 crash isolation (#PF=-142, #DE=-128, kernel intact)\n");
+        }
+    }
+
     /* 7. Create isolated IPC Channel pair connecting ramfs (PID 2) <-> shell (PID 3) */
     u32 fs_srv_ch = 0, fs_cli_ch = 0;
     check(sys_chan_create(&fs_srv_ch, &fs_cli_ch) == OLIVE_OK, "chan_create ramfs");
@@ -245,10 +283,10 @@ int main(void) {
         check(sys_proc_load_elf(g_proc, (const void *)g_va, (usize)gui_sz, &g_entry) == OLIVE_OK,
               "proc_load_elf desktop");
         check(sys_proc_grant_cap(g_proc, INIT_CAP_CONSOLE, INIT_CAP_CONSOLE,
-                                 RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE) == OLIVE_OK,
+                                 RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_GRANT) == OLIVE_OK,
               "grant console to desktop");
         check(sys_proc_grant_cap(g_proc, INIT_CAP_SYSINFO, INIT_CAP_SYSINFO,
-                                 RIGHT_READ | RIGHT_DUPLICATE) == OLIVE_OK,
+                                 RIGHT_READ | RIGHT_DUPLICATE | RIGHT_GRANT) == OLIVE_OK,
               "grant sysinfo to desktop");
         check(sys_proc_grant_cap(g_proc, fs_cli_ch, INIT_CAP_RAMFS,
                                  RIGHT_SEND | RIGHT_RECV) == OLIVE_OK,

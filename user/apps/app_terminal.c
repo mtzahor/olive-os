@@ -1,0 +1,503 @@
+#include "app_sdk.h"
+
+#define TERM_MAX_LINES 220
+#define TERM_MAX_COLS  120
+#define HIST_MAX       16
+
+typedef struct {
+    char text[TERM_MAX_COLS];
+    u8   color; /* 0=primary, 1=accent, 2=muted, 3=info, 4=warn, 5=danger */
+} TermLine;
+
+static TermLine g_lines[TERM_MAX_LINES];
+static u32 g_line_count = 0;
+static i32 g_scroll = 0;
+static char g_input[160];
+static usize g_in_len = 0;
+static char g_hist[HIST_MAX][160];
+static i32  g_hist_cnt = 0;
+static i32  g_hist_pos = -1;
+static bool g_blink_on = true;
+static u64  g_last_blink = 0;
+static bool g_mirror_serial = true;
+static u32  g_curl_vmo = 0;
+static u64  g_curl_va = 0;
+
+static void push_line(const char *s, u8 color) {
+    if (g_line_count >= TERM_MAX_LINES) {
+        for (u32 i = 1; i < TERM_MAX_LINES; i++) g_lines[i - 1] = g_lines[i];
+        g_line_count = TERM_MAX_LINES - 1;
+    }
+    TermLine *ln = &g_lines[g_line_count++];
+    a_strcpy(ln->text, s, TERM_MAX_COLS);
+    ln->color = color;
+}
+
+static void term_println_c(const char *s, u8 color) {
+    char cur[TERM_MAX_COLS];
+    usize p = 0;
+    for (usize i = 0; s[i]; i++) {
+        if (s[i] == '\n' || p + 1 >= TERM_MAX_COLS) {
+            cur[p] = 0;
+            push_line(cur, color);
+            p = 0;
+            if (s[i] != '\n') cur[p++] = s[i];
+        } else if (s[i] != '\r') {
+            cur[p++] = s[i];
+        }
+    }
+    if (p > 0) { cur[p] = 0; push_line(cur, color); }
+    if (g_mirror_serial) {
+        sys_debug_write(APP_CAP_CONSOLE, s, u_strlen(s));
+        usize sl = u_strlen(s);
+        if (sl == 0 || s[sl - 1] != '\n') sys_debug_write(APP_CAP_CONSOLE, "\n", 1);
+    }
+    g_scroll = 0;
+}
+
+static const char *skip_ws(const char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    return s;
+}
+
+static bool starts_with(const char *s, const char *pfx) {
+    usize n = u_strlen(pfx);
+    return u_strncmp(s, pfx, n) == 0 && (s[n] == 0 || s[n] == ' ');
+}
+
+static void print_diag(u32 kind, const char *hdr) {
+    if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
+    char buf[2048];
+    a_memset(buf, 0, sizeof(buf));
+    i64 n = sys_diag_text(APP_CAP_SYSINFO, kind, buf, sizeof(buf));
+    if (hdr) term_println_c(hdr, 1);
+    if (n > 0) term_println_c(buf, 0);
+    else term_println_c("  (unavailable)", 2);
+}
+
+static void cmd_ls(void) {
+    if (!g_shm->has_ramfs) { term_println_c("  ramfs unavailable", 4); return; }
+    char names[RAMFS_MAX_FILES][24];
+    u32 sizes[RAMFS_MAX_FILES];
+    i32 cnt = rpc_fs_list(names, sizes, RAMFS_MAX_FILES);
+    if (cnt <= 0) { term_println_c("  (empty)", 2); return; }
+    for (i32 i = 0; i < cnt; i++) {
+        char line[64]; usize p = 0;
+        a_append(line, &p, sizeof(line), "  ");
+        a_append(line, &p, sizeof(line), names[i]);
+        while (p < 26) line[p++] = ' ';
+        p += a_fmt_u64(line + p, sizeof(line) - p, sizes[i]);
+        a_append(line, &p, sizeof(line), " B");
+        term_println_c(line, 0);
+    }
+}
+
+static void cmd_cat(const char *name) {
+    if (!*name) { term_println_c("  usage: cat <file>", 4); return; }
+    char buf[RAMFS_MAX_FILE_SZ + 1];
+    if (rpc_fs_read(name, buf, sizeof(buf)) < 0) { term_println_c("  file not found", 5); return; }
+    term_println_c(buf, 0);
+}
+
+static void cmd_write(const char *args) {
+    const char *sp = args;
+    while (*sp && *sp != ' ') sp++;
+    if (!*args || !*sp) { term_println_c("  usage: write <file> <text>", 4); return; }
+    char name[24];
+    usize nlen = (usize)(sp - args);
+    if (nlen >= sizeof(name)) nlen = sizeof(name) - 1;
+    a_memcpy(name, args, nlen);
+    name[nlen] = 0;
+    const char *body = skip_ws(sp);
+    if (rpc_fs_write(name, body, u_strlen(body)) == OLIVE_OK) term_println_c("  saved to ramfs", 1);
+    else term_println_c("  write failed", 5);
+}
+
+static void cmd_rm(const char *name) {
+    if (!*name) { term_println_c("  usage: rm <file>", 4); return; }
+    if (rpc_fs_remove(name) == OLIVE_OK) term_println_c("  removed", 1);
+    else term_println_c("  file not found", 5);
+}
+
+static void cmd_net(void) {
+    if (g_shm->has_sysinfo) {
+        char buf[2048]; a_memset(buf, 0, sizeof(buf));
+        if (sys_diag_text(APP_CAP_SYSINFO, OLIVE_DIAG_NET, buf, sizeof(buf)) > 0) term_println_c(buf, 0);
+    }
+    OliveNetStatus ns;
+    if (rpc_net_status(&ns)) {
+        char ip_s[20], gw_s[20], dns_s[20], line[96];
+        a_fmt_ipv4(ns.ip, ip_s, sizeof(ip_s));
+        a_fmt_ipv4(ns.gateway, gw_s, sizeof(gw_s));
+        a_fmt_ipv4(ns.dns, dns_s, sizeof(dns_s));
+        usize p = 0;
+        a_append(line, &p, sizeof(line), "  IPv4="); a_append(line, &p, sizeof(line), ip_s);
+        a_append(line, &p, sizeof(line), "  GW="); a_append(line, &p, sizeof(line), gw_s);
+        a_append(line, &p, sizeof(line), "  DNS="); a_append(line, &p, sizeof(line), dns_s);
+        a_append(line, &p, sizeof(line), ns.tls_ready ? "  TLS1.3=OK" : "  TLS1.3=NO");
+        term_println_c(line, 1);
+    }
+}
+
+static const char *parse_tok(const char *s, char *out, usize cap) {
+    s = skip_ws(s);
+    if (!*s) { out[0] = 0; return s; }
+    usize p = 0;
+    if (*s == '"') { s++; while (*s && *s != '"') { if (p + 1 < cap) out[p++] = *s; s++; } if (*s == '"') s++; }
+    else { while (*s && *s != ' ' && *s != '\t') { if (p + 1 < cap) out[p++] = *s; s++; } }
+    out[p] = 0;
+    return s;
+}
+
+static void cmd_wifi(const char *arg) {
+    const char *sub = skip_ws(arg);
+    if (u_strcmp(sub, "scan") == 0) {
+        term_println_c("  Scanning 2.4 GHz channels 1-13...", 3);
+        char buf[2048]; a_memset(buf, 0, sizeof(buf));
+        if (g_shm->has_sysinfo && sys_diag_text(APP_CAP_SYSINFO, OLIVE_DIAG_WIFI_SCAN, buf, sizeof(buf)) > 0)
+            term_println_c(buf, 0);
+        else term_println_c("  wifi scan unavailable", 5);
+        return;
+    }
+    if (u_strcmp(sub, "disconnect") == 0) {
+        OliveWifiCtl ctl; a_memset(&ctl, 0, sizeof(ctl));
+        ctl.op = OLIVE_WIFI_OP_DISCONNECT;
+        rpc_wifi_ctl(&ctl);
+        term_println_c(ctl.status[0] ? ctl.status : "  Disconnected", 3);
+        return;
+    }
+    if (starts_with(sub, "connect")) {
+        OliveWifiCtl ctl; a_memset(&ctl, 0, sizeof(ctl));
+        ctl.op = OLIVE_WIFI_OP_CONNECT;
+        const char *rest = parse_tok(sub + 7, ctl.ssid, sizeof(ctl.ssid));
+        (void)parse_tok(rest, ctl.pass, sizeof(ctl.pass));
+        if (!ctl.ssid[0]) { term_println_c("  usage: wifi connect <ssid> [pass]", 4); return; }
+        i64 rc = rpc_wifi_ctl(&ctl);
+        if (rc != OLIVE_OK) { term_println_c(ctl.status[0] ? ctl.status : "  WiFi failed", 5); return; }
+        term_println_c(ctl.status[0] ? ctl.status : "  Connected", 1);
+        OliveNetStatus ns; char derr[64]; a_memset(derr, 0, sizeof(derr));
+        if (rpc_net_dhcp(&ns, derr, sizeof(derr))) {
+            char ip_s[20], line[80]; a_fmt_ipv4(ns.ip, ip_s, sizeof(ip_s));
+            usize p = 0; a_append(line, &p, sizeof(line), "  DHCP OK: IPv4="); a_append(line, &p, sizeof(line), ip_s);
+            term_println_c(line, 1);
+        } else term_println_c(derr[0] ? derr : "  DHCP failed", 4);
+        return;
+    }
+    cmd_net();
+}
+
+static void cmd_ping(const char *host) {
+    if (!*host) { term_println_c("  usage: ping <host|ip>", 4); return; }
+    u32 ip = 0, rtt = 0; char err[64]; a_memset(err, 0, sizeof(err));
+    if (rpc_net_ping(host, &ip, &rtt, err, sizeof(err))) {
+        char ip_s[20], line[80]; a_fmt_ipv4(ip, ip_s, sizeof(ip_s));
+        usize p = 0;
+        a_append(line, &p, sizeof(line), "  reply from ");
+        a_append(line, &p, sizeof(line), ip_s);
+        a_append(line, &p, sizeof(line), "  time=");
+        p += a_fmt_u64(line + p, sizeof(line) - p, rtt);
+        a_append(line, &p, sizeof(line), "ms");
+        term_println_c(line, 1);
+    } else term_println_c(err[0] ? err : "  ping failed", 5);
+}
+
+static void cmd_nslookup(const char *host) {
+    if (!*host) { term_println_c("  usage: nslookup <host>", 4); return; }
+    u32 ip = 0;
+    if (rpc_net_dns(host, &ip)) {
+        char ip_s[20], line[80]; a_fmt_ipv4(ip, ip_s, sizeof(ip_s));
+        usize p = 0; a_append(line, &p, sizeof(line), "  "); a_append(line, &p, sizeof(line), host);
+        a_append(line, &p, sizeof(line), " -> "); a_append(line, &p, sizeof(line), ip_s);
+        term_println_c(line, 1);
+    } else term_println_c("  DNS lookup failed", 5);
+}
+
+static void cmd_curl(const char *url) {
+    if (!*url) { term_println_c("  usage: curl <http|https://url>", 4); return; }
+    if (g_curl_vmo == 0) {
+        i64 v = sys_vmo_create(OLIVE_HTTP_VMO_SIZE);
+        if (v <= 0) { term_println_c("  VMO alloc failed", 5); return; }
+        g_curl_vmo = (u32)v;
+        if (sys_vmo_map(g_curl_vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &g_curl_va) != OLIVE_OK) {
+            term_println_c("  VMO map failed", 5);
+            return;
+        }
+    }
+    OliveHttpResp *r = (OliveHttpResp *)g_curl_va;
+    if (!rpc_net_fetch_vmo(url, g_curl_vmo, r) || r->error_msg[0]) {
+        term_println_c(r->error_msg[0] ? r->error_msg : "  fetch failed", 5);
+        return;
+    }
+    char hdr[128]; usize p = 0;
+    a_append(hdr, &p, sizeof(hdr), "  HTTP "); p += a_fmt_i64(hdr + p, sizeof(hdr) - p, r->status_code);
+    a_append(hdr, &p, sizeof(hdr), "  bytes="); p += a_fmt_u64(hdr + p, sizeof(hdr) - p, r->body_len);
+    a_append(hdr, &p, sizeof(hdr), "  rtt="); p += a_fmt_u64(hdr + p, sizeof(hdr) - p, r->rtt_ms);
+    a_append(hdr, &p, sizeof(hdr), "ms");
+    term_println_c(hdr, 1);
+    char snip[240];
+    usize sl = r->body_len < sizeof(snip) - 1 ? r->body_len : sizeof(snip) - 1;
+    a_memcpy(snip, (const char *)(g_curl_va + OLIVE_HTTP_BODY_OFF), sl);
+    snip[sl] = 0;
+    term_println_c(snip, 0);
+}
+
+static void cmd_ipcbench(void) {
+    u32 ca = 0, cb = 0;
+    if (sys_chan_create(&ca, &cb) != OLIVE_OK) { term_println_c("  chan_create failed", 5); return; }
+    OliveMsg tx, rx; a_memset(&tx, 0, sizeof(tx));
+    tx.tag = 0x55; tx.data_len = 8;
+    const u32 iters = 200;
+    u64 t0 = sys_get_time_ns();
+    for (u32 i = 0; i < iters; i++) {
+        sys_chan_send(ca, &tx); sys_chan_recv(cb, &rx);
+        sys_chan_send(cb, &rx); sys_chan_recv(ca, &tx);
+    }
+    u64 dt_ns = sys_get_time_ns() - t0;
+    sys_cap_close(ca); sys_cap_close(cb);
+    char line[80]; usize p = 0;
+    a_append(line, &p, sizeof(line), "  200 round-trips: ");
+    p += a_fmt_u64(line + p, sizeof(line) - p, dt_ns / (iters * 1000ULL));
+    a_append(line, &p, sizeof(line), " us/rt");
+    term_println_c(line, 1);
+}
+
+static void cmd_fputest(void) {
+    volatile double a = 3.14159265358979, b = 2.71828182845904;
+    double c = a * b + 1.0;
+    i64 chk = (i64)(c * 1000.0);
+    term_println_c(chk == 9539 ? "  SSE2/FPU PASS (pi*e+1 = 9.5397)" : "  SSE2/FPU FAIL", chk == 9539 ? 1 : 5);
+}
+
+static int find_app_id(const char *s) {
+    static const char *names[APP_COUNT] = {
+        "terminal","monitor","files","notes","calc","browser","appearance",
+        "clock","paint","calendar","converter","2048","mines","snake","crashlab"
+    };
+    for (int i = 0; i < APP_COUNT; i++) if (u_strcmp(s, names[i]) == 0) return i;
+    return -1;
+}
+
+static void exec_cmd(const char *raw) {
+    const char *cmd = skip_ws(raw);
+    char echo[TERM_MAX_COLS]; usize ep = 0;
+    a_append(echo, &ep, sizeof(echo), "olive> ");
+    a_append(echo, &ep, sizeof(echo), cmd);
+    push_line(echo, 1);
+    sys_debug_write(APP_CAP_CONSOLE, echo, u_strlen(echo));
+    sys_debug_write(APP_CAP_CONSOLE, "\n", 1);
+
+    if (!*cmd) return;
+    if (g_hist_cnt == 0 || u_strcmp(g_hist[g_hist_cnt - 1], cmd) != 0) {
+        if (g_hist_cnt >= HIST_MAX) {
+            for (int i = 1; i < HIST_MAX; i++) a_strcpy(g_hist[i - 1], g_hist[i], 160);
+            g_hist_cnt = HIST_MAX - 1;
+        }
+        a_strcpy(g_hist[g_hist_cnt++], cmd, 160);
+    }
+    g_hist_pos = -1;
+
+    if (u_strcmp(cmd, "help") == 0) {
+        term_println_c("Core:     help  uname  sysinfo  uptime  mem  cpus  ps  caps  apps", 0);
+        term_println_c("Hardware: lspci  lsusb  input  klog  ipcbench  fputest", 0);
+        term_println_c("RAMFS:    ls  cat <f>  write <f> <txt>  rm <f>", 0);
+        term_println_c("Apps:     open <name>  kill <name>  crash [pf|div0|ud]", 0);
+        term_println_c("Desktop:  theme <0-3>  wallpaper <0-8>  bootsplash  fps  clear", 0);
+        term_println_c("Network:  net  wifi [scan|connect|disconnect]  ping  nslookup  curl", 0);
+        term_println_c("Power:    reboot  shutdown", 0);
+    } else if (u_strcmp(cmd, "clear") == 0) {
+        g_line_count = 0; g_scroll = 0;
+    } else if (u_strcmp(cmd, "uname") == 0) {
+        term_println_c("Olive OS (rolling) x86_64 UEFI Capability Microkernel (RAM-only)", 3);
+    } else if (u_strcmp(cmd, "apps") == 0) {
+        term_println_c("15 Isolated Ring 3 Apps:", 1);
+        term_println_c("  terminal monitor files notes calc browser appearance", 0);
+        term_println_c("  clock paint calendar converter 2048 mines snake crashlab", 0);
+    } else if (u_strcmp(cmd, "sysinfo") == 0) {
+        OliveSysInfo si; a_memset(&si, 0, sizeof(si));
+        sys_sysinfo(APP_CAP_SYSINFO, &si);
+        char b[120]; usize p = 0;
+        a_append(b, &p, sizeof(b), "  CPU: "); a_append(b, &p, sizeof(b), si.cpu_brand[0] ? si.cpu_brand : si.cpu_vendor);
+        term_println_c(b, 0);
+        p = 0; b[0] = 0;
+        a_append(b, &p, sizeof(b), "  Cores: "); p += a_fmt_u64(b + p, sizeof(b) - p, si.cpu_count);
+        a_append(b, &p, sizeof(b), "  RAM: "); p += a_fmt_u64(b + p, sizeof(b) - p, si.total_mem_bytes / (1024 * 1024));
+        a_append(b, &p, sizeof(b), " MiB");
+        term_println_c(b, 0);
+    } else if (u_strcmp(cmd, "uptime") == 0) {
+        u64 s = (sys_get_time_ns() - g_shm->boot_ns) / 1000000000ULL;
+        char b[48]; usize p = 0; a_append(b, &p, sizeof(b), "  up "); p += a_fmt_u64(b + p, sizeof(b) - p, s); a_append(b, &p, sizeof(b), " s");
+        term_println_c(b, 0);
+    } else if (u_strcmp(cmd, "mem") == 0) {
+        OliveSysInfo si; a_memset(&si, 0, sizeof(si)); sys_sysinfo(APP_CAP_SYSINFO, &si);
+        u64 tot = si.total_mem_bytes / (1024 * 1024), fre = si.free_mem_bytes / (1024 * 1024);
+        char b[80]; usize p = 0;
+        a_append(b, &p, sizeof(b), "  used "); p += a_fmt_u64(b + p, sizeof(b) - p, tot - fre);
+        a_append(b, &p, sizeof(b), " / free "); p += a_fmt_u64(b + p, sizeof(b) - p, fre);
+        a_append(b, &p, sizeof(b), " / total "); p += a_fmt_u64(b + p, sizeof(b) - p, tot);
+        a_append(b, &p, sizeof(b), " MiB");
+        term_println_c(b, 0);
+    } else if (u_strcmp(cmd, "cpus") == 0) print_diag(OLIVE_DIAG_CPUS, "CPU Cores:");
+    else if (u_strcmp(cmd, "lspci") == 0) print_diag(OLIVE_DIAG_PCI, "PCIe Devices:");
+    else if (u_strcmp(cmd, "lsusb") == 0 || u_strcmp(cmd, "usb") == 0) print_diag(OLIVE_DIAG_USB, "USB xHCI:");
+    else if (u_strcmp(cmd, "input") == 0) print_diag(OLIVE_DIAG_INPUT, "Input & Touchpad:");
+    else if (u_strcmp(cmd, "ps") == 0) print_diag(OLIVE_DIAG_PROCS, "Threads:");
+    else if (u_strcmp(cmd, "caps") == 0) print_diag(OLIVE_DIAG_CAPS, "Capabilities (isolated app-terminal):");
+    else if (u_strcmp(cmd, "klog") == 0) { g_mirror_serial = false; print_diag(OLIVE_DIAG_KLOG, "Kernel Log:"); g_mirror_serial = true; }
+    else if (starts_with(cmd, "echo")) term_println_c(skip_ws(cmd + 4), 0);
+    else if (u_strcmp(cmd, "ls") == 0) cmd_ls();
+    else if (starts_with(cmd, "cat")) cmd_cat(skip_ws(cmd + 3));
+    else if (starts_with(cmd, "write")) cmd_write(skip_ws(cmd + 5));
+    else if (starts_with(cmd, "rm")) cmd_rm(skip_ws(cmd + 2));
+    else if (u_strcmp(cmd, "ipcbench") == 0) cmd_ipcbench();
+    else if (u_strcmp(cmd, "fputest") == 0) cmd_fputest();
+    else if (u_strcmp(cmd, "net") == 0) cmd_net();
+    else if (starts_with(cmd, "wifi")) cmd_wifi(cmd + 4);
+    else if (starts_with(cmd, "ping")) cmd_ping(skip_ws(cmd + 4));
+    else if (starts_with(cmd, "nslookup")) cmd_nslookup(skip_ws(cmd + 8));
+    else if (starts_with(cmd, "curl")) cmd_curl(skip_ws(cmd + 4));
+    else if (starts_with(cmd, "open")) {
+        int id = find_app_id(skip_ws(cmd + 4));
+        if (id >= 0) app_open_app((AppId)id, NULL);
+        else term_println_c("  unknown app (type 'apps')", 4);
+    } else if (starts_with(cmd, "kill")) {
+        int id = find_app_id(skip_ws(cmd + 4));
+        if (id >= 0) app_send_action(ACT_KILL_APP, id, NULL);
+        else term_println_c("  usage: kill <app>", 4);
+    } else if (starts_with(cmd, "crash")) {
+        const char *m = skip_ws(cmd + 5);
+        if (u_strcmp(m, "div0") == 0) { volatile u64 a = 1, b = 0; volatile u64 c = a / b; (void)c; }
+        else if (u_strcmp(m, "ud") == 0) { __asm__ volatile("ud2"); }
+        else { volatile u64 *bad = (volatile u64 *)0; *bad = 0xDEADULL; }
+    } else if (starts_with(cmd, "theme")) {
+        const char *a = skip_ws(cmd + 5);
+        if (a[0] >= '0' && a[0] <= '3') app_send_action(ACT_SET_THEME, a[0] - '0', NULL);
+        else term_println_c("  0=Olive Grove  1=Midnight Aurora  2=Desert Dusk  3=Ivory Terrace", 3);
+    } else if (starts_with(cmd, "wallpaper")) {
+        const char *a = skip_ws(cmd + 9);
+        if (a[0] >= '0' && a[0] <= '8') app_send_action(ACT_SET_WALLPAPER, a[0] - '0', NULL);
+        else term_println_c("  usage: wallpaper <0..8>", 4);
+    } else if (u_strcmp(cmd, "bootsplash") == 0) {
+        app_send_action(ACT_REPLAY_SPLASH, 0, NULL);
+    } else if (u_strcmp(cmd, "fps") == 0) {
+        char line[96]; usize lp = 0;
+        a_append(line, &lp, sizeof(line), "  Display: "); lp += a_fmt_u64(line + lp, sizeof(line) - lp, g_shm->wm_fps);
+        a_append(line, &lp, sizeof(line), " fps  frame="); lp += a_fmt_u64(line + lp, sizeof(line) - lp, g_shm->wm_frame_us / 1000U);
+        a_append(line, &lp, sizeof(line), "ms  dirty="); lp += a_fmt_u64(line + lp, sizeof(line) - lp, g_shm->wm_dirty_pct);
+        a_append(line, &lp, sizeof(line), "%");
+        term_println_c(line, 3);
+    } else if (u_strcmp(cmd, "reboot") == 0) {
+        term_println_c("Rebooting...", 4);
+        app_send_action(ACT_REBOOT, 0, NULL);
+    } else if (u_strcmp(cmd, "shutdown") == 0) {
+        term_println_c("Shutting down...", 4);
+        app_send_action(ACT_POWEROFF, 0, NULL);
+    } else {
+        term_println_c("  unknown command (type 'help')", 5);
+    }
+}
+
+static void term_init(void) {
+    g_line_count = 0;
+    g_scroll = 0;
+    g_in_len = 0;
+    g_input[0] = 0;
+    push_line("Olive Desktop Terminal  //  Isolated Ring 3 Process", 1);
+    push_line("Own CR3 + CapTable + Crash Shield  |  IPC -> desktop -> ramfs/netd", 2);
+    push_line("Type 'help', 'apps', or 'open crashlab' (Alt+Space opens All Apps).", 3);
+    push_line("", 0);
+    app_set_tick(500);
+}
+
+static u32 tag_col(u8 t) {
+    switch (t) {
+    case 1: return g_th->accent;
+    case 2: return g_th->text_muted;
+    case 3: return g_th->info;
+    case 4: return g_th->warn;
+    case 5: return g_th->danger;
+    default: return g_th->text_primary;
+    }
+}
+
+static void term_draw(i32 w, i32 h) {
+    i32 foot_h = 24, body_h = h - foot_h;
+    agfx_fill_rect(0, 0, w, body_h, g_th->term_bg);
+    agfx_fill_rect(0, body_h, w, foot_h, g_th->card_bg);
+    agfx_hline(0, body_h, w, g_th->border_subtle);
+
+    agfx_fill_circle(14, body_h + foot_h / 2, 3, g_th->ok);
+    char foot[96]; usize fp = 0;
+    a_append(foot, &fp, sizeof(foot), "PID ");
+    fp += a_fmt_u64(foot + fp, sizeof(foot) - fp, g_shm->app_pid);
+    a_append(foot, &fp, sizeof(foot), "  -  isolated  -  ramfs: ");
+    a_append(foot, &fp, sizeof(foot), g_shm->has_ramfs ? "ok" : "off");
+    agfx_draw_text(&g_font_ui12, 24, body_h + 5, foot, g_th->text_secondary);
+
+    i32 lh = 17;
+    i32 vis = (body_h - 32) / lh;
+    if (vis < 1) vis = 1;
+    i32 end = (i32)g_line_count - g_scroll;
+    if (end < 0) end = 0;
+    i32 start = end - vis;
+    if (start < 0) start = 0;
+
+    i32 y = 10;
+    for (i32 i = start; i < end; i++) {
+        agfx_draw_text(&g_font_mono13, 14, y, g_lines[i].text, tag_col(g_lines[i].color));
+        y += lh;
+    }
+
+    /* Prompt line */
+    i32 py = body_h - 24;
+    i32 px = agfx_draw_text(&g_font_mono13, 14, py, "olive> ", g_th->accent);
+    px = agfx_draw_textn(&g_font_mono13, px, py, g_input, g_in_len, g_th->text_primary);
+    if (g_blink_on) agfx_fill_rect(px + 2, py + 1, 7, 15, g_th->accent);
+}
+
+static void term_key(u32 key, u32 mods) {
+    if ((mods & OLIVE_MOD_CTRL) && (key == 'l' || key == 'L')) { g_line_count = 0; g_scroll = 0; return; }
+    if (key == '\n' || key == '\r') {
+        g_input[g_in_len] = 0;
+        exec_cmd(g_input);
+        g_in_len = 0; g_input[0] = 0;
+    } else if (key == '\b' || key == 127) {
+        if (g_in_len > 0) g_input[--g_in_len] = 0;
+    } else if (key == OLIVE_KEY_UP && g_hist_cnt > 0) {
+        if (g_hist_pos < 0) g_hist_pos = g_hist_cnt - 1;
+        else if (g_hist_pos > 0) g_hist_pos--;
+        a_strcpy(g_input, g_hist[g_hist_pos], sizeof(g_input));
+        g_in_len = u_strlen(g_input);
+    } else if (key == OLIVE_KEY_DOWN && g_hist_cnt > 0) {
+        if (g_hist_pos >= 0 && g_hist_pos < g_hist_cnt - 1) {
+            g_hist_pos++;
+            a_strcpy(g_input, g_hist[g_hist_pos], sizeof(g_input));
+            g_in_len = u_strlen(g_input);
+        } else { g_hist_pos = -1; g_in_len = 0; g_input[0] = 0; }
+    } else if (key >= 0x20 && key < 0x7F && g_in_len + 1 < sizeof(g_input)) {
+        g_input[g_in_len++] = (char)key;
+        g_input[g_in_len] = 0;
+    }
+}
+
+static void term_scroll(i32 dy) {
+    g_scroll += dy;
+    if (g_scroll < 0) g_scroll = 0;
+    if (g_scroll > (i32)g_line_count) g_scroll = (i32)g_line_count;
+}
+
+static void term_tick(u64 now_ns) {
+    if (now_ns - g_last_blink >= 500000000ULL) {
+        g_last_blink = now_ns;
+        g_blink_on = !g_blink_on;
+        app_request_redraw();
+    }
+}
+
+static const AppCallbacks g_cb = {
+    .init = term_init,
+    .draw = term_draw,
+    .on_key = term_key,
+    .on_scroll = term_scroll,
+    .on_tick = term_tick,
+};
+const AppCallbacks *app_terminal_cb(void) { return &g_cb; }

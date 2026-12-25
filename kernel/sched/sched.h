@@ -18,6 +18,8 @@ void    sched_on_tick(void);
 void    sched_after_switch(void);
 i64     sched_join_thread(Thread *target);
 void    sched_reap_thread(Thread *target);
+void    sched_kill_process_others(Process *p, i64 exit_code);
+bool    sched_process_has_live_threads(Process *p, Thread *exclude);
 void    sched_set_zombie_and_exit(i64 code) NORETURN;
 u32     sched_thread_count(void);
 u32     sched_snapshot(char *buf, usize max_len);

@@ -79,12 +79,22 @@ static void free_pt_level(u64 table_phys, int level) {
                 free_pt_level(e & PTE_ADDR_MASK, level - 1);
             }
         }
+    } else {
+        for (u32 i = 0; i < 512; i++) {
+            u64 e = t[i];
+            if ((e & PTE_P) && (e & PTE_OWNED)) {
+                pmm_free_frame(e & PTE_ADDR_MASK);
+            }
+        }
     }
     pmm_free_frame(table_phys);
 }
 
 void vmm_destroy_user_pml4(u64 pml4_phys) {
     if (pml4_phys == 0 || pml4_phys == g_kernel_pml4) return;
+    if ((read_cr3() & PTE_ADDR_MASK) == pml4_phys) {
+        write_cr3(g_kernel_pml4);
+    }
     u64 *pml4 = get_table(pml4_phys);
     for (u32 i = 0; i < 256; i++) {
         u64 e = pml4[i];

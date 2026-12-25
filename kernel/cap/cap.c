@@ -28,10 +28,13 @@ void cap_table_init(CapTable *tbl) {
 
 void cap_table_destroy(CapTable *tbl) {
     for (u32 i = 0; i < CAP_TABLE_MAX; i++) {
-        if (tbl->slots[i].obj) {
-            cap_obj_unref(tbl->slots[i].obj);
-            tbl->slots[i].obj = NULL;
-            tbl->slots[i].rights = 0;
+        u64 flags = spin_lock_irqsave(&tbl->lock);
+        CapObject *obj = tbl->slots[i].obj;
+        tbl->slots[i].obj = NULL;
+        tbl->slots[i].rights = 0;
+        spin_unlock_irqrestore(&tbl->lock, flags);
+        if (obj) {
+            cap_obj_unref(obj);
         }
     }
 }

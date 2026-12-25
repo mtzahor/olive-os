@@ -39,6 +39,7 @@ typedef struct Thread {
     /* Scheduling / sleep / wait queues */
     u64 wake_time_ns;
     volatile i64 exit_code;
+    volatile bool kill_pending;
     struct Thread *all_next;
     struct Thread *ready_next;
     struct Thread *wait_next;

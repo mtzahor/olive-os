@@ -7,7 +7,7 @@ struct Thread;
 struct Process;
 
 /* Asynchronous bidirectional capability-passing Channel */
-#define CHAN_QUEUE_CAP 16
+#define CHAN_QUEUE_CAP 64
 
 typedef struct {
     u64 tag;
@@ -33,6 +33,7 @@ typedef struct ChannelObj {
 i64 channel_create_pair(ChannelObj **out_a, ChannelObj **out_b);
 i64 channel_send(ChannelObj *src, struct Process *sender, const OliveMsg *msg);
 i64 channel_recv(ChannelObj *dst, struct Process *receiver, OliveMsg *out);
+i64 channel_try_recv(ChannelObj *dst, struct Process *receiver, OliveMsg *out);
 
 /* Lightweight 64-bit signal Notification */
 typedef struct {

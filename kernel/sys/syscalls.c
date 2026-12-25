@@ -53,6 +53,8 @@ static u64 g_netd_mod_phys = 0;
 static u64 g_netd_mod_size = 0;
 static u64 g_wp_mod_phys = 0;
 static u64 g_wp_mod_size = 0;
+static u64 g_apps_mod_phys = 0;
+static u64 g_apps_mod_size = 0;
 
 void syscalls_set_fb_info(const OliveFramebuffer *fb) {
     if (fb) g_fb_snapshot = *fb;
@@ -81,6 +83,11 @@ void syscalls_set_netd_module(u64 phys, u64 size) {
 void syscalls_set_wallpaper_module(u64 phys, u64 size) {
     g_wp_mod_phys = phys;
     g_wp_mod_size = size;
+}
+
+void syscalls_set_apps_module(u64 phys, u64 size) {
+    g_apps_mod_phys = phys;
+    g_apps_mod_size = size;
 }
 
 static u64 g_rng_state = 0x9E3779B97F4A7C15ULL;
@@ -170,14 +177,20 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
     case SYS_YIELD:
         sched_yield();
+        if (cur->kill_pending) thread_exit_current(cur->exit_code);
         return OLIVE_OK;
 
     case SYS_SLEEP_MS:
         if (a0 > 60000) a0 = 60000;
         sched_sleep_ms(a0);
+        if (cur->kill_pending) thread_exit_current(cur->exit_code);
         return OLIVE_OK;
 
     case SYS_EXIT:
+        if (!sched_process_has_live_threads(proc, cur)) {
+            proc->exit_code = (i64)a0;
+            cap_table_destroy(&proc->caps);
+        }
         thread_exit_current((i64)a0);
 
     case SYS_GET_TIME_NS:
@@ -265,8 +278,24 @@ i64 syscall_dispatch(SyscallFrame *f) {
         CapSlot s;
         i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_CHANNEL, RIGHT_RECV, &s);
         if (rc != OLIVE_OK) return rc;
+        cap_obj_ref(s.obj);
         OliveMsg msg;
         rc = channel_recv((ChannelObj *)s.obj, proc, &msg);
+        cap_obj_unref(s.obj);
+        if (cur->kill_pending) thread_exit_current(cur->exit_code);
+        if (rc != OLIVE_OK) return rc;
+        if (!copy_to_user(proc, a1, &msg, sizeof(msg))) return OLIVE_ERR_FAULT;
+        return OLIVE_OK;
+    }
+
+    case SYS_CHAN_TRY_RECV: {
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_CHANNEL, RIGHT_RECV, &s);
+        if (rc != OLIVE_OK) return rc;
+        cap_obj_ref(s.obj);
+        OliveMsg msg;
+        rc = channel_try_recv((ChannelObj *)s.obj, proc, &msg);
+        cap_obj_unref(s.obj);
         if (rc != OLIVE_OK) return rc;
         if (!copy_to_user(proc, a1, &msg, sizeof(msg))) return OLIVE_ERR_FAULT;
         return OLIVE_OK;
@@ -296,8 +325,11 @@ i64 syscall_dispatch(SyscallFrame *f) {
         CapSlot s;
         i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_NOTIFICATION, RIGHT_WAIT, &s);
         if (rc != OLIVE_OK) return rc;
+        cap_obj_ref(s.obj);
         u64 bits = 0;
         rc = notify_wait((NotifyObj *)s.obj, &bits);
+        cap_obj_unref(s.obj);
+        if (cur->kill_pending) thread_exit_current(cur->exit_code);
         if (rc != OLIVE_OK) return rc;
         if (!copy_to_user(proc, a1, &bits, sizeof(bits))) return OLIVE_ERR_FAULT;
         return OLIVE_OK;
@@ -321,7 +353,10 @@ i64 syscall_dispatch(SyscallFrame *f) {
         if (rc != OLIVE_OK) return rc;
         OliveIpcMsg req, resp;
         if (!copy_from_user(proc, &req, a1, sizeof(req))) return OLIVE_ERR_FAULT;
+        cap_obj_ref(s.obj);
         rc = endpoint_call((EndpointObj *)s.obj, &req, &resp);
+        cap_obj_unref(s.obj);
+        if (cur->kill_pending) thread_exit_current(cur->exit_code);
         if (rc != OLIVE_OK) return rc;
         if (!copy_to_user(proc, a2, &resp, sizeof(resp))) return OLIVE_ERR_FAULT;
         return OLIVE_OK;
@@ -332,7 +367,10 @@ i64 syscall_dispatch(SyscallFrame *f) {
         i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_ENDPOINT, RIGHT_RECV, &s);
         if (rc != OLIVE_OK) return rc;
         OliveIpcMsg req;
+        cap_obj_ref(s.obj);
         rc = endpoint_recv((EndpointObj *)s.obj, &req);
+        cap_obj_unref(s.obj);
+        if (cur->kill_pending) thread_exit_current(cur->exit_code);
         if (rc != OLIVE_OK) return rc;
         if (!copy_to_user(proc, a1, &req, sizeof(req))) return OLIVE_ERR_FAULT;
         return OLIVE_OK;
@@ -401,11 +439,46 @@ i64 syscall_dispatch(SyscallFrame *f) {
         CapSlot s;
         i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_THREAD, RIGHT_WAIT, &s);
         if (rc != OLIVE_OK) return rc;
-        return thread_join((Thread *)s.obj);
+        cap_obj_ref(s.obj);
+        rc = thread_join((Thread *)s.obj);
+        cap_obj_unref(s.obj);
+        if (cur->kill_pending) thread_exit_current(cur->exit_code);
+        return rc;
     }
 
     case SYS_THREAD_ID:
         return (i64)cur->tid;
+
+    case SYS_PROC_KILL: {
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_WRITE, &s);
+        if (rc != OLIVE_OK) return rc;
+        Process *target = (Process *)s.obj;
+        if (target == proc) {
+            process_kill(target, (i64)a1);
+            thread_exit_current((i64)a1);
+        }
+        process_kill(target, (i64)a1);
+        return OLIVE_OK;
+    }
+
+    case SYS_PROC_STATUS: {
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_READ, &s);
+        if (rc != OLIVE_OK) return rc;
+        Process *target = (Process *)s.obj;
+        OliveProcStatus pst = {
+            .pid = target->pid,
+            .alive = sched_process_has_live_threads(target, NULL) ? 1U : 0U,
+            .crashed = target->crashed ? 1U : 0U,
+            .fault_vec = target->fault_vec,
+            .exit_code = target->exit_code,
+            .fault_rip = target->fault_rip,
+            .fault_cr2 = target->fault_cr2,
+        };
+        if (!copy_to_user(proc, a1, &pst, sizeof(pst))) return OLIVE_ERR_FAULT;
+        return OLIVE_OK;
+    }
 
     case SYS_PROC_CREATE: {
         char name[32];
@@ -492,6 +565,7 @@ i64 syscall_dispatch(SyscallFrame *f) {
         else if (a1 == OLIVE_MOD_DESKTOP) { mod_phys = g_desktop_mod_phys; mod_size = g_desktop_mod_size; }
         else if (a1 == OLIVE_MOD_NETD) { mod_phys = g_netd_mod_phys; mod_size = g_netd_mod_size; }
         else if (a1 == OLIVE_MOD_WALLPAPERS) { mod_phys = g_wp_mod_phys; mod_size = g_wp_mod_size; }
+        else if (a1 == OLIVE_MOD_APPS) { mod_phys = g_apps_mod_phys; mod_size = g_apps_mod_size; }
         else return OLIVE_ERR_NOTFOUND;
         if (mod_phys == 0) return OLIVE_ERR_NOTFOUND;
         if (!copy_to_user(proc, a2, &mod_size, sizeof(mod_size))) {
@@ -510,6 +584,7 @@ i64 syscall_dispatch(SyscallFrame *f) {
         else if (a1 == OLIVE_MOD_DESKTOP) { mod_phys = g_desktop_mod_phys; mod_size = g_desktop_mod_size; }
         else if (a1 == OLIVE_MOD_NETD) { mod_phys = g_netd_mod_phys; mod_size = g_netd_mod_size; }
         else if (a1 == OLIVE_MOD_WALLPAPERS) { mod_phys = g_wp_mod_phys; mod_size = g_wp_mod_size; }
+        else if (a1 == OLIVE_MOD_APPS) { mod_phys = g_apps_mod_phys; mod_size = g_apps_mod_size; }
         else return OLIVE_ERR_NOTFOUND;
         if (mod_phys == 0) return OLIVE_ERR_NOTFOUND;
         if (a3 < mod_size) return OLIVE_ERR_NOMEM;

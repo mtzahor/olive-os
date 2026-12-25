@@ -9,6 +9,7 @@
 #define PTE_PCD   (1ULL << 4)
 #define PTE_PS    (1ULL << 7)
 #define PTE_PAT4K (1ULL << 7)
+#define PTE_OWNED (1ULL << 9) /* OS-available bit: frame owned privately by process */
 #define PTE_NX    (1ULL << 63)
 
 #define PTE_ADDR_MASK 0x000FFFFFFFFFF000ULL

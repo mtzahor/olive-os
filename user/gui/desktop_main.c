@@ -15,7 +15,6 @@ int main(void) {
     sys_sysinfo(INIT_CAP_SYSINFO, &g_sysinfo);
     g_boot_ns = sys_get_time_ns();
 
-    /* Probe whether PID 2 ramfs and PID 3 netd channel handles are present */
     OliveCapStat st;
     if (sys_cap_stat(INIT_CAP_RAMFS, &st) == OLIVE_OK && st.type == CAP_CHANNEL) {
         g_has_ramfs = true;
@@ -33,7 +32,7 @@ int main(void) {
 
     usize buf_bytes = (usize)fb.width * (usize)fb.height * sizeof(u32);
     i64 bb_vmo = sys_vmo_create(buf_bytes);
-    i64 wp_vmo = sys_vmo_create(buf_bytes * 3); /* g_wallpaper + g_wp_prev + g_wallblur */
+    i64 wp_vmo = sys_vmo_create(buf_bytes * 3);
     bool has_extra = true;
     if (wp_vmo <= 0) {
         has_extra = false;
@@ -55,21 +54,19 @@ int main(void) {
     u32 *wp_prev  = has_extra ? (wp_cur + px_count) : NULL;
     u32 *wp_blur  = has_extra ? (wp_cur + px_count * 2) : NULL;
 
-    /* Load OLVW wallpaper archive (if present) */
     wp_init();
-
-    /* Take ownership of the GOP framebuffer (cleanly exits kernel splash) */
     sys_fb_set_gui(INIT_CAP_SYSINFO, true);
 
     gfx_init((u32 *)bb_va, wp_cur, wp_prev, wp_blur, (volatile u32 *)fb.virt_base,
              fb.width, fb.height, fb.pixels_per_scanline, fb.format);
     wm_init();
 
-    /* Play Ring 3 anti-aliased Growing Olive Tree finale crossfading to wallpaper */
     if (wp_prev) {
         bootsplash_play(false);
     }
 
+    /* Wait for out-of-process Terminal to render its first frame */
+    host_wait_ready(APP_TERMINAL, 800);
     wm_request_redraw();
     wm_render();
 
@@ -79,16 +76,18 @@ int main(void) {
     u_print_u64(fb.height);
     u_print(", ramfs=");
     u_print(g_has_ramfs ? "yes" : "no");
-    u_print(")\n");
+    u_print(", multi-proc=15)\n");
 
     OliveInputEvent evs[32];
     for (;;) {
-        u64 wait_ms = wm_is_animating() ? 8 : 35;
+        u64 wait_ms = wm_is_animating() ? 8 : 16;
         i64 n = sys_input_poll(INIT_CAP_CONSOLE, evs, 32, wait_ms);
+        u64 now = sys_get_time_ns();
         for (i64 i = 0; i < n; i++) {
             wm_handle_event(&evs[i]);
         }
-        wm_tick(sys_get_time_ns());
+        host_poll_all(now);
+        wm_tick(now);
         wm_render();
     }
 }

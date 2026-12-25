@@ -1,0 +1,123 @@
+#pragma once
+
+#include <olive/types.h>
+#include <olive/input.h>
+#include <olive/net.h>
+#include <olive/syscall.h>
+#include <olive/wm_proto.h>
+#include <olive/ramfs.h>
+#include <olive/wp_pak.h>
+#include "../gui/themes_data.h"
+#include "../gui/fonts_aa.h"
+#include "../olive.h"
+
+typedef struct {
+    i32 x, y, w, h;
+} ARect;
+
+static inline bool apt_in(i32 px, i32 py, ARect r) {
+    return px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h;
+}
+
+typedef struct {
+    void (*init)(void);
+    void (*draw)(i32 w, i32 h);
+    void (*on_key)(u32 key, u32 mods);
+    void (*on_mouse)(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u32 btn_code, bool pressed);
+    void (*on_scroll)(i32 dy);
+    void (*on_tick)(u64 now_ns);
+    void (*on_open_file)(const char *name, const char *content, u32 len);
+    void (*on_theme)(ThemeId tid);
+} AppCallbacks;
+
+/* Global app runtime context */
+extern OliveAppShm *g_shm;
+extern u32 *g_px;
+extern i32  g_w;
+extern i32  g_h;
+extern i32  g_stride;
+extern ThemeId g_theme_id;
+extern const Theme *g_th;
+extern u32  g_want_tick_ms;
+
+/* Fast utilities */
+void  a_memset(void *dst, int v, usize n);
+void  a_memcpy(void *dst, const void *src, usize n);
+void  a_strcpy(char *dst, const char *src, usize cap);
+void  a_append(char *buf, usize *pos, usize cap, const char *s);
+usize a_fmt_u64(char *buf, usize cap, u64 val);
+usize a_fmt_i64(char *buf, usize cap, i64 val);
+usize a_fmt_hex(char *buf, usize cap, u64 val, int width);
+void  a_fmt_ipv4(u32 ip, char *buf, usize cap);
+float a_sqrtf(float x);
+float a_sinf(float x);
+float a_cosf(float x);
+i64   a_abs64(i64 x);
+u32   a_rand(void);
+
+/* Premultiplied ARGB graphics primitives */
+void agfx_set_clip(ARect r);
+void agfx_reset_clip(void);
+void agfx_clear(u32 argb);
+void agfx_fill_rect(i32 x, i32 y, i32 w, i32 h, u32 argb);
+void agfx_fill_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, u32 argb);
+void agfx_fill_rrect_vgrad(i32 x, i32 y, i32 w, i32 h, i32 r, u32 top_argb, u32 bot_argb);
+void agfx_stroke_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, u32 argb);
+void agfx_stroke_rrect_thick(i32 x, i32 y, i32 w, i32 h, i32 r, i32 thick, u32 argb);
+void agfx_fill_circle(i32 cx, i32 cy, i32 rad, u32 argb);
+void agfx_stroke_circle(i32 cx, i32 cy, i32 rad, u32 argb);
+void agfx_draw_line(i32 x0, i32 y0, i32 x1, i32 y1, u32 argb, i32 thick);
+void agfx_draw_line_aa(i32 x0, i32 y0, i32 x1, i32 y1, u32 argb);
+void agfx_hline(i32 x, i32 y, i32 w, u32 argb);
+void agfx_vline(i32 x, i32 y, i32 h, u32 argb);
+void agfx_blit_rgb565_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, const u16 *src, i32 sw, i32 sh);
+
+/* Typography */
+i32  agfx_text_w(const AaFont *f, const char *s);
+i32  agfx_text_wn(const AaFont *f, const char *s, usize len);
+i32  agfx_draw_text(const AaFont *f, i32 x, i32 y, const char *s, u32 argb);
+i32  agfx_draw_textn(const AaFont *f, i32 x, i32 y, const char *s, usize len, u32 argb);
+i32  agfx_draw_text_center(const AaFont *f, ARect r, const char *s, u32 argb);
+void agfx_draw_text_trunc(const AaFont *f, i32 x, i32 y, i32 max_w, const char *s, u32 argb);
+
+/* UI helpers */
+void aui_card(i32 x, i32 y, i32 w, i32 h);
+void aui_button(ARect r, const char *label, bool primary, bool hovered);
+
+/* Compositor IPC helpers */
+void app_commit(void);
+void app_commit_rect(i32 x, i32 y, i32 w, i32 h);
+void app_request_redraw(void);
+void app_set_tick(u32 interval_ms);
+void app_toast(const char *msg);
+void app_open_app(AppId id, const char *open_name);
+void app_send_action(u32 action, i32 val, const char *text);
+
+/* Synchronous RPC helpers brokered via compositor */
+i32  rpc_fs_list(char names[][24], u32 sizes[], i32 max_files);
+i64  rpc_fs_read(const char *name, char *out, usize cap);
+i64  rpc_fs_write(const char *name, const char *data, usize len);
+i64  rpc_fs_remove(const char *name);
+bool rpc_net_status(OliveNetStatus *out);
+bool rpc_net_ping(const char *host, u32 *out_ip, u32 *out_rtt_ms, char *err, usize err_cap);
+bool rpc_net_dns(const char *host, u32 *out_ip);
+bool rpc_net_dhcp(OliveNetStatus *out, char *err, usize err_cap);
+bool rpc_net_fetch_vmo(const char *url, u32 vmo_cap, OliveHttpResp *resp_va);
+i64  rpc_wifi_ctl(OliveWifiCtl *ctl);
+
+/* App callback accessors */
+const AppCallbacks *app_terminal_cb(void);
+const AppCallbacks *app_monitor_cb(void);
+const AppCallbacks *app_files_cb(void);
+const AppCallbacks *app_notes_cb(void);
+const AppCallbacks *app_calc_cb(void);
+const AppCallbacks *app_browser_cb(void);
+const AppCallbacks *app_appearance_cb(void);
+const AppCallbacks *app_clock_cb(void);
+const AppCallbacks *app_paint_cb(void);
+const AppCallbacks *app_calendar_cb(void);
+const AppCallbacks *app_converter_cb(void);
+const AppCallbacks *app_2048_cb(void);
+const AppCallbacks *app_mines_cb(void);
+const AppCallbacks *app_snake_cb(void);
+const AppCallbacks *app_crashlab_cb(void);

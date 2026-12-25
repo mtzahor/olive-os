@@ -4,7 +4,7 @@
 #include <olive/syscall.h>
 #include "sync/spinlock.h"
 
-#define CAP_TABLE_MAX 128
+#define CAP_TABLE_MAX 256
 
 typedef struct CapObject CapObject;
 struct CapObject {

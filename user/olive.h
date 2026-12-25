@@ -84,6 +84,9 @@ static inline i64 sys_chan_send(u32 cap, const OliveMsg *msg) {
 static inline i64 sys_chan_recv(u32 cap, OliveMsg *out) {
     return syscall4(SYS_CHAN_RECV, cap, (u64)out, 0, 0);
 }
+static inline i64 sys_chan_try_recv(u32 cap, OliveMsg *out) {
+    return syscall4(SYS_CHAN_TRY_RECV, cap, (u64)out, 0, 0);
+}
 static inline i64 sys_notify_create(void) { return syscall4(SYS_NOTIFY_CREATE, 0, 0, 0, 0); }
 static inline i64 sys_notify_signal(u32 cap, u64 bits) {
     return syscall4(SYS_NOTIFY_SIGNAL, cap, bits, 0, 0);
@@ -114,6 +117,12 @@ static inline i64 sys_thread_create(void (*entry)(u64), u64 stack_top, u64 arg, 
 static inline i64 sys_thread_join(u32 cap) { return syscall4(SYS_THREAD_JOIN, cap, 0, 0, 0); }
 static inline i64 sys_thread_id(void) { return syscall4(SYS_THREAD_ID, 0, 0, 0, 0); }
 
+static inline i64 sys_proc_kill(u32 proc_cap, i64 exit_code) {
+    return syscall4(SYS_PROC_KILL, proc_cap, (u64)exit_code, 0, 0);
+}
+static inline i64 sys_proc_status(u32 proc_cap, OliveProcStatus *out) {
+    return syscall4(SYS_PROC_STATUS, proc_cap, (u64)out, 0, 0);
+}
 static inline i64 sys_proc_create(const char *name, u32 *proc_cap_out) {
     return syscall4(SYS_PROC_CREATE, (u64)name, (u64)proc_cap_out, 0, 0);
 }

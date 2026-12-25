@@ -495,6 +495,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
         puts16(u" bytes)\r\n");
     }
 
+    u64 apps_file_size = 0;
+    u8 *apps_file = (u8 *)try_load_file_to_pages(root, u"\\EFI\\OLIVE\\APPS.ELF", &apps_file_size);
+    if (apps_file && apps_file_size > 0) {
+        puts16(u"[OLIVE BOOT] Loaded APPS.ELF   (");
+        put_dec(apps_file_size);
+        puts16(u" bytes)\r\n");
+    }
+
     root->Close(root);
 
     /* Allocate BootInfo and compact memory map buffer before ExitBootServices */
@@ -647,6 +655,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
     bi->rtw_fw_size = rtw_fw_size;
     bi->wallpaper_phys_base = (u64)wp_file;
     bi->wallpaper_size = wp_file_size;
+    bi->apps_phys_base = (u64)apps_file;
+    bi->apps_size = apps_file_size;
     bi->mmap_phys = mmap_out_phys;
     bi->mmap_count = out_count;
 

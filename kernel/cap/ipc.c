@@ -30,6 +30,18 @@ static Thread *waitq_pop(Thread **head) {
     return t;
 }
 
+static void waitq_remove(Thread **head, Thread *target) {
+    Thread **pp = head;
+    while (*pp) {
+        if (*pp == target) {
+            *pp = target->wait_next;
+            target->wait_next = NULL;
+            return;
+        }
+        pp = &(*pp)->wait_next;
+    }
+}
+
 /* ---- Channel ---- */
 static void channel_destroy(CapObject *obj) {
     u64 flags = spin_lock_irqsave(&g_chan_lock);
@@ -42,6 +54,12 @@ static void channel_destroy(CapObject *obj) {
             sched_wake(w);
         }
         c->peer = NULL;
+    }
+    {
+        Thread *w;
+        while ((w = waitq_pop(&c->waiters)) != NULL) {
+            sched_wake(w);
+        }
     }
     while (c->count > 0) {
         KernelMsg *m = &c->queue[c->head];
@@ -117,40 +135,64 @@ i64 channel_send(ChannelObj *src, Process *sender, const OliveMsg *msg) {
     return OLIVE_OK;
 }
 
+static i64 channel_pop_locked(ChannelObj *dst, Process *receiver, OliveMsg *out, u64 flags) {
+    KernelMsg *m = &dst->queue[dst->head];
+    KernelMsg local = *m;
+    for (u32 i = 0; i < m->cap_count; i++) m->caps[i] = NULL;
+    dst->head = (dst->head + 1) % CHAN_QUEUE_CAP;
+    dst->count--;
+    spin_unlock_irqrestore(&g_chan_lock, flags);
+
+    memset(out, 0, sizeof(*out));
+    out->tag = local.tag;
+    out->data_len = local.data_len;
+    out->cap_count = local.cap_count;
+    if (local.data_len > 0) memcpy(out->data, local.data, local.data_len);
+    for (u32 i = 0; i < local.cap_count; i++) {
+        u32 h = cap_table_insert(&receiver->caps, local.caps[i], local.cap_rights[i]);
+        if (h == 0) {
+            cap_obj_unref(local.caps[i]);
+            out->caps[i] = 0;
+        } else {
+            out->caps[i] = h;
+        }
+    }
+    return OLIVE_OK;
+}
+
+i64 channel_try_recv(ChannelObj *dst, Process *receiver, OliveMsg *out) {
+    u64 flags = spin_lock_irqsave(&g_chan_lock);
+    if (dst->count > 0) {
+        return channel_pop_locked(dst, receiver, out, flags);
+    }
+    bool closed = dst->peer_closed;
+    spin_unlock_irqrestore(&g_chan_lock, flags);
+    return closed ? OLIVE_ERR_CLOSED : OLIVE_ERR_AGAIN;
+}
+
 i64 channel_recv(ChannelObj *dst, Process *receiver, OliveMsg *out) {
     for (;;) {
         u64 flags = spin_lock_irqsave(&g_chan_lock);
         if (dst->count > 0) {
-            KernelMsg *m = &dst->queue[dst->head];
-            KernelMsg local = *m;
-            for (u32 i = 0; i < m->cap_count; i++) m->caps[i] = NULL;
-            dst->head = (dst->head + 1) % CHAN_QUEUE_CAP;
-            dst->count--;
+            return channel_pop_locked(dst, receiver, out, flags);
+        }
+        Thread *cur = sched_current();
+        if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
             spin_unlock_irqrestore(&g_chan_lock, flags);
-
-            memset(out, 0, sizeof(*out));
-            out->tag = local.tag;
-            out->data_len = local.data_len;
-            out->cap_count = local.cap_count;
-            if (local.data_len > 0) memcpy(out->data, local.data, local.data_len);
-            for (u32 i = 0; i < local.cap_count; i++) {
-                u32 h = cap_table_insert(&receiver->caps, local.caps[i], local.cap_rights[i]);
-                if (h == 0) {
-                    cap_obj_unref(local.caps[i]);
-                    out->caps[i] = 0;
-                } else {
-                    out->caps[i] = h;
-                }
-            }
-            return OLIVE_OK;
+            return OLIVE_ERR_CLOSED;
         }
         if (dst->peer_closed) {
             spin_unlock_irqrestore(&g_chan_lock, flags);
             return OLIVE_ERR_CLOSED;
         }
-        Thread *cur = sched_current();
         waitq_push(&dst->waiters, cur);
         sched_block_release(&g_chan_lock);
+        if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
+            spin_lock(&g_chan_lock);
+            waitq_remove(&dst->waiters, cur);
+            spin_unlock_irqrestore(&g_chan_lock, flags);
+            return OLIVE_ERR_CLOSED;
+        }
         irq_restore(flags);
     }
 }
@@ -186,8 +228,18 @@ i64 notify_wait(NotifyObj *n, u64 *bits_out) {
             return OLIVE_OK;
         }
         Thread *cur = sched_current();
+        if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
+            spin_unlock_irqrestore(&n->lock, flags);
+            return OLIVE_ERR_CLOSED;
+        }
         waitq_push(&n->waiters, cur);
         sched_block_release(&n->lock);
+        if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
+            spin_lock(&n->lock);
+            waitq_remove(&n->waiters, cur);
+            spin_unlock_irqrestore(&n->lock, flags);
+            return OLIVE_ERR_CLOSED;
+        }
         irq_restore(flags);
     }
 }
@@ -232,8 +284,18 @@ i64 endpoint_recv(EndpointObj *ep, OliveIpcMsg *out) {
             return OLIVE_OK;
         }
         Thread *cur = sched_current();
+        if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
+            spin_unlock_irqrestore(&ep->lock, flags);
+            return OLIVE_ERR_CLOSED;
+        }
         waitq_push(&ep->servers, cur);
         sched_block_release(&ep->lock);
+        if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
+            spin_lock(&ep->lock);
+            waitq_remove(&ep->servers, cur);
+            spin_unlock_irqrestore(&ep->lock, flags);
+            return OLIVE_ERR_CLOSED;
+        }
         irq_restore(flags);
     }
 }

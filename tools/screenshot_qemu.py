@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture headless QEMU+OVMF screenshots of the Olive OS boot splash and GUI."""
+"""Capture headless QEMU+OVMF screenshots showcasing Olive OS multi-process apps."""
 
 from __future__ import annotations
 
@@ -74,13 +74,13 @@ def main() -> int:
 
     def shot(filename: str) -> None:
         path = os.path.join(out_abs, filename)
-        mon_cmd(f"screendump {path} -f png", wait=1.2)
+        mon_cmd(f"screendump {path} -f png", wait=1.3)
         print(f"[SHOT] {path}", flush=True)
 
-    def sendkey(key: str, wait: float = 0.8) -> None:
+    def sendkey(key: str, wait: float = 0.9) -> None:
         mon_cmd(f"sendkey {key}", wait=wait)
 
-    def type_cmd(line: str, wait: float = 1.6) -> None:
+    def type_cmd(line: str, wait: float = 1.2) -> None:
         assert p.stdin is not None
         p.stdin.write((line + "\n").encode("ascii"))
         p.stdin.flush()
@@ -95,54 +95,83 @@ def main() -> int:
         return marker in full
 
     try:
-        # 1. Capture Ring 3 Growing Olive Tree mid-growth
-        if not wait_marker("[DESKTOP] Boot splash start", 60.0):
-            print("[SHOT ERROR] Timed out waiting for boot splash start:\n" + full[-1200:], file=sys.stderr)
-            return 1
-        pump(0.75)
-        shot("00a_boot_grow.png")
-
-        # 2. Capture full bloom olive tree (replay cleanly or catch bloom)
         if not wait_marker("[DESKTOP] Olive GUI online", 60.0):
             print("[SHOT ERROR] Timed out waiting for desktop:\n" + full[-1200:], file=sys.stderr)
             return 1
-        pump(1.4)
-        shot("01_desktop_olive.png")
+        pump(1.2)
 
-        # Trigger bootsplash replay and catch full bloom
-        assert p.stdin is not None
-        p.stdin.write(b"bootsplash\n")
-        p.stdin.flush()
-        pump(1.55)
-        shot("00b_boot_bloom.png")
-        pump(2.0)
+        # 1. Desktop with out-of-process Terminal showing ps & isolated PIDs
+        type_cmd("ps", wait=1.0)
+        type_cmd("caps", wait=1.0)
+        shot("01_desktop_multiproc.png")
 
-        # 3. Showcase Moonlit Sanctuary olive tree unobstructed before opening Appearance Studio
-        type_cmd("wallpaper 1", wait=1.8)
-        shot("03_olive_moonlit.png")
+        # 2. Frosted App Launcher overlay (Alt+Space) showing all 15 apps
+        sendkey("alt-spc", wait=1.2)
+        shot("02_launcher_15apps.png")
+        sendkey("esc", wait=0.7)
 
-        # 4. Open Appearance Studio (Alt+7) showing all 9 live thumbnails
-        type_cmd("wallpaper 0", wait=1.6)
-        sendkey("alt-7", wait=1.8)
-        shot("02_appearance_studio.png")
+        # 3. Clock + Paint Studio in separate processes (side-by-side)
+        type_cmd("open clock", wait=1.1)
+        sendkey("alt-1", wait=0.5)
+        type_cmd("open paint", wait=1.2)
+        sendkey("alt-8", wait=0.6)
+        sendkey("alt-9", wait=0.7)
+        shot("03_clock_paint.png")
 
-        # 5. Midnight Aurora theme + Nordic Fjord Aurora + Browser & Monitor
-        sendkey("alt-t", wait=2.2)
-        sendkey("alt-6", wait=1.4)
-        sendkey("alt-2", wait=1.2)
-        shot("04_theme_aurora.png")
+        # 4. Calendar + Converter + Calculator (clean side-by-side trio!)
+        sendkey("alt-1", wait=0.5)
+        type_cmd("kill clock", wait=0.6)
+        type_cmd("kill paint", wait=0.6)
+        type_cmd("open calendar", wait=1.0)
+        sendkey("alt-1", wait=0.5)
+        type_cmd("open converter", wait=1.0)
+        sendkey("alt-1", wait=0.5)
+        type_cmd("open calc", wait=1.0)
+        sendkey("alt-tab", wait=0.4)
+        sendkey("alt-tab", wait=0.4)
+        shot("04_calendar_converter.png")
 
-        # 6. Desert Dusk theme + Terracotta Dunes + Files & Calculator
-        sendkey("alt-t", wait=2.2)
-        sendkey("alt-3", wait=1.2)
-        sendkey("alt-5", wait=1.2)
-        shot("05_theme_dusk.png")
+        # 5. Games Suite: 2048 + Minesweeper + Snake side-by-side!
+        sendkey("alt-1", wait=0.5)
+        type_cmd("kill calendar", wait=0.5)
+        type_cmd("kill converter", wait=0.5)
+        type_cmd("kill calc", wait=0.5)
+        type_cmd("open 2048", wait=1.0)
+        sendkey("alt-1", wait=0.5)
+        type_cmd("open mines", wait=1.0)
+        sendkey("alt-1", wait=0.5)
+        type_cmd("open snake", wait=1.1)
+        sendkey("alt-tab", wait=0.4)
+        sendkey("alt-tab", wait=0.4)
+        shot("05_games_suite.png")
 
-        # 7. Ivory Terrace light glass theme + Appearance Studio + Notes
-        sendkey("alt-t", wait=2.2)
-        sendkey("alt-4", wait=1.2)
-        sendkey("alt-7", wait=1.6)
-        shot("06_theme_ivory.png")
+        # 6. Crash Lab + System Monitor side-by-side
+        sendkey("alt-1", wait=0.5)
+        type_cmd("kill 2048", wait=0.5)
+        type_cmd("kill mines", wait=0.5)
+        type_cmd("kill snake", wait=0.5)
+        type_cmd("open monitor", wait=1.1)
+        sendkey("alt-1", wait=0.5)
+        type_cmd("open crashlab", wait=1.1)
+        shot("06_monitor_crashlab.png")
+
+        # 7. Real hardware #PF crash isolation & Crash Shield Recovery Card!
+        sendkey("alt-1", wait=0.5)
+        type_cmd("kill crashlab", wait=0.6)
+        type_cmd("crash", wait=1.4)
+        shot("07_crash_shield.png")
+
+        # 8. Midnight Aurora theme + Browser + Notes
+        sendkey("alt-t", wait=2.1)
+        sendkey("alt-6", wait=1.2)
+        sendkey("alt-4", wait=1.1)
+        shot("08_theme_aurora_browser.png")
+
+        # 9. Ivory Terrace light glass theme + Appearance Studio
+        sendkey("alt-t", wait=1.9)
+        sendkey("alt-t", wait=2.1)
+        sendkey("alt-7", wait=1.4)
+        shot("09_theme_ivory_appearance.png")
     finally:
         p.kill()
         p.wait()

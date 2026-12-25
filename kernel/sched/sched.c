@@ -207,6 +207,23 @@ void sched_on_tick(void) {
             }
         }
     }
+    Thread *cur = cpu->current;
+    if (cur->kill_pending && cur->state == THREAD_RUNNING) {
+        cur->state = THREAD_ZOMBIE;
+        Thread *w = cur->join_waiters;
+        cur->join_waiters = NULL;
+        while (w) {
+            Thread *next = w->wait_next;
+            w->wait_next = NULL;
+            if (w->state == THREAD_BLOCKED || w->state == THREAD_SLEEPING) {
+                enqueue_ready_locked(w);
+            }
+            w = next;
+        }
+        reschedule_locked(false);
+        irq_restore(flags);
+        return;
+    }
     reschedule_locked(true);
     irq_restore(flags);
 }
@@ -232,38 +249,77 @@ i64 sched_join_thread(Thread *target) {
     return code;
 }
 
+void sched_kill_process_others(Process *p, i64 exit_code) {
+    if (!p) return;
+    u64 flags = spin_lock_irqsave(&g_sched_lock);
+    CpuLocal *cpu = smp_current();
+    Thread *cur = cpu ? cpu->current : NULL;
+    for (Thread *t = g_all_head; t; t = t->all_next) {
+        if (t->proc != p || t == cur || t->state == THREAD_ZOMBIE) continue;
+        t->exit_code = exit_code;
+        t->kill_pending = true;
+        if (t->state == THREAD_BLOCKED || t->state == THREAD_SLEEPING) {
+            enqueue_ready_locked(t);
+        }
+    }
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+}
+
+bool sched_process_has_live_threads(Process *p, Thread *exclude) {
+    if (!p) return false;
+    u64 flags = spin_lock_irqsave(&g_sched_lock);
+    bool live = false;
+    for (Thread *t = g_all_head; t; t = t->all_next) {
+        if (t->proc == p && t != exclude && t->state != THREAD_ZOMBIE) {
+            live = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+    return live;
+}
+
 void sched_reap_thread(Thread *target) {
     if (!target) return;
-    u64 flags = spin_lock_irqsave(&g_sched_lock);
-    if (target->state != THREAD_ZOMBIE) {
-        spin_unlock_irqrestore(&g_sched_lock, flags);
-        return;
-    }
     /* Ensure no CPU is still actively executing on target's kernel stack */
-    u32 ncpus = smp_cpu_count();
-    for (u32 i = 0; i < ncpus; i++) {
-        CpuLocal *c = smp_cpu(i);
-        if (c && c->current == target) {
+    for (int spin = 0; spin < 200000; spin++) {
+        u64 flags = spin_lock_irqsave(&g_sched_lock);
+        if (target->state != THREAD_ZOMBIE) {
             spin_unlock_irqrestore(&g_sched_lock, flags);
             return;
         }
-    }
-    Thread **pp = &g_all_head;
-    bool removed = false;
-    while (*pp) {
-        if (*pp == target) {
-            *pp = target->all_next;
-            target->all_next = NULL;
-            removed = true;
-            break;
+        bool active = false;
+        u32 ncpus = smp_cpu_count();
+        for (u32 i = 0; i < ncpus; i++) {
+            CpuLocal *c = smp_cpu(i);
+            if (c && c->current == target) {
+                active = true;
+                break;
+            }
         }
-        pp = &(*pp)->all_next;
-    }
-    spin_unlock_irqrestore(&g_sched_lock, flags);
-    if (removed) {
-        if (target->proc) cap_obj_unref(&target->proc->header);
-        kfree(target->kstack_base);
-        kfree(target);
+        if (active) {
+            spin_unlock_irqrestore(&g_sched_lock, flags);
+            cpu_pause();
+            continue;
+        }
+        Thread **pp = &g_all_head;
+        bool removed = false;
+        while (*pp) {
+            if (*pp == target) {
+                *pp = target->all_next;
+                target->all_next = NULL;
+                removed = true;
+                break;
+            }
+            pp = &(*pp)->all_next;
+        }
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        if (removed) {
+            if (target->proc) cap_obj_unref(&target->proc->header);
+            kfree(target->kstack_base);
+            kfree(target);
+        }
+        return;
     }
 }
 
@@ -331,7 +387,9 @@ u32 sched_snapshot(char *buf, usize max_len) {
     u64 flags = spin_lock_irqsave(&g_sched_lock);
     usize pos = 0;
     for (Thread *t = g_all_head; t && pos + 64 < max_len; t = t->all_next) {
-        pos = append_str(buf, pos, max_len, "  tid=");
+        pos = append_str(buf, pos, max_len, "  pid=");
+        pos = append_u64(buf, pos, max_len, t->proc ? t->proc->pid : 0);
+        pos = append_str(buf, pos, max_len, " tid=");
         pos = append_u64(buf, pos, max_len, t->tid);
         pos = append_str(buf, pos, max_len, " [");
         pos = append_str(buf, pos, max_len, state_name(t->state));

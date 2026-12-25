@@ -6,100 +6,20 @@
 #include <olive/net.h>
 #include <olive/syscall.h>
 #include <olive/wp_pak.h>
+#include <olive/wm_proto.h>
+#include "themes_data.h"
 #include "fonts_aa.h"
-
-/* ARGB color helper (0xAARRGGBB) */
-#define ARGB(a, r, g, b) (((u32)(a) << 24) | ((u32)(r) << 16) | ((u32)(g) << 8) | ((u32)(b)))
-#define RGB(r, g, b)     ARGB(255, r, g, b)
 
 typedef struct {
     i32 x, y, w, h;
 } Rect;
 
-typedef struct {
-    const char *name;
-    bool is_light;
-    u8   default_wp;
-    /* Fallback procedural gradient colors */
-    u32 wp_base;
-    u32 wp_top;
-    u32 wp_glow1;
-    u32 wp_glow2;
-    u32 wp_glow3;
-    u32 wp_glow4;
-    /* Chrome & glass */
-    u32 menubar_bg;       /* semi-transparent */
-    u32 dock_bg;          /* semi-transparent */
-    u32 glass_tint;       /* ARGB tint over blurred wallpaper */
-    u32 glass_hi;         /* top specular rim/sheen */
-    u32 glass_border;     /* crisp hairline border */
-    u32 glass_shadow;     /* shadow base RGB (0x00RRGGBB) */
-    u32 border_light;     /* strong highlight edge */
-    u32 border_subtle;    /* hairline divider */
-    /* Windows & surfaces */
-    u32 win_bg;           /* opaque/high-alpha fallback surface */
-    u32 win_glass;        /* translucent tint blended over blurred wallpaper */
-    u32 win_border;       /* outer hairline */
-    u32 win_title_active;
-    u32 win_title_idle;
-    u32 title_top;
-    u32 sidebar_tint;     /* translucent inner sidebar tint */
-    u32 card_bg;
-    u32 card_bg_alt;
-    u32 term_bg;          /* ARGB terminal/code pane */
-    u32 surface_hover;    /* neutral hover overlay */
-    u32 track_bg;         /* slider/progress/pill track */
-    u32 pill_bg;          /* subtle neutral pill fill */
-    /* Typography */
-    u32 text_primary;
-    u32 text_secondary;
-    u32 text_muted;
-    /* Brand accent */
-    u32 accent;
-    u32 accent_soft;      /* translucent tint */
-    u32 accent_hover;
-    u32 accent_text;      /* text drawn on accent bg */
-    u32 sel_bg;           /* menu/list active selection fill */
-    /* Semantic */
-    u32 danger;
-    u32 warn;
-    u32 ok;
-    u32 info;
-} Theme;
-
-typedef enum {
-    THEME_OBSIDIAN = 0, /* Olive Grove (dark botanical) */
-    THEME_SLATE    = 1, /* Midnight Aurora (cool dark) */
-    THEME_AMBER    = 2, /* Desert Dusk (warm dark) */
-    THEME_IVORY    = 3, /* Ivory Terrace (light glass) */
-    THEME_COUNT    = 4,
-} ThemeId;
-
-typedef enum {
-    APP_TERMINAL   = 0,
-    APP_MONITOR    = 1,
-    APP_FILES      = 2,
-    APP_NOTES      = 3,
-    APP_CALC       = 4,
-    APP_BROWSER    = 5,
-    APP_APPEARANCE = 6,
-    APP_COUNT      = 7,
-} AppId;
-
 typedef struct Window Window;
-
-typedef struct {
-    void (*draw)(Window *win, i32 cx, i32 cy, i32 cw, i32 ch);
-    void (*on_key)(Window *win, u32 key, u32 mods);
-    void (*on_mouse)(Window *win, i32 lx, i32 ly, i32 dx, i32 dy, u32 buttons, u32 evt_type, u32 btn_code, bool pressed);
-    void (*on_scroll)(Window *win, i32 dy);
-    void (*on_tick)(Window *win, u64 now_ns);
-} AppVTable;
 
 struct Window {
     AppId id;
     const char *title;
-    const char *subtitle;
+    char subtitle[24];
     Rect rect;
     Rect target_rect;
     Rect restore_rect;
@@ -108,7 +28,6 @@ struct Window {
     bool maximized;
     bool animating_rect;
     float open_anim;  /* 0..1 smooth pop-in / scale */
-    float open_vel;
     i32  min_w;
     i32  min_h;
     i32  z_order;
@@ -118,7 +37,15 @@ struct Window {
     i32  resize_sw, resize_sh;
     i32  resize_mx, resize_my;
     u8   hover_ctrl; /* 0=none, 1=close, 2=min, 3=max */
-    const AppVTable *vt;
+
+    /* Crash Shield isolation state */
+    bool crashed;
+    u32  crash_pid;
+    u32  crash_vec;
+    i64  crash_exit;
+    u64  crash_rip;
+    u64  crash_cr2;
+    u8   hover_crash_btn; /* 0=none, 1=restart, 2=close */
 };
 
 /* Global graphics surface */
@@ -132,11 +59,10 @@ extern u32  g_fb_stride;
 extern u32  g_fb_format; /* OLIVE_FB_BGRX / OLIVE_FB_RGBX */
 extern volatile u32 *g_fb_hw;
 
-extern const Theme g_themes[THEME_COUNT];
 extern ThemeId g_theme_id;
 extern const Theme *g_th;
 
-/* String/utility helpers (freestanding, fast word/SSE2 copy) */
+/* String/utility helpers */
 void  g_memset(void *dst, int v, usize n);
 void  g_memcpy(void *dst, const void *src, usize n);
 void  g_strcpy_lim(char *dst, const char *src, usize cap);
@@ -163,6 +89,7 @@ void gfx_build_blur(void);
 void gfx_blit_wallpaper(Rect r);
 void gfx_blend_wallpapers(u32 *dst, const u32 *a, const u32 *b, u32 t256, usize count);
 void gfx_blit_rgb565_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, const u16 *src, i32 sw, i32 sh);
+void gfx_blit_premul_surface(i32 dx, i32 dy, i32 w, i32 h, const u32 *src, i32 src_stride);
 void gfx_present(Rect dirty);
 
 void gfx_blend_px(i32 x, i32 y, u32 col, u8 alpha);
@@ -180,7 +107,6 @@ void gfx_draw_frost_panel(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb);
 void gfx_draw_arc(i32 cx, i32 cy, i32 rad, i32 thick, float a0, float a1, u32 argb);
 void gfx_fill_polygon_aa(const float *px, const float *py, int n, i32 ox, i32 oy, u32 argb);
 void gfx_draw_chevron(i32 cx, i32 cy, i32 sz, int dir, u32 argb, i32 thick);
-void ui_card(i32 x, i32 y, i32 w, i32 h);
 void gfx_fill_circle(i32 cx, i32 cy, i32 rad, u32 argb);
 void gfx_stroke_circle(i32 cx, i32 cy, i32 rad, u32 argb);
 void gfx_draw_line(i32 x0, i32 y0, i32 x1, i32 y1, u32 argb, i32 thick);
@@ -200,6 +126,8 @@ void gfx_draw_text_trunc(const AaFont *f, i32 x, i32 y, i32 max_w, const char *s
 void gfx_draw_olive_logo(i32 cx, i32 cy, u32 accent, u32 berry);
 void gfx_draw_olive_logo_sz(i32 cx, i32 cy, i32 size, u32 accent);
 void gfx_draw_app_icon(AppId id, i32 x, i32 y, i32 size);
+void gfx_draw_launcher_icon(i32 x, i32 y, i32 size);
+void gfx_draw_shield_icon(i32 cx, i32 cy, i32 size, u32 col);
 void gfx_draw_dock_power_icon(i32 x, i32 y, i32 size);
 void gfx_draw_power_icon(i32 cx, i32 cy, u32 rgb);
 void gfx_draw_power_icon_sz(i32 cx, i32 cy, i32 size, u32 rgb);
@@ -231,6 +159,9 @@ void wm_set_wallpaper(int idx);
 int  wm_get_wallpaper(void);
 void wm_play_bootsplash(void);
 void wm_open_app(AppId id);
+void wm_open_app_with_arg(AppId id, const char *arg);
+void wm_close_app(AppId id);
+void wm_restart_app(AppId id);
 void wm_focus_app(AppId id);
 void wm_request_redraw(void);
 void wm_request_redraw_rect(Rect r);
@@ -244,43 +175,46 @@ void wm_get_perf_stats(WmPerfStats *out);
 void wm_show_toast(const char *msg);
 void wm_open_power_menu(bool open);
 void wm_open_theme_menu(bool open);
+void wm_toggle_launcher(void);
+void wm_set_subtitle(AppId id, const char *sub);
+void wm_on_app_crashed(AppId id, const OliveProcStatus *pst);
+Rect wm_get_window_rect(AppId id);
+bool wm_is_window_open(AppId id);
+bool wm_is_window_crashed(AppId id);
+u32  wm_get_fault_vec(AppId id);
+const OliveAppMeta *wm_app_meta(AppId id);
+AppId wm_focused_app(void);
+void wm_sync_app_summaries(OliveAppSummary out[APP_COUNT]);
 
-/* System info snapshot shared across Monitor, Menubar, Terminal */
+/* Out-of-process App Host (user/gui/app_host.c) */
+bool host_init(void);
+bool host_spawn(AppId id, i32 cw, i32 ch, const char *open_arg);
+void host_close(AppId id);
+void host_kill(AppId id, i64 code);
+bool host_is_running(AppId id);
+u32  host_get_pid(AppId id);
+const u32 *host_get_pixels(AppId id, u32 *out_w, u32 *out_h, u32 *out_stride);
+void host_send_key(AppId id, u32 key, u32 mods);
+void host_send_mouse(AppId id, i32 lx, i32 ly, i32 dx, i32 dy, u32 buttons,
+                     u32 evt_type, u32 btn_code, bool pressed);
+void host_send_scroll(AppId id, i32 dy);
+void host_send_resize(AppId id, i32 cw, i32 ch);
+void host_send_theme_all(ThemeId tid, int wp);
+void host_send_focus(AppId id, bool focused);
+void host_send_open_file(AppId id, const char *name, const char *content, usize len);
+void host_poll_all(u64 now_ns);
+bool host_wait_ready(AppId id, u32 timeout_ms);
+void host_broadcast_summaries(void);
+const char *wm_fault_name(u32 vec);
+
+/* Shared system state */
 extern OliveSysInfo g_sysinfo;
 extern bool g_has_ramfs;
 extern bool g_has_netd;
 extern OliveNetStatus g_net_status;
 extern u64  g_boot_ns;
 
-/* App init & vtables */
-void app_terminal_init(void);
-const AppVTable *app_terminal_vtable(void);
-void app_terminal_exec_serial(char c);
-void app_terminal_print(const char *s);
-
-void app_monitor_init(void);
-const AppVTable *app_monitor_vtable(void);
-void app_monitor_set_tab(int tab);
-
-void app_files_init(void);
-const AppVTable *app_files_vtable(void);
-void app_files_refresh(void);
-
-void app_notes_init(void);
-const AppVTable *app_notes_vtable(void);
-void app_notes_open_file(const char *name, const char *content, usize len);
-
-void app_calc_init(void);
-const AppVTable *app_calc_vtable(void);
-
-void app_browser_init(void);
-const AppVTable *app_browser_vtable(void);
-void app_browser_navigate(const char *url);
-
-void app_appearance_init(void);
-const AppVTable *app_appearance_vtable(void);
-
-/* Shared netd IPC helpers */
+/* Shared netd & RAMFS IPC helpers (implemented in app_host.c) */
 bool netd_get_status(OliveNetStatus *out);
 bool netd_dhcp_acquire(OliveNetStatus *out, char *err, usize err_cap);
 bool netd_ping_host(const char *host, u32 *out_ip, u32 *out_rtt_ms, char *err, usize err_cap);
@@ -288,7 +222,6 @@ bool netd_dns_lookup(const char *host, u32 *out_ip);
 bool netd_http_fetch_vmo(const char *url, u32 vmo_cap, OliveHttpResp *resp_va);
 void gui_fmt_ipv4(u32 ip, char *buf, usize cap);
 
-/* Shared RAMFS IPC helpers */
 i64 ramfs_list_names(char names[][24], u32 sizes[], i32 max_files);
 i64 ramfs_read_file(const char *name, char *out, usize cap);
 i64 ramfs_write_file(const char *name, const char *data, usize len);

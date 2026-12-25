@@ -35,6 +35,7 @@ INIT_OUT   := $(BUILD)/init.elf
 SHELL_OUT   := $(BUILD)/shell.elf
 RAMFS_OUT   := $(BUILD)/ramfs.elf
 DESKTOP_OUT := $(BUILD)/desktop.elf
+APPS_OUT    := $(BUILD)/apps.elf
 NETD_OUT    := $(BUILD)/netd.elf
 IMAGE_OUT   := $(BUILD)/olive-esp.img
 
@@ -152,18 +153,33 @@ DESKTOP_SRCS := \
 	user/gui/gfx.c \
 	user/gui/wp_codec.c \
 	user/gui/bootsplash_ui.c \
+	user/gui/app_host.c \
 	user/gui/wm.c \
-	user/gui/app_terminal.c \
-	user/gui/app_monitor.c \
-	user/gui/app_files_notes.c \
-	user/gui/app_calc.c \
-	user/gui/app_browser.c \
-	user/gui/app_appearance.c \
 	user/gui/desktop_main.c
 
 DESKTOP_OBJS := \
 	$(BUILD)/user/crt0.o \
 	$(patsubst user/gui/%.c,$(BUILD)/user/gui/%.o,$(DESKTOP_SRCS))
+
+APPS_SRCS := \
+	user/apps/app_gfx.c \
+	user/apps/apps_main.c \
+	user/apps/app_terminal.c \
+	user/apps/app_monitor.c \
+	user/apps/app_files_notes.c \
+	user/apps/app_calc.c \
+	user/apps/app_browser.c \
+	user/apps/app_appearance.c \
+	user/apps/app_clock.c \
+	user/apps/app_paint.c \
+	user/apps/app_calendar.c \
+	user/apps/app_converter.c \
+	user/apps/app_games.c \
+	user/apps/app_crashlab.c
+
+APPS_OBJS := \
+	$(BUILD)/user/crt0.o \
+	$(patsubst user/apps/%.c,$(BUILD)/user/apps/%.o,$(APPS_SRCS))
 
 NETD_SRCS := \
 	user/netd/crypto.c \
@@ -177,6 +193,7 @@ NETD_OBJS := \
 	$(patsubst user/netd/%.c,$(BUILD)/user/netd/%.o,$(NETD_SRCS))
 
 GUI_CFLAGS := $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -Iuser/gui
+APPS_CFLAGS := $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -Iuser/apps -Iuser/gui
 NETD_CFLAGS := $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -Iuser/netd
 
 QEMU_FLAGS := \
@@ -228,9 +245,13 @@ $(BUILD)/user/shell.o: user/shell.c user/olive.h include/olive/syscall.h include
 	@mkdir -p $(dir $@)
 	$(CC) $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -c $< -o $@
 
-$(BUILD)/user/gui/%.o: user/gui/%.c user/gui/gui.h user/gui/fonts_aa.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/types.h
+$(BUILD)/user/gui/%.o: user/gui/%.c user/gui/gui.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(GUI_CFLAGS) -c $< -o $@
+
+$(BUILD)/user/apps/%.o: user/apps/%.c user/apps/app_sdk.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/types.h
+	@mkdir -p $(dir $@)
+	$(CC) $(APPS_CFLAGS) -c $< -o $@
 
 $(BUILD)/user/netd/%.o: user/netd/%.c user/netd/netd.h user/olive.h include/olive/syscall.h include/olive/net.h include/olive/types.h
 	@mkdir -p $(dir $@)
@@ -260,6 +281,10 @@ $(DESKTOP_OUT): $(DESKTOP_OBJS) user/linker.ld
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) -o $@ $(DESKTOP_OBJS)
 
+$(APPS_OUT): $(APPS_OBJS) user/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $(APPS_OBJS)
+
 $(NETD_OUT): $(NETD_OBJS) user/linker.ld
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) -o $@ $(NETD_OBJS)
@@ -271,7 +296,7 @@ fetch-fw:
 	@mkdir -p firmware
 	curl -fL -o $(RTW_FW) https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8851b_fw.bin
 
-$(IMAGE_OUT): $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(DESKTOP_OUT) $(NETD_OUT) $(wildcard $(RTW_FW)) $(wildcard $(WP_PAK)) tools/mkimage.py
+$(IMAGE_OUT): $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(DESKTOP_OUT) $(APPS_OUT) $(NETD_OUT) $(wildcard $(RTW_FW)) $(wildcard $(WP_PAK)) tools/mkimage.py
 	python3 tools/mkimage.py -o $@ \
 		EFI/BOOT/BOOTX64.EFI=$(EFI_OUT) \
 		EFI/OLIVE/KERNEL.ELF=$(KERNEL_OUT) \
@@ -279,6 +304,7 @@ $(IMAGE_OUT): $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(D
 		EFI/OLIVE/SHELL.ELF=$(SHELL_OUT) \
 		EFI/OLIVE/RAMFS.ELF=$(RAMFS_OUT) \
 		EFI/OLIVE/DESKTOP.ELF=$(DESKTOP_OUT) \
+		EFI/OLIVE/APPS.ELF=$(APPS_OUT) \
 		EFI/OLIVE/NETD.ELF=$(NETD_OUT) \
 		$(if $(wildcard $(RTW_FW)),EFI/OLIVE/RTW8851B.BIN=$(RTW_FW),) \
 		$(if $(wildcard $(WP_PAK)),EFI/OLIVE/WALLPAPR.PAK=$(WP_PAK),)

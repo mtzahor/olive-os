@@ -1,3 +1,4 @@
+#define OLIVE_DEFINE_THEMES
 #include "gui.h"
 
 u32 *g_backbuf = NULL;
@@ -11,185 +12,6 @@ u32  g_fb_format = OLIVE_FB_BGRX;
 volatile u32 *g_fb_hw = NULL;
 
 static Rect g_clip = { 0, 0, 0, 0 };
-
-const Theme g_themes[THEME_COUNT] = {
-    [THEME_OBSIDIAN] = {
-        .name             = "Olive Grove",
-        .is_light         = false,
-        .default_wp       = 0, /* Ancient Olive Grove */
-        .wp_base          = RGB(7, 11, 10),
-        .wp_top           = RGB(14, 24, 20),
-        .wp_glow1         = RGB(104, 150, 52),
-        .wp_glow2         = RGB(24, 118, 100),
-        .wp_glow3         = RGB(186, 148, 62),
-        .wp_glow4         = RGB(70, 178, 120),
-        .menubar_bg       = ARGB(148, 12, 18, 15),
-        .dock_bg          = ARGB(142, 14, 20, 17),
-        .glass_tint       = ARGB(144, 14, 20, 16),
-        .glass_hi         = ARGB(62, 236, 248, 224),
-        .glass_border     = ARGB(42, 220, 238, 208),
-        .glass_shadow     = 0x000000,
-        .border_light     = ARGB(54, 232, 245, 220),
-        .border_subtle    = ARGB(30, 214, 230, 202),
-        .win_bg           = ARGB(242, 18, 24, 20),
-        .win_glass        = ARGB(172, 14, 20, 16),
-        .win_border       = ARGB(48, 226, 242, 212),
-        .win_title_active = ARGB(172, 22, 29, 24),
-        .win_title_idle   = ARGB(142, 18, 23, 19),
-        .title_top        = ARGB(188, 30, 38, 32),
-        .sidebar_tint     = ARGB(86, 6, 10, 8),
-        .card_bg          = ARGB(178, 26, 33, 27),
-        .card_bg_alt      = ARGB(204, 34, 42, 35),
-        .term_bg          = ARGB(102, 8, 12, 10),
-        .surface_hover    = ARGB(24, 255, 255, 255),
-        .track_bg         = ARGB(38, 255, 255, 255),
-        .pill_bg          = ARGB(26, 255, 255, 255),
-        .text_primary     = RGB(238, 243, 232),
-        .text_secondary   = RGB(172, 185, 162),
-        .text_muted       = RGB(114, 128, 106),
-        .accent           = RGB(168, 212, 96),
-        .accent_soft      = ARGB(46, 168, 212, 96),
-        .accent_hover     = RGB(192, 230, 122),
-        .accent_text      = RGB(14, 22, 10),
-        .sel_bg           = ARGB(232, 152, 198, 86),
-        .danger           = RGB(240, 98, 92),
-        .warn             = RGB(242, 188, 78),
-        .ok               = RGB(130, 214, 122),
-        .info             = RGB(114, 192, 238),
-    },
-    [THEME_SLATE] = {
-        .name             = "Midnight Aurora",
-        .is_light         = false,
-        .default_wp       = 4, /* Nordic Fjord Aurora */
-        .wp_base          = RGB(7, 10, 22),
-        .wp_top           = RGB(14, 20, 44),
-        .wp_glow1         = RGB(72, 96, 224),
-        .wp_glow2         = RGB(28, 162, 206),
-        .wp_glow3         = RGB(148, 76, 206),
-        .wp_glow4         = RGB(56, 204, 190),
-        .menubar_bg       = ARGB(148, 11, 16, 30),
-        .dock_bg          = ARGB(142, 13, 19, 34),
-        .glass_tint       = ARGB(142, 12, 18, 34),
-        .glass_hi         = ARGB(64, 206, 228, 255),
-        .glass_border     = ARGB(44, 192, 218, 255),
-        .glass_shadow     = 0x000208,
-        .border_light     = ARGB(56, 200, 224, 255),
-        .border_subtle    = ARGB(30, 182, 206, 245),
-        .win_bg           = ARGB(242, 16, 21, 34),
-        .win_glass        = ARGB(168, 12, 17, 30),
-        .win_border       = ARGB(48, 200, 222, 255),
-        .win_title_active = ARGB(172, 20, 26, 42),
-        .win_title_idle   = ARGB(142, 16, 20, 32),
-        .title_top        = ARGB(188, 28, 35, 54),
-        .sidebar_tint     = ARGB(92, 5, 8, 18),
-        .card_bg          = ARGB(176, 22, 29, 46),
-        .card_bg_alt      = ARGB(202, 30, 38, 58),
-        .term_bg          = ARGB(108, 7, 11, 22),
-        .surface_hover    = ARGB(24, 255, 255, 255),
-        .track_bg         = ARGB(38, 255, 255, 255),
-        .pill_bg          = ARGB(26, 255, 255, 255),
-        .text_primary     = RGB(234, 240, 250),
-        .text_secondary   = RGB(158, 174, 200),
-        .text_muted       = RGB(104, 120, 148),
-        .accent           = RGB(96, 182, 255),
-        .accent_soft      = ARGB(46, 96, 182, 255),
-        .accent_hover     = RGB(130, 200, 255),
-        .accent_text      = RGB(10, 18, 30),
-        .sel_bg           = ARGB(234, 86, 164, 250),
-        .danger           = RGB(242, 100, 110),
-        .warn             = RGB(246, 192, 84),
-        .ok               = RGB(96, 214, 166),
-        .info             = RGB(122, 192, 255),
-    },
-    [THEME_AMBER] = {
-        .name             = "Desert Dusk",
-        .is_light         = false,
-        .default_wp       = 6, /* Terracotta Dunes */
-        .wp_base          = RGB(16, 9, 12),
-        .wp_top           = RGB(38, 16, 28),
-        .wp_glow1         = RGB(232, 112, 52),
-        .wp_glow2         = RGB(186, 58, 104),
-        .wp_glow3         = RGB(250, 182, 82),
-        .wp_glow4         = RGB(240, 124, 92),
-        .menubar_bg       = ARGB(148, 28, 17, 18),
-        .dock_bg          = ARGB(142, 28, 18, 19),
-        .glass_tint       = ARGB(142, 26, 16, 18),
-        .glass_hi         = ARGB(60, 255, 228, 198),
-        .glass_border     = ARGB(42, 240, 206, 176),
-        .glass_shadow     = 0x0A0202,
-        .border_light     = ARGB(54, 252, 224, 190),
-        .border_subtle    = ARGB(30, 234, 202, 172),
-        .win_bg           = ARGB(242, 25, 19, 19),
-        .win_glass        = ARGB(172, 22, 15, 16),
-        .win_border       = ARGB(46, 255, 224, 198),
-        .win_title_active = ARGB(172, 32, 24, 23),
-        .win_title_idle   = ARGB(142, 25, 19, 18),
-        .title_top        = ARGB(188, 42, 31, 29),
-        .sidebar_tint     = ARGB(92, 12, 7, 7),
-        .card_bg          = ARGB(178, 34, 26, 24),
-        .card_bg_alt      = ARGB(204, 44, 34, 31),
-        .term_bg          = ARGB(108, 14, 9, 9),
-        .surface_hover    = ARGB(24, 255, 255, 255),
-        .track_bg         = ARGB(38, 255, 255, 255),
-        .pill_bg          = ARGB(26, 255, 255, 255),
-        .text_primary     = RGB(246, 236, 224),
-        .text_secondary   = RGB(190, 168, 150),
-        .text_muted       = RGB(130, 110, 94),
-        .accent           = RGB(242, 168, 76),
-        .accent_soft      = ARGB(46, 242, 168, 76),
-        .accent_hover     = RGB(255, 192, 110),
-        .accent_text      = RGB(28, 16, 8),
-        .sel_bg           = ARGB(234, 238, 162, 74),
-        .danger           = RGB(240, 96, 86),
-        .warn             = RGB(246, 194, 74),
-        .ok               = RGB(144, 208, 118),
-        .info             = RGB(132, 186, 234),
-    },
-    [THEME_IVORY] = {
-        .name             = "Ivory Terrace",
-        .is_light         = true,
-        .default_wp       = 8, /* Ivory Terrace sunlit olive */
-        .wp_base          = RGB(238, 233, 222),
-        .wp_top           = RGB(248, 244, 236),
-        .wp_glow1         = RGB(196, 212, 174),
-        .wp_glow2         = RGB(224, 216, 196),
-        .wp_glow3         = RGB(242, 234, 214),
-        .wp_glow4         = RGB(180, 200, 162),
-        .menubar_bg       = ARGB(175, 250, 248, 242),
-        .dock_bg          = ARGB(168, 248, 245, 238),
-        .glass_tint       = ARGB(166, 250, 247, 240),
-        .glass_hi         = ARGB(185, 255, 255, 255),
-        .glass_border     = ARGB(52, 42, 48, 36),
-        .glass_shadow     = 0x1A1812,
-        .border_light     = ARGB(190, 255, 255, 255),
-        .border_subtle    = ARGB(34, 48, 52, 40),
-        .win_bg           = ARGB(242, 248, 245, 239),
-        .win_glass        = ARGB(182, 250, 248, 242),
-        .win_border       = ARGB(48, 42, 48, 36),
-        .win_title_active = ARGB(184, 246, 243, 236),
-        .win_title_idle   = ARGB(156, 240, 237, 229),
-        .title_top        = ARGB(202, 255, 253, 248),
-        .sidebar_tint     = ARGB(64, 62, 66, 52),
-        .card_bg          = ARGB(196, 255, 254, 250),
-        .card_bg_alt      = ARGB(216, 241, 238, 230),
-        .term_bg          = ARGB(102, 248, 246, 240),
-        .surface_hover    = ARGB(20, 32, 38, 24),
-        .track_bg         = ARGB(30, 38, 44, 30),
-        .pill_bg          = ARGB(22, 48, 56, 38),
-        .text_primary     = RGB(28, 34, 24),
-        .text_secondary   = RGB(74, 84, 66),
-        .text_muted       = RGB(122, 130, 112),
-        .accent           = RGB(92, 128, 52),
-        .accent_soft      = ARGB(38, 92, 128, 52),
-        .accent_hover     = RGB(74, 108, 38),
-        .accent_text      = RGB(252, 253, 248),
-        .sel_bg           = ARGB(228, 96, 134, 56),
-        .danger           = RGB(204, 58, 52),
-        .warn             = RGB(188, 124, 18),
-        .ok               = RGB(52, 138, 66),
-        .info             = RGB(42, 114, 178),
-    },
-};
 
 ThemeId g_theme_id = THEME_OBSIDIAN;
 const Theme *g_th = &g_themes[THEME_OBSIDIAN];
@@ -641,6 +463,38 @@ void gfx_blit_rgb565_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, const u16 *src, i3
                       ((p11 & 0x1FU) * 255U / 31U) * w11) >> 8;
             u32 col = 0xFF000000U | (cr << 16) | (cg << 8) | cb;
             dst[px] = (cov_a >= 255U) ? col : blend_over(dst[px], col, cov_a);
+        }
+    }
+}
+
+void gfx_blit_premul_surface(i32 dx, i32 dy, i32 w, i32 h, const u32 *src, i32 src_stride) {
+    if (!src || w <= 0 || h <= 0 || src_stride <= 0) return;
+    Rect c = rect_intersect((Rect){ dx, dy, w, h }, g_clip);
+    if (c.w <= 0 || c.h <= 0) return;
+    for (i32 py = c.y; py < c.y + c.h; py++) {
+        i32 sy = py - dy;
+        const u32 *srow = src + (usize)sy * (usize)src_stride + (c.x - dx);
+        u32 *drow = g_backbuf + (usize)py * g_fb_w + c.x;
+        for (i32 i = 0; i < c.w; i++) {
+            u32 sp = srow[i];
+            u32 sa = (sp >> 24) & 0xFFU;
+            if (sa == 0) continue;
+            if (sa == 255) {
+                drow[i] = sp;
+                continue;
+            }
+            u32 dp = drow[i];
+            u32 inv = 255U - sa;
+            u32 dr = (((dp >> 16) & 0xFFU) * inv + 128U) >> 8;
+            u32 dg = (((dp >> 8)  & 0xFFU) * inv + 128U) >> 8;
+            u32 db = (( dp        & 0xFFU) * inv + 128U) >> 8;
+            u32 sr = ((sp >> 16) & 0xFFU) + dr;
+            u32 sg = ((sp >> 8)  & 0xFFU) + dg;
+            u32 sb = ( sp        & 0xFFU) + db;
+            if (sr > 255U) sr = 255U;
+            if (sg > 255U) sg = 255U;
+            if (sb > 255U) sb = 255U;
+            drow[i] = 0xFF000000U | (sr << 16) | (sg << 8) | sb;
         }
     }
 }
@@ -1471,6 +1325,38 @@ void gfx_draw_dock_power_icon(i32 x, i32 y, i32 size) {
     gfx_draw_power_icon_sz(x + size / 2, y + size / 2, (i32)((float)size * 0.44f), RGB(255, 246, 244));
 }
 
+void gfx_draw_launcher_icon(i32 x, i32 y, i32 size) {
+    i32 r = (i32)((float)size * 0.26f);
+    draw_icon_base(x, y, size, r, RGB(64, 72, 68), RGB(28, 34, 30));
+    static const u32 dot_cols[9] = {
+        RGB(168, 212, 96), RGB(96, 182, 255), RGB(255, 210, 88),
+        RGB(246, 126, 98), RGB(118, 224, 178), RGB(196, 146, 250),
+        RGB(250, 172, 76), RGB(108, 210, 232), RGB(240, 244, 234),
+    };
+    i32 d = (i32)((float)size * 0.14f);
+    if (d < 4) d = 4;
+    i32 gap = (i32)((float)size * 0.085f);
+    i32 tot = 3 * d + 2 * gap;
+    i32 ox = x + (size - tot) / 2;
+    i32 oy = y + (size - tot) / 2;
+    for (int gy = 0; gy < 3; gy++) {
+        for (int gx = 0; gx < 3; gx++) {
+            gfx_fill_rrect(ox + gx * (d + gap), oy + gy * (d + gap), d, d, d / 3 + 1, dot_cols[gy * 3 + gx]);
+        }
+    }
+}
+
+void gfx_draw_shield_icon(i32 cx, i32 cy, i32 size, u32 col) {
+    float s = (float)size / 32.0f;
+    float px[6] = { 0.0f, 12.0f * s, 11.0f * s, 0.0f, -11.0f * s, -12.0f * s };
+    float py[6] = { -14.0f * s, -9.0f * s, 4.0f * s, 14.0f * s, 4.0f * s, -9.0f * s };
+    gfx_fill_polygon_aa(px, py, 6, cx, cy, col);
+    gfx_draw_line(cx - (i32)(4.0f * s), cy + (i32)(1.0f * s),
+                  cx - (i32)(1.0f * s), cy + (i32)(4.0f * s), RGB(255, 255, 255), size >= 28 ? 2 : 1);
+    gfx_draw_line(cx - (i32)(1.0f * s), cy + (i32)(4.0f * s),
+                  cx + (i32)(5.0f * s), cy - (i32)(3.0f * s), RGB(255, 255, 255), size >= 28 ? 2 : 1);
+}
+
 void gfx_draw_app_icon(AppId id, i32 x, i32 y, i32 size) {
     float s = (float)size / 48.0f;
     i32 r = (i32)((float)size * 0.26f);
@@ -1585,7 +1471,6 @@ void gfx_draw_app_icon(AppId id, i32 x, i32 y, i32 size) {
         break;
     }
     case APP_APPEARANCE: {
-        /* Handcrafted botanical-palette Appearance Studio icon */
         draw_icon_base(x, y, size, r, RGB(246, 242, 232), RGB(196, 208, 178));
         i32 cx = x + size / 2;
         i32 cy = y + size / 2;
@@ -1596,6 +1481,83 @@ void gfx_draw_app_icon(AppId id, i32 x, i32 y, i32 size) {
         fill_circle_f((float)cx - orad * 0.55f, (float)cy + orad * 0.90f, dr, ARGB(220, 236, 152, 68));
         fill_circle_f((float)cx + orad * 0.72f, (float)cy + orad * 0.80f, dr * 0.88f, ARGB(210, 128, 92, 196));
         fill_circle_f((float)cx, (float)cy + (float)size * 0.02f, dr * 0.55f, ARGB(235, 252, 250, 244));
+        break;
+    }
+    case APP_CLOCK: {
+        draw_icon_base(x, y, size, r, RGB(52, 58, 70), RGB(22, 26, 34));
+        i32 cx = x + size / 2, cy = y + size / 2;
+        i32 rad = (i32)((float)size * 0.34f);
+        gfx_fill_circle(cx, cy, rad, RGB(248, 248, 244));
+        gfx_draw_line(cx, cy, cx, cy - (i32)(rad * 0.65f), RGB(30, 34, 40), stroke_t);
+        gfx_draw_line(cx, cy, cx + (i32)(rad * 0.52f), cy + (i32)(rad * 0.25f), RGB(240, 112, 64), 2);
+        gfx_fill_circle(cx, cy, 2, RGB(30, 34, 40));
+        break;
+    }
+    case APP_PAINT: {
+        draw_icon_base(x, y, size, r, RGB(236, 112, 156), RGB(148, 62, 198));
+        i32 cx = x + size / 2, cy = y + size / 2;
+        gfx_draw_line(cx - (i32)(10 * s), cy + (i32)(10 * s),
+                      cx + (i32)(9 * s), cy - (i32)(9 * s), RGB(255, 246, 232), stroke_t + 1);
+        fill_circle_f((float)cx - 10 * s, (float)cy + 10 * s, 4.0f * s, RGB(126, 224, 152));
+        fill_circle_f((float)cx + 10 * s, (float)cy - 10 * s, 4.2f * s, RGB(255, 214, 96));
+        break;
+    }
+    case APP_CALENDAR: {
+        draw_icon_base(x, y, size, r, RGB(248, 246, 240), RGB(224, 220, 212));
+        i32 hd = (i32)((float)size * 0.28f);
+        gfx_fill_rrect(x, y, size, hd + 4, r, RGB(228, 76, 68));
+        gfx_fill_rect(x, y + hd - 2, size, 6, RGB(228, 76, 68));
+        i32 tw = gfx_text_w(&g_font_ui15b, "25");
+        gfx_draw_text(&g_font_ui15b, x + (size - tw) / 2, y + hd + (size - hd - g_font_ui15b.line_height) / 2,
+                      "25", RGB(32, 34, 30));
+        break;
+    }
+    case APP_CONVERTER: {
+        draw_icon_base(x, y, size, r, RGB(96, 128, 234), RGB(52, 68, 178));
+        i32 lx = x + (i32)(size * 0.22f), rx = x + (i32)(size * 0.78f);
+        i32 y1 = y + (i32)(size * 0.36f), y2 = y + (i32)(size * 0.64f);
+        gfx_draw_line(lx, y1, rx, y1, RGB(246, 250, 255), stroke_t);
+        gfx_draw_line(rx - (i32)(6 * s), y1 - (i32)(5 * s), rx, y1, RGB(246, 250, 255), stroke_t);
+        gfx_draw_line(rx, y2, lx, y2, RGB(178, 224, 255), stroke_t);
+        gfx_draw_line(lx + (i32)(6 * s), y2 + (i32)(5 * s), lx, y2, RGB(178, 224, 255), stroke_t);
+        break;
+    }
+    case APP_2048: {
+        draw_icon_base(x, y, size, r, RGB(242, 186, 82), RGB(214, 118, 42));
+        i32 pad = (i32)(size * 0.18f), gap = (i32)(3 * s);
+        i32 cw = (size - 2 * pad - gap) / 2;
+        gfx_fill_rrect(x + pad, y + pad, cw, cw, 3, RGB(255, 240, 206));
+        gfx_fill_rrect(x + pad + cw + gap, y + pad, cw, cw, 3, RGB(255, 214, 124));
+        gfx_fill_rrect(x + pad, y + pad + cw + gap, cw, cw, 3, RGB(255, 198, 102));
+        gfx_fill_rrect(x + pad + cw + gap, y + pad + cw + gap, cw, cw, 3, RGB(246, 134, 62));
+        break;
+    }
+    case APP_MINES: {
+        draw_icon_base(x, y, size, r, RGB(116, 128, 138), RGB(56, 66, 74));
+        i32 cx = x + size / 2, cy = y + size / 2;
+        i32 sp = (i32)(12 * s);
+        gfx_draw_line(cx - sp, cy, cx + sp, cy, RGB(22, 26, 30), stroke_t);
+        gfx_draw_line(cx, cy - sp, cx, cy + sp, RGB(22, 26, 30), stroke_t);
+        gfx_draw_line(cx - (i32)(9 * s), cy - (i32)(9 * s), cx + (i32)(9 * s), cy + (i32)(9 * s), RGB(22, 26, 30), stroke_t);
+        gfx_draw_line(cx + (i32)(9 * s), cy - (i32)(9 * s), cx - (i32)(9 * s), cy + (i32)(9 * s), RGB(22, 26, 30), stroke_t);
+        fill_circle_f((float)cx, (float)cy, 8.0f * s, RGB(26, 30, 34));
+        fill_circle_f((float)cx - 2.5f * s, (float)cy - 2.5f * s, 2.2f * s, RGB(242, 96, 86));
+        break;
+    }
+    case APP_SNAKE: {
+        draw_icon_base(x, y, size, r, RGB(94, 152, 62), RGB(40, 82, 34));
+        i32 rad = (i32)(4.5f * s);
+        if (rad < 3) rad = 3;
+        gfx_fill_circle(x + (i32)(size * 0.28f), y + (i32)(size * 0.66f), rad, RGB(188, 232, 108));
+        gfx_fill_circle(x + (i32)(size * 0.42f), y + (i32)(size * 0.66f), rad, RGB(188, 232, 108));
+        gfx_fill_circle(x + (i32)(size * 0.50f), y + (i32)(size * 0.50f), rad, RGB(172, 220, 96));
+        gfx_fill_circle(x + (i32)(size * 0.56f), y + (i32)(size * 0.34f), rad, RGB(196, 240, 118));
+        gfx_fill_circle(x + (i32)(size * 0.74f), y + (i32)(size * 0.34f), rad - 1, RGB(246, 98, 86));
+        break;
+    }
+    case APP_CRASHLAB: {
+        draw_icon_base(x, y, size, r, RGB(236, 134, 64), RGB(164, 48, 42));
+        gfx_draw_shield_icon(x + size / 2, y + size / 2, (i32)(size * 0.66f), RGB(255, 244, 230));
         break;
     }
     default:

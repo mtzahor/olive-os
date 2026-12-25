@@ -65,6 +65,7 @@ typedef enum {
 #define SYS_CHAN_CREATE    20  /* (u32 *cap_a_out, u32 *cap_b_out) -> 0 */
 #define SYS_CHAN_SEND      21  /* (cap, const OliveMsg *msg) -> 0 */
 #define SYS_CHAN_RECV      22  /* (cap, OliveMsg *out) -> 0 */
+#define SYS_CHAN_TRY_RECV  23  /* (cap, OliveMsg *out) -> 0 | AGAIN | CLOSED */
 
 #define SYS_NOTIFY_CREATE  30  /* () -> cap */
 #define SYS_NOTIFY_SIGNAL  31  /* (cap, u64 bits) -> 0 */
@@ -83,6 +84,8 @@ typedef enum {
 #define SYS_THREAD_JOIN    61  /* (cap) -> exit_code */
 #define SYS_THREAD_ID      62  /* () -> tid */
 
+#define SYS_PROC_KILL      63  /* (proc_cap, i64 exit_code) -> 0 */
+#define SYS_PROC_STATUS    64  /* (proc_cap, OliveProcStatus *out) -> 0 */
 #define SYS_PROC_CREATE    65  /* (name, u32 *proc_cap_out) -> pid */
 #define SYS_PROC_LOAD_ELF  66  /* (proc_cap, elf_buf, elf_len, u64 *entry_out) -> 0 */
 #define SYS_PROC_START     67  /* (proc_cap, entry_va, arg, u32 *thr_cap_out) -> 0 */
@@ -127,6 +130,7 @@ typedef enum {
 #define OLIVE_MOD_DESKTOP    2
 #define OLIVE_MOD_NETD       3
 #define OLIVE_MOD_WALLPAPERS 4
+#define OLIVE_MOD_APPS       5
 
 /* VMO map protection flags */
 #define VMO_PROT_READ   (1ULL << 0)
@@ -170,6 +174,16 @@ typedef struct {
     u32  fb_format;
     u32  features;
 } OliveSysInfo;
+
+typedef struct {
+    u32 pid;
+    u32 alive;
+    u32 crashed;
+    u32 fault_vec;
+    i64 exit_code;
+    u64 fault_rip;
+    u64 fault_cr2;
+} OliveProcStatus;
 
 #define OLIVE_FEAT_X2APIC       (1U << 0)
 #define OLIVE_FEAT_TSC_DEADLINE (1U << 1)

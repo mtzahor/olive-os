@@ -59,7 +59,7 @@ bool elf_load_user(Process *proc, const u8 *data, usize size, u64 *out_entry) {
 
         u64 seg_start = ALIGN_DOWN(ph->p_vaddr, PAGE_SIZE);
         u64 seg_end   = ALIGN_UP(ph->p_vaddr + ph->p_memsz, PAGE_SIZE);
-        u64 flags = PTE_USER;
+        u64 flags = PTE_USER | PTE_OWNED;
         if (ph->p_flags & PF_W) flags |= PTE_RW;
         if (!(ph->p_flags & PF_X)) flags |= PTE_NX;
 
