@@ -105,6 +105,7 @@ KERNEL_C_SRCS := \
 	kernel/acpi/apic.c \
 	kernel/pci/pci.c \
 	kernel/gpu/intel_xe.c \
+	kernel/gpu/intel_xe_bcs.c \
 	kernel/input/kbd.c \
 	kernel/input/hid_parse.c \
 	kernel/input/pointer.c \

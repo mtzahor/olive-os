@@ -328,14 +328,23 @@ static void setup_gop(OliveFramebuffer *fb) {
         return;
     }
 
-    /* Pick current mode or best RGBX/BGRX mode up to 1920x1080 (keeps text crisp on laptops & QEMU) */
-    u32 best_mode = gop->Mode->Mode;
-    u64 best_pixels = 0;
+    /* Keep native panel mode (e.g. 1920x1080) untouched on laptops when already BGRX/RGBX */
+    u32 cur_mode = gop->Mode->Mode;
     if (gop->Mode->Info &&
         (gop->Mode->Info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor ||
          gop->Mode->Info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor)) {
-        best_pixels = (u64)gop->Mode->Info->HorizontalResolution * gop->Mode->Info->VerticalResolution;
+        u32 cw = gop->Mode->Info->HorizontalResolution;
+        u32 ch = gop->Mode->Info->VerticalResolution;
+        if (cw >= 1600 && cw <= 2560 && ch >= 900 && ch <= 1600) {
+            goto gop_mode_selected;
+        }
     }
+
+    u32 mode_1080 = 0xFFFFFFFFU;
+    u32 mode_1280x800 = 0xFFFFFFFFU;
+    u32 mode_1280x720 = 0xFFFFFFFFU;
+    u32 best_mode = cur_mode;
+    u64 best_pixels = 0;
 
     for (u32 m = 0; m < gop->Mode->MaxMode; m++) {
         EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = NULL;
@@ -347,24 +356,33 @@ static void setup_gop(OliveFramebuffer *fb) {
         }
         u32 w = info->HorizontalResolution;
         u32 h = info->VerticalResolution;
-        /* Prefer 1024x768..1280x800 in QEMU, or <=1920x1080 native on N150 */
-        if (w == 1280 && (h == 800 || h == 720)) {
-            best_mode = m;
-            best_pixels = (u64)w * h;
-            break;
-        }
+        if (w == 1920 && h == 1080) mode_1080 = m;
+        else if (w == 1280 && h == 800) mode_1280x800 = m;
+        else if (w == 1280 && h == 720) mode_1280x720 = m;
         if (w >= 1024 && w <= 1920 && h <= 1080) {
             u64 px = (u64)w * h;
-            if (best_pixels == 0 || (px > best_pixels && best_pixels < 1280 * 720)) {
+            if (px > best_pixels) {
                 best_mode = m;
                 best_pixels = px;
             }
         }
     }
 
-    if (best_mode != gop->Mode->Mode) {
+    if (mode_1080 != 0xFFFFFFFFU && mode_1280x800 == 0xFFFFFFFFU) {
+        best_mode = mode_1080;
+    } else if (mode_1280x800 != 0xFFFFFFFFU) {
+        best_mode = mode_1280x800;
+    } else if (mode_1080 != 0xFFFFFFFFU) {
+        best_mode = mode_1080;
+    } else if (mode_1280x720 != 0xFFFFFFFFU) {
+        best_mode = mode_1280x720;
+    }
+
+    if (best_mode != cur_mode) {
         gop->SetMode(gop, best_mode);
     }
+
+gop_mode_selected:;
 
     EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *mi = gop->Mode->Info;
     fb->phys_base = gop->Mode->FrameBufferBase;

@@ -152,45 +152,46 @@ static void build_tree_geometry(void) {
     s_nbr = s_nlf = s_nfr = 0;
 
     float cx = (float)g_fb_w * 0.5f;
-    float gy = (float)g_fb_h * 0.5f + 102.0f;
+    float gy = (float)g_fb_h * 0.5f + ((g_fb_h >= 1000) ? 132.0f : 102.0f);
+    float sc = (g_fb_h >= 1000) ? 1.28f : 1.0f;
 
     /* Graceful flaring Mediterranean roots emerging seamlessly from trunk base */
-    add_branch(cx - 2, gy - 6,  cx - 22, gy + 1, cx - 48, gy + 5, cx - 78, gy + 8,  8.8f, 1.5f, 0.00f, 0.22f, 1);
-    add_branch(cx + 3, gy - 6,  cx + 26, gy + 1, cx + 52, gy + 5, cx + 82, gy + 8,  9.2f, 1.5f, 0.00f, 0.23f, 1);
-    add_branch(cx - 1, gy - 5,  cx - 12, gy + 5, cx - 26, gy + 8, cx - 38, gy + 10, 5.2f, 1.2f, 0.03f, 0.21f, 1);
-    add_branch(cx + 3, gy - 5,  cx + 15, gy + 5, cx + 30, gy + 8, cx + 44, gy + 10, 5.4f, 1.2f, 0.03f, 0.22f, 1);
+    add_branch(cx - 2*sc, gy - 6*sc,  cx - 22*sc, gy + 1*sc, cx - 48*sc, gy + 5*sc, cx - 78*sc, gy + 8*sc,  8.8f*sc, 1.5f*sc, 0.00f, 0.22f, 1);
+    add_branch(cx + 3*sc, gy - 6*sc,  cx + 26*sc, gy + 1*sc, cx + 52*sc, gy + 5*sc, cx + 82*sc, gy + 8*sc,  9.2f*sc, 1.5f*sc, 0.00f, 0.23f, 1);
+    add_branch(cx - 1*sc, gy - 5*sc,  cx - 12*sc, gy + 5*sc, cx - 26*sc, gy + 8*sc, cx - 38*sc, gy + 10*sc, 5.2f*sc, 1.2f*sc, 0.03f, 0.21f, 1);
+    add_branch(cx + 3*sc, gy - 5*sc,  cx + 15*sc, gy + 5*sc, cx + 30*sc, gy + 8*sc, cx + 44*sc, gy + 10*sc, 5.4f*sc, 1.2f*sc, 0.03f, 0.22f, 1);
 
     /* ONE sculptural ancient gnarled olive trunk (exponential taper + S-curve) */
-    add_branch(cx, gy - 2, cx - 20, gy - 44, cx + 18, gy - 86, cx + 2, gy - 128, 19.5f, 9.5f, 0.00f, 0.34f, 0);
+    add_branch(cx, gy - 2*sc, cx - 20*sc, gy - 44*sc, cx + 18*sc, gy - 86*sc, cx + 2*sc, gy - 128*sc, 19.5f*sc, 9.5f*sc, 0.00f, 0.34f, 0);
 
     /* Asymmetrical wide Mediterranean boughs rooted seamlessly inside the crown fork */
-    add_branch(cx - 1, gy - 116, cx - 32, gy - 134, cx - 82, gy - 138, cx - 142, gy - 160, 7.6f, 2.3f, 0.22f, 0.54f, 1);
-    add_branch(cx - 1, gy - 118, cx - 18, gy - 160, cx - 50, gy - 190, cx - 78,  gy - 222, 6.8f, 2.1f, 0.25f, 0.56f, 1);
-    add_branch(cx + 1, gy - 118, cx + 12, gy - 164, cx + 34, gy - 196, cx + 62,  gy - 228, 7.0f, 2.1f, 0.26f, 0.57f, 1);
-    add_branch(cx + 1, gy - 114, cx + 42, gy - 128, cx + 96, gy - 136, cx + 152, gy - 156, 7.6f, 2.3f, 0.23f, 0.55f, 1);
+    add_branch(cx - 1*sc, gy - 116*sc, cx - 32*sc, gy - 134*sc, cx - 82*sc, gy - 138*sc, cx - 142*sc, gy - 160*sc, 7.6f*sc, 2.3f*sc, 0.22f, 0.54f, 1);
+    add_branch(cx - 1*sc, gy - 118*sc, cx - 18*sc, gy - 160*sc, cx - 50*sc, gy - 190*sc, cx - 78*sc,  gy - 222*sc, 6.8f*sc, 2.1f*sc, 0.25f, 0.56f, 1);
+    add_branch(cx + 1*sc, gy - 118*sc, cx + 12*sc, gy - 164*sc, cx + 34*sc, gy - 196*sc, cx + 62*sc,  gy - 228*sc, 7.0f*sc, 2.1f*sc, 0.26f, 0.57f, 1);
+    add_branch(cx + 1*sc, gy - 114*sc, cx + 42*sc, gy - 128*sc, cx + 96*sc, gy - 136*sc, cx + 152*sc, gy - 156*sc, 7.6f*sc, 2.3f*sc, 0.23f, 0.55f, 1);
 
     /* Secondary sculptural twigs fanning into airy canopy clouds */
-    add_branch(cx - 72,  gy - 136, cx - 108, gy - 124, cx - 136, gy - 116, cx - 164, gy - 112, 3.2f, 1.0f, 0.38f, 0.62f, 2);
-    add_branch(cx - 104, gy - 144, cx - 128, gy - 172, cx - 144, gy - 188, cx - 152, gy - 204, 3.0f, 0.9f, 0.40f, 0.64f, 2);
-    add_branch(cx - 46,  gy - 178, cx - 80,  gy - 190, cx - 104, gy - 208, cx - 118, gy - 224, 2.9f, 0.9f, 0.42f, 0.66f, 2);
-    add_branch(cx - 32,  gy - 172, cx - 14,  gy - 204, cx - 12,  gy - 232, cx - 20,  gy - 250, 3.0f, 0.9f, 0.43f, 0.67f, 2);
-    add_branch(cx + 24,  gy - 176, cx + 10,  gy - 208, cx + 12,  gy - 238, cx + 22,  gy - 254, 3.0f, 0.9f, 0.44f, 0.68f, 2);
-    add_branch(cx + 42,  gy - 182, cx + 76,  gy - 192, cx + 104, gy - 208, cx + 122, gy - 224, 2.9f, 0.9f, 0.43f, 0.67f, 2);
-    add_branch(cx + 80,  gy - 134, cx + 116, gy - 122, cx + 146, gy - 114, cx + 170, gy - 108, 3.2f, 1.0f, 0.39f, 0.63f, 2);
-    add_branch(cx + 110, gy - 142, cx + 134, gy - 168, cx + 152, gy - 186, cx + 162, gy - 200, 3.0f, 0.9f, 0.41f, 0.65f, 2);
-    add_branch(cx + 2,   gy - 124, cx - 4,   gy - 166, cx + 12,  gy - 198, cx + 2,   gy - 236, 4.0f, 1.0f, 0.32f, 0.60f, 2);
+    add_branch(cx - 72*sc,  gy - 136*sc, cx - 108*sc, gy - 124*sc, cx - 136*sc, gy - 116*sc, cx - 164*sc, gy - 112*sc, 3.2f*sc, 1.0f*sc, 0.38f, 0.62f, 2);
+    add_branch(cx - 104*sc, gy - 144*sc, cx - 128*sc, gy - 172*sc, cx - 144*sc, gy - 188*sc, cx - 152*sc, gy - 204*sc, 3.0f*sc, 0.9f*sc, 0.40f, 0.64f, 2);
+    add_branch(cx - 46*sc,  gy - 178*sc, cx - 80*sc,  gy - 190*sc, cx - 104*sc, gy - 208*sc, cx - 118*sc, gy - 224*sc, 2.9f*sc, 0.9f*sc, 0.42f, 0.66f, 2);
+    add_branch(cx - 32*sc,  gy - 172*sc, cx - 14*sc,  gy - 204*sc, cx - 12*sc,  gy - 232*sc, cx - 20*sc,  gy - 250*sc, 3.0f*sc, 0.9f*sc, 0.43f, 0.67f, 2);
+    add_branch(cx + 24*sc,  gy - 176*sc, cx + 10*sc,  gy - 208*sc, cx + 12*sc,  gy - 238*sc, cx + 22*sc,  gy - 254*sc, 3.0f*sc, 0.9f*sc, 0.44f, 0.68f, 2);
+    add_branch(cx + 42*sc,  gy - 182*sc, cx + 76*sc,  gy - 192*sc, cx + 104*sc, gy - 208*sc, cx + 122*sc, gy - 224*sc, 2.9f*sc, 0.9f*sc, 0.43f, 0.67f, 2);
+    add_branch(cx + 80*sc,  gy - 134*sc, cx + 116*sc, gy - 122*sc, cx + 146*sc, gy - 114*sc, cx + 170*sc, gy - 108*sc, 3.2f*sc, 1.0f*sc, 0.39f, 0.63f, 2);
+    add_branch(cx + 110*sc, gy - 142*sc, cx + 134*sc, gy - 168*sc, cx + 152*sc, gy - 186*sc, cx + 162*sc, gy - 200*sc, 3.0f*sc, 0.9f*sc, 0.41f, 0.65f, 2);
+    add_branch(cx + 2*sc,   gy - 124*sc, cx - 4*sc,   gy - 166*sc, cx + 12*sc,  gy - 198*sc, cx + 2*sc,   gy - 236*sc, 4.0f*sc, 1.0f*sc, 0.32f, 0.60f, 2);
 
     /* Lush billowing olive canopy clouds (380 delicate leaves in 3 depth layers) */
-    add_foliage_cluster(cx - 140, gy - 150, 62, 34, 42, 0.47f);
-    add_foliage_cluster(cx - 158, gy - 118, 42, 24, 26, 0.49f);
-    add_foliage_cluster(cx - 108, gy - 202, 54, 30, 36, 0.51f);
-    add_foliage_cluster(cx - 54,  gy - 224, 58, 32, 40, 0.53f);
-    add_foliage_cluster(cx - 2,   gy - 242, 64, 35, 48, 0.54f);
-    add_foliage_cluster(cx + 54,  gy - 224, 58, 32, 40, 0.53f);
-    add_foliage_cluster(cx + 114, gy - 202, 54, 30, 36, 0.51f);
-    add_foliage_cluster(cx + 144, gy - 150, 62, 34, 42, 0.47f);
-    add_foliage_cluster(cx + 162, gy - 116, 42, 24, 26, 0.49f);
-    add_foliage_cluster(cx + 2,   gy - 178, 78, 34, 44, 0.45f);
+    add_foliage_cluster(cx - 140*sc, gy - 150*sc, 62*sc, 34*sc, 42, 0.47f);
+    add_foliage_cluster(cx - 158*sc, gy - 118*sc, 42*sc, 24*sc, 26, 0.49f);
+    add_foliage_cluster(cx - 108*sc, gy - 202*sc, 54*sc, 30*sc, 36, 0.51f);
+    add_foliage_cluster(cx - 54*sc,  gy - 224*sc, 58*sc, 32*sc, 40, 0.53f);
+    add_foliage_cluster(cx - 2*sc,   gy - 242*sc, 64*sc, 35*sc, 48, 0.54f);
+    add_foliage_cluster(cx + 54*sc,  gy - 224*sc, 58*sc, 32*sc, 40, 0.53f);
+    add_foliage_cluster(cx + 114*sc, gy - 202*sc, 54*sc, 30*sc, 36, 0.51f);
+    add_foliage_cluster(cx + 144*sc, gy - 150*sc, 62*sc, 34*sc, 42, 0.47f);
+    add_foliage_cluster(cx + 162*sc, gy - 116*sc, 42*sc, 24*sc, 26, 0.49f);
+    add_foliage_cluster(cx + 2*sc,   gy - 178*sc, 78*sc, 34*sc, 44, 0.45f);
 
     /* Painter's sort: back shadow -> mid sage -> sunlit golden crown */
     for (int i = 0; i < s_nlf; i++) {
@@ -371,7 +372,7 @@ static void render_scene(const u32 *bg_cache, float p, float time_s, float ui_al
     g_memcpy(g_backbuf, bg_cache, (usize)g_fb_w * (usize)g_fb_h * 4);
 
     float cx = (float)g_fb_w * 0.5f;
-    float gy = (float)g_fb_h * 0.5f + 102.0f;
+    float gy = (float)g_fb_h * 0.5f + ((g_fb_h >= 1000) ? 132.0f : 102.0f);
 
     /* Seamless elliptical mossy ground shadow beneath roots (no harsh seam!) */
     i32 rx = 180, ry = 18;

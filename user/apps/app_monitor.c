@@ -9,6 +9,8 @@ static u32 g_sample_idx = 0;
 static u32 g_tick_phase = 0;
 static OliveSysInfo g_si;
 static OliveGpuInfo g_gpu;
+static OliveGpuBenchResult g_bench;
+static bool g_has_bench = false;
 static char g_diag_buf[4096];
 static i32  g_diag_tab = -1;
 static u64  g_diag_ts = 0;
@@ -199,11 +201,12 @@ static void mon_draw(i32 w, i32 h) {
         }
         agfx_draw_text_trunc(&g_font_mono13, 28, 103, w - 56, meta, g_th->text_secondary);
 
-        i32 bw = (w - 56 - 18) / 4;
-        if (bw > 118) bw = 118;
-        draw_badge(28, 126, bw, "VBlank Sync", (g_gpu.flags & OLIVE_GPU_FLAG_VBLANK) != 0);
-        draw_badge(28 + (bw + 6), 126, bw, "HW Page Flip", (g_gpu.flags & OLIVE_GPU_FLAG_HW_FLIP) != 0);
-        draw_badge(28 + (bw + 6) * 2, 126, bw, "HW Cursor", (g_gpu.flags & OLIVE_GPU_FLAG_HW_CURSOR) != 0);
+        i32 bw = (w - 56 - 24) / 5;
+        if (bw > 98) bw = 98;
+        draw_badge(28, 126, bw, "VBlank", (g_gpu.flags & OLIVE_GPU_FLAG_VBLANK) != 0);
+        draw_badge(28 + (bw + 6), 126, bw, "HW Flip", (g_gpu.flags & OLIVE_GPU_FLAG_HW_FLIP) != 0);
+        draw_badge(28 + (bw + 6) * 2, 126, bw, "HW Cur", (g_gpu.flags & OLIVE_GPU_FLAG_HW_CURSOR) != 0);
+        draw_badge(28 + (bw + 6) * 3, 126, bw, "HW Blit", (g_gpu.flags & OLIVE_GPU_FLAG_HW_BLIT) != 0);
         char blc_lbl[20];
         if (g_gpu.flags & OLIVE_GPU_FLAG_BACKLIGHT) {
             usize bp = 0;
@@ -211,11 +214,11 @@ static void mon_draw(i32 w, i32 h) {
             bp += a_fmt_u64(blc_lbl + bp, sizeof(blc_lbl) - bp, g_gpu.brightness_pct);
             a_append(blc_lbl, &bp, sizeof(blc_lbl), "%");
         } else {
-            a_strcpy(blc_lbl, "Backlight PWM", sizeof(blc_lbl));
+            a_strcpy(blc_lbl, "BLC n/a", sizeof(blc_lbl));
         }
-        draw_badge(28 + (bw + 6) * 3, 126, bw, blc_lbl, (g_gpu.flags & OLIVE_GPU_FLAG_BACKLIGHT) != 0);
+        draw_badge(28 + (bw + 6) * 4, 126, bw, blc_lbl, (g_gpu.flags & OLIVE_GPU_FLAG_BACKLIGHT) != 0);
 
-        /* Counters & GT Memory row */
+        /* Counters & GT Blitter Bench row */
         i32 cw = (w - 32 - 12) / 2;
         aui_card(16, 170, cw, 64);
         agfx_draw_text(&g_font_ui12, 28, 178, "VBLANKS / FLIPS", g_th->text_muted);
@@ -226,20 +229,26 @@ static void mon_draw(i32 w, i32 h) {
         agfx_draw_text(&g_font_ui15b, 28, 198, vstr, g_th->accent);
 
         aui_card(16 + cw + 12, 170, cw, 64);
-        agfx_draw_text(&g_font_ui12, 28 + cw + 12, 178, "GT / GGTT MEMORY", g_th->text_muted);
+        agfx_draw_text(&g_font_ui12, 28 + cw + 12, 178,
+                       g_has_bench ? "BLITTER BENCH" : "GT / GGTT MEMORY", g_th->text_muted);
         char gstr[64]; usize gp = 0;
-        if (g_gpu.flags & OLIVE_GPU_FLAG_INTEL_XE) {
+        if (g_has_bench) {
+            gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_bench.fill_mb_s);
+            a_append(gstr, &gp, sizeof(gstr), "/");
+            gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_bench.copy_mb_s);
+            a_append(gstr, &gp, sizeof(gstr), " MB/s");
+        } else if (g_gpu.flags & OLIVE_GPU_FLAG_INTEL_XE) {
             gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_gpu.eu_count);
-            a_append(gstr, &gp, sizeof(gstr), " EU  ");
+            a_append(gstr, &gp, sizeof(gstr), "EU ");
             gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_gpu.ggtt_mb);
-            a_append(gstr, &gp, sizeof(gstr), " MiB");
+            a_append(gstr, &gp, sizeof(gstr), "M");
         } else {
             gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_gpu.width);
             a_append(gstr, &gp, sizeof(gstr), "x");
             gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_gpu.height);
-            a_append(gstr, &gp, sizeof(gstr), " WC");
         }
-        agfx_draw_text(&g_font_ui15b, 28 + cw + 12, 198, gstr, g_th->info);
+        agfx_draw_text_trunc(&g_font_ui14, 28 + cw + 12, 199, cw - 92, gstr, g_th->info);
+        aui_button((ARect){ 16 + cw + 12 + cw - 82, 191, 72, 26 }, "Bench", true, false);
 
         /* Kernel diagnostic dump */
         aui_card(16, 244, w - 32, h - 258);
@@ -308,6 +317,16 @@ static void mon_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u
     if (evt_type != OLIVE_EVT_MOUSE_BTN || !pressed) return;
     for (int i = 0; i < 6; i++) {
         if (apt_in(x, y, tab_r(g_w, i))) { g_tab = i; g_diag_tab = -1; refresh_diag(sys_get_time_ns()); return; }
+    }
+    if (g_tab == 1 && g_shm->has_sysinfo) {
+        i32 cw = (g_w - 32 - 12) / 2;
+        if (apt_in(x, y, (ARect){ 16 + cw + 12 + cw - 82, 191, 72, 26 })) {
+            if (sys_gpu_ctl(APP_CAP_SYSINFO, OLIVE_GPU_OP_BLIT_BENCH, (u64)&g_bench, 0) == OLIVE_OK) {
+                g_has_bench = true;
+                app_toast(g_bench.hw_engine ? "BCS0 Hardware Bench Complete" : "CPU Fallback Bench Complete");
+            }
+            return;
+        }
     }
     if (g_tab == 2) {
         i32 ry = 72;

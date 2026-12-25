@@ -21,6 +21,7 @@
 #include "input/pointer.h"
 #include "pci/pci.h"
 #include "gpu/intel_xe.h"
+#include "gpu/intel_xe_internal.h"
 #include "usb/xhci.h"
 #include "net/rtw89.h"
 #include "net/rtw89_probe.h"
@@ -925,6 +926,26 @@ i64 syscall_dispatch(SyscallFrame *f) {
 
         case OLIVE_GPU_OP_SET_BRIGHTNESS:
             return intel_xe_set_brightness((u32)a2);
+
+        case OLIVE_GPU_OP_BLIT_FILL: {
+            OliveGpuBlitReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            return xe_bcs_fill(&req);
+        }
+
+        case OLIVE_GPU_OP_BLIT_COPY: {
+            OliveGpuBlitReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            return xe_bcs_copy(&req);
+        }
+
+        case OLIVE_GPU_OP_BLIT_BENCH: {
+            OliveGpuBenchResult res;
+            i64 r = xe_bcs_bench(&res);
+            if (r != OLIVE_OK) return r;
+            if (!copy_to_user(proc, a2, &res, sizeof(res))) return OLIVE_ERR_FAULT;
+            return OLIVE_OK;
+        }
 
         default:
             return OLIVE_ERR_INVAL;

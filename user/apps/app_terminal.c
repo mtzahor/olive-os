@@ -268,6 +268,36 @@ static void cmd_fputest(void) {
     term_println_c(chk == 9539 ? "  SSE2/FPU PASS (pi*e+1 = 9.5397)" : "  SSE2/FPU FAIL", chk == 9539 ? 1 : 5);
 }
 
+static void cmd_gpubench(void) {
+    if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
+    OliveGpuBenchResult res;
+    a_memset(&res, 0, sizeof(res));
+    i64 rc = sys_gpu_ctl(APP_CAP_SYSINFO, OLIVE_GPU_OP_BLIT_BENCH, (u64)&res, 0);
+    if (rc != OLIVE_OK) { term_println_c("  gpu benchmark failed", 5); return; }
+    term_println_c("GPU Blitter Benchmark:", 1);
+    term_println_c(res.hw_engine ? "  Engine:   Intel Xe Gen12 BCS0 (Hardware)"
+                                 : "  Engine:   CPU Software Fallback", 3);
+    char l1[80], l2[80];
+    usize p1 = 0, p2 = 0;
+    a_append(l1, &p1, sizeof(l1), "  Fill:     ");
+    p1 += a_fmt_u64(l1 + p1, sizeof(l1) - p1, res.fill_mb_s);
+    a_append(l1, &p1, sizeof(l1), " MB/s  (");
+    p1 += a_fmt_u64(l1 + p1, sizeof(l1) - p1, res.fill_us);
+    a_append(l1, &p1, sizeof(l1), " us, ");
+    p1 += a_fmt_u64(l1 + p1, sizeof(l1) - p1, res.iterations);
+    a_append(l1, &p1, sizeof(l1), "x1MiB)");
+    a_append(l2, &p2, sizeof(l2), "  Copy:     ");
+    p2 += a_fmt_u64(l2 + p2, sizeof(l2) - p2, res.copy_mb_s);
+    a_append(l2, &p2, sizeof(l2), " MB/s  (");
+    p2 += a_fmt_u64(l2 + p2, sizeof(l2) - p2, res.copy_us);
+    a_append(l2, &p2, sizeof(l2), " us, ");
+    p2 += a_fmt_u64(l2 + p2, sizeof(l2) - p2, res.iterations);
+    a_append(l2, &p2, sizeof(l2), "x1MiB)");
+    term_println_c(l1, 0);
+    term_println_c(l2, 0);
+    term_println_c(res.verified ? "  Verify:   PASS" : "  Verify:   FAIL", res.verified ? 1 : 5);
+}
+
 static void cmd_brightness(const char *arg) {
     if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
     OliveGpuInfo gi;
@@ -345,7 +375,7 @@ static void exec_cmd(const char *raw) {
 
     if (u_strcmp(cmd, "help") == 0) {
         term_println_c("Core:     help  uname  sysinfo  uptime  mem  cpus  ps  caps  apps", 0);
-        term_println_c("Hardware: lspci  lsusb  gpu  brightness  input  klog  ipcbench  fputest", 0);
+        term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  input  klog  ipcbench  fputest", 0);
         term_println_c("RAMFS:    ls  cat <f>  write <f> <txt>  rm <f>", 0);
         term_println_c("Apps:     open <name>  kill <name>  crash [pf|div0|ud]", 0);
         term_println_c("Desktop:  theme <0-3>  wallpaper <0-8>  bootsplash  fps  clear", 0);
@@ -386,6 +416,7 @@ static void exec_cmd(const char *raw) {
     } else if (u_strcmp(cmd, "cpus") == 0) print_diag(OLIVE_DIAG_CPUS, "CPU Cores:");
     else if (u_strcmp(cmd, "lspci") == 0) print_diag(OLIVE_DIAG_PCI, "PCIe Devices:");
     else if (u_strcmp(cmd, "gpu") == 0) print_diag(OLIVE_DIAG_GPU, "Graphics & Display Engine:");
+    else if (u_strcmp(cmd, "gpubench") == 0) cmd_gpubench();
     else if (starts_with(cmd, "brightness")) cmd_brightness(cmd + 10);
     else if (u_strcmp(cmd, "lsusb") == 0 || u_strcmp(cmd, "usb") == 0) print_diag(OLIVE_DIAG_USB, "USB xHCI:");
     else if (u_strcmp(cmd, "input") == 0) print_diag(OLIVE_DIAG_INPUT, "Input & Touchpad:");

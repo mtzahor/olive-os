@@ -347,8 +347,8 @@ bool host_spawn(AppId id, i32 cw, i32 ch, const char *open_arg) {
 
     u32 stride = g_fb_w > 0 ? g_fb_w : 1280U;
     u32 max_h = g_fb_h > 0 ? g_fb_h : 800U;
-    if (stride > 1280U) stride = 1280U;
-    if (max_h > 800U) max_h = 800U;
+    if (stride > 2560U) stride = 2560U;
+    if (max_h > 1600U) max_h = 1600U;
     if ((u32)cw > stride) cw = (i32)stride;
     if ((u32)ch > max_h) ch = (i32)max_h;
 

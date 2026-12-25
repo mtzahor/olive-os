@@ -57,6 +57,8 @@ REQUIRED_MARKERS = [
     "200 round-trips:",
     "Graphics & Display Engine:",
     "Driver:",
+    "GPU Blitter Benchmark:",
+    "Verify:   PASS",
     "SSE2/FPU PASS",
     "olive-gui-ok",
     "Shutting down...",
@@ -101,7 +103,7 @@ def main() -> int:
     sent_cmds = False
     shutdown_sent_at: float | None = None
     commands = [
-        "help", "cpus", "lspci", "gpu", "lsusb", "input", "net", "ping 10.0.2.2", "caps",
+        "help", "cpus", "lspci", "gpu", "gpubench", "lsusb", "input", "net", "ping 10.0.2.2", "caps",
         "ls", "write NOTE.TXT hello-microkernel", "cat NOTE.TXT", "rm NOTE.TXT",
         "ps", "ipcbench", "fputest", "echo olive-gui-ok", "shutdown",
     ]

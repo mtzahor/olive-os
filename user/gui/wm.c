@@ -1,10 +1,13 @@
 #include "gui.h"
 #include "../olive.h"
 
-#define MENUBAR_H      30
+static inline i32 wm_menubar_h(void)   { return (g_fb_w >= 1600U) ? 34 : 30; }
+static inline i32 wm_dock_h(void)      { return (g_fb_w >= 1600U) ? 74 : 68; }
+static inline i32 wm_dock_icon_sz(void){ return (g_fb_w >= 1600U) ? 50 : 44; }
+#define MENUBAR_H      wm_menubar_h()
 #define TITLEBAR_H     38
-#define DOCK_H         68
-#define DOCK_ICON_SZ   44
+#define DOCK_H         wm_dock_h()
+#define DOCK_ICON_SZ   wm_dock_icon_sz()
 #define DOCK_PAD       12
 #define DOCK_MARGIN_B  12
 #define DOCK_GAP       9
@@ -193,12 +196,17 @@ static Rect dock_redraw_rect(void) {
     return (Rect){ d.x - 40, d.y - 68, d.w + 80, d.h + 84 };
 }
 
-static Rect menubar_theme_btn_rect(void) { return (Rect){ (i32)g_fb_w - 68, 4, 26, 22 }; }
-static Rect menubar_power_btn_rect(void) { return (Rect){ (i32)g_fb_w - 36, 4, 26, 22 }; }
+static Rect menubar_theme_btn_rect(void) { i32 h = MENUBAR_H; return (Rect){ (i32)g_fb_w - 68, (h - 22) / 2, 26, 22 }; }
+static Rect menubar_power_btn_rect(void) { i32 h = MENUBAR_H; return (Rect){ (i32)g_fb_w - 36, (h - 22) / 2, 26, 22 }; }
 static Rect menubar_net_pill_rect(void) {
     i32 ilw = gfx_text_w(&g_font_ui12, g_input_badge);
     i32 ix = (i32)g_fb_w - 82 - ilw - 14;
-    return (Rect){ ix - 140, 4, 132, 22 };
+    i32 h = MENUBAR_H;
+    return (Rect){ ix - 140, (h - 22) / 2, 132, 22 };
+}
+static Rect menubar_gpu_pill_rect(void) {
+    Rect np = menubar_net_pill_rect();
+    return (Rect){ np.x - 122, np.y, 114, np.h };
 }
 static Rect power_menu_rect(void) { return (Rect){ (i32)g_fb_w - 180, MENUBAR_H + 6, 170, 12 + 2 * 36 }; }
 static Rect theme_menu_rect(void) {
@@ -207,8 +215,8 @@ static Rect theme_menu_rect(void) {
 }
 static Rect ctx_menu_rect(void)   { return (Rect){ g_ctx_x, g_ctx_y, 228, 12 + 6 * 32 }; }
 static Rect launcher_rect(void) {
-    i32 w = g_fb_w >= 860 ? 760 : (i32)g_fb_w - 48;
-    i32 h = g_fb_h >= 620 ? 500 : (i32)g_fb_h - 110;
+    i32 w = g_fb_w >= 1600U ? 920 : (g_fb_w >= 860 ? 760 : (i32)g_fb_w - 48);
+    i32 h = g_fb_w >= 1600U ? 560 : (g_fb_h >= 620 ? 500 : (i32)g_fb_h - 110);
     return (Rect){ ((i32)g_fb_w - w) / 2, ((i32)g_fb_h - h) / 2 - 14, w, h };
 }
 static Rect snap_rect_for_zone(int zone) {
@@ -545,17 +553,27 @@ static void layout_default_windows(void) {
     g_wins[APP_TERMINAL].open = true;
     g_wins[APP_TERMINAL].z_order = 2;
 
-    /* Curated non-overlapping placements for multi-app showcases on 1280x800 */
-    g_wins[APP_MONITOR].rect = (Rect){ sw - 540, work_top + 12, 512, work_h - 24 };
-    g_wins[APP_CLOCK].rect = (Rect){ 48, work_top + 38, 430, 458 };
-    g_wins[APP_PAINT].rect = (Rect){ sw - 708, work_top + 22, 672, 496 };
-    g_wins[APP_CALENDAR].rect = (Rect){ 36, work_top + 42, 494, 456 };
-    g_wins[APP_CONVERTER].rect = (Rect){ 548, work_top + 42, 376, 456 };
-    g_wins[APP_CALC].rect = (Rect){ sw - 338, work_top + 30, 304, 480 };
-    g_wins[APP_2048].rect = (Rect){ 36, work_top + 28, 376, 480 };
-    g_wins[APP_MINES].rect = (Rect){ 432, work_top + 28, 396, 480 };
-    g_wins[APP_SNAKE].rect = (Rect){ 848, work_top + 28, 396, 480 };
-    g_wins[APP_CRASHLAB].rect = (Rect){ 54, work_top + 40, 560, 450 };
+    /* Curated placements for multi-app showcases (1080p ergonomic vs 1280x800) */
+    if (sw >= 1600) {
+        g_wins[APP_TERMINAL].rect = (Rect){ 72, work_top + 48, 860, 580 };
+        g_wins[APP_TERMINAL].target_rect = g_wins[APP_TERMINAL].rect;
+        g_wins[APP_MONITOR].rect = (Rect){ sw - 696, work_top + 28, 660, 640 };
+        g_wins[APP_BROWSER].rect = (Rect){ (sw - 1120) / 2, work_top + 42, 1120, 720 };
+        g_wins[APP_APPEARANCE].rect = (Rect){ (sw - 960) / 2, work_top + 60, 960, 640 };
+        g_wins[APP_PAINT].rect = (Rect){ sw - 880, work_top + 46, 840, 580 };
+        g_wins[APP_CRASHLAB].rect = (Rect){ 72, work_top + 60, 620, 490 };
+    } else {
+        g_wins[APP_MONITOR].rect = (Rect){ sw - 540, work_top + 12, 512, work_h - 24 };
+        g_wins[APP_CLOCK].rect = (Rect){ 48, work_top + 38, 430, 458 };
+        g_wins[APP_PAINT].rect = (Rect){ sw - 708, work_top + 22, 672, 496 };
+        g_wins[APP_CALENDAR].rect = (Rect){ 36, work_top + 42, 494, 456 };
+        g_wins[APP_CONVERTER].rect = (Rect){ 548, work_top + 42, 376, 456 };
+        g_wins[APP_CALC].rect = (Rect){ sw - 338, work_top + 30, 304, 480 };
+        g_wins[APP_2048].rect = (Rect){ 36, work_top + 28, 376, 480 };
+        g_wins[APP_MINES].rect = (Rect){ 432, work_top + 28, 396, 480 };
+        g_wins[APP_SNAKE].rect = (Rect){ 848, work_top + 28, 396, 480 };
+        g_wins[APP_CRASHLAB].rect = (Rect){ 54, work_top + 40, 560, 450 };
+    }
 }
 
 void wm_init(void) {
@@ -904,6 +922,7 @@ void wm_handle_event(const OliveInputEvent *ev) {
         if (ev->y < MENUBAR_H) {
             if (pt_in_rect(ev->x, ev->y, menubar_power_btn_rect())) { wm_open_power_menu(!g_power_menu); return; }
             if (pt_in_rect(ev->x, ev->y, menubar_theme_btn_rect())) { wm_open_theme_menu(!g_theme_menu); return; }
+            if (g_fb_w >= 1400U && pt_in_rect(ev->x, ev->y, menubar_gpu_pill_rect())) { wm_open_app(APP_MONITOR); return; }
             if (pt_in_rect(ev->x, ev->y, menubar_net_pill_rect())) { wm_open_app_with_arg(APP_BROWSER, "olive://network"); return; }
             return;
         }
@@ -1199,6 +1218,19 @@ static void draw_menubar(void) {
 
     i32 ilw = gfx_text_w(&g_font_ui12, g_input_badge);
     i32 ix = (i32)g_fb_w - 82 - ilw - 14;
+    if (g_fb_w >= 1400U) {
+        Rect gp = menubar_gpu_pill_rect();
+        if (pt_in_rect(g_cur_x, g_cur_y, gp)) gfx_fill_rrect(gp.x, gp.y, gp.w, gp.h, 6, g_th->surface_hover);
+        char gtxt[28];
+        usize gpos = 0;
+        gpos += g_fmt_u64(gtxt + gpos, sizeof(gtxt) - gpos, g_fb_w);
+        g_append(gtxt, &gpos, sizeof(gtxt), "x");
+        gpos += g_fmt_u64(gtxt + gpos, sizeof(gtxt) - gpos, g_fb_h);
+        g_append(gtxt, &gpos, sizeof(gtxt),
+                 (g_gpu_info.flags & OLIVE_GPU_FLAG_INTEL_XE) ? " Xe" : " GOP");
+        gfx_draw_text_center(&g_font_ui12, gp, gtxt,
+                             (g_gpu_info.flags & OLIVE_GPU_FLAG_INTEL_XE) ? g_th->accent : g_th->text_muted);
+    }
     if (g_fb_w >= 1000 && g_has_netd) {
         Rect np = menubar_net_pill_rect();
         if (pt_in_rect(g_cur_x, g_cur_y, np)) gfx_fill_rrect(np.x, np.y, np.w, np.h, 6, g_th->surface_hover);

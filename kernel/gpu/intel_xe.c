@@ -1,4 +1,5 @@
 #include "gpu/intel_xe.h"
+#include "gpu/intel_xe_internal.h"
 #include "pci/pci.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
@@ -359,7 +360,7 @@ static inline void xe_sfence(void) {
     __asm__ volatile("sfence" ::: "memory");
 }
 
-static void xe_clflush_range(void *va, usize len) {
+void xe_clflush_range(void *va, usize len) {
     u8 *p = (u8 *)ALIGN_DOWN((u64)va, 64ULL);
     u8 *end = (u8 *)va + len;
     xe_mfence();
@@ -377,7 +378,7 @@ static void xe_ggtt_flush(void) {
     xe_mfence();
 }
 
-static bool xe_fw_gt_get(void) {
+bool xe_fw_gt_get(void) {
     if (!g_xe.mmio) return false;
     xe_w32(XE_REG_FORCEWAKE_GT_GEN9, (1U << 16) | 1U);
     for (int i = 0; i < 500; i++) {
@@ -388,10 +389,32 @@ static bool xe_fw_gt_get(void) {
     return false;
 }
 
-static void xe_fw_gt_put(void) {
+void xe_fw_gt_put(void) {
     if (!g_xe.mmio) return;
     xe_w32(XE_REG_FORCEWAKE_GT_GEN9, (1U << 16));
     (void)xe_r32(XE_REG_FORCEWAKE_ACK_GT_GEN9);
+}
+
+u32 xe_mmio_r32(u32 reg) {
+    return g_xe.mmio ? xe_r32(reg) : 0xFFFFFFFFU;
+}
+
+void xe_mmio_w32(u32 reg, u32 val) {
+    if (g_xe.mmio) xe_w32(reg, val);
+}
+
+void xe_ggtt_map_pages(usize pte_idx, const u64 *pages, usize count) {
+    if (!g_xe.ggtt || !pages || count == 0 || pte_idx + count > g_xe.ggtt_entries) return;
+    for (usize i = 0; i < count; i++) {
+        g_xe.ggtt[pte_idx + i] = xe_encode_ggtt_pte(pages[i]);
+    }
+    (void)g_xe.ggtt[pte_idx + count - 1];
+    xe_ggtt_flush();
+}
+
+u64 xe_ggtt_read_pte(usize pte_idx) {
+    if (!g_xe.ggtt || pte_idx >= g_xe.ggtt_entries) return 0;
+    return g_xe.ggtt[pte_idx];
 }
 
 static bool xe_ggtt_alloc_init(u64 stolen_bytes, u64 surf0_end) {
@@ -405,7 +428,7 @@ static bool xe_ggtt_alloc_init(u64 stolen_bytes, u64 surf0_end) {
     return g_xe.ggtt_next_pte < g_xe.ggtt_limit_pte;
 }
 
-static usize xe_ggtt_alloc(usize pages, usize align_pages) {
+usize xe_ggtt_alloc(usize pages, usize align_pages) {
     if (!g_xe.ggtt || pages == 0 || g_xe.ggtt_next_pte >= g_xe.ggtt_limit_pte) return 0;
     if (align_pages == 0) align_pages = 1;
     usize pte = ALIGN_UP(g_xe.ggtt_next_pte, align_pages);
@@ -864,6 +887,10 @@ void intel_xe_init(const OliveFramebuffer *fb) {
             xe_init_hw_flip(fb);
         }
         xe_init_hw_cursor();
+        xe_bcs_init(fb, g_xe.surf0_ggtt, g_xe.fb1_pages, g_xe.fb1_page_count);
+        if (xe_bcs_ready()) {
+            g_xe.info.flags |= OLIVE_GPU_FLAG_HW_BLIT;
+        }
     }
 
     xe_probe_backlight();
@@ -937,6 +964,9 @@ bool intel_xe_selftest(void) {
     if (xe_calc_backlight_pct(1000U, 250U, true) != 75U) return false;
     if (xe_calc_backlight_pct(1000U, 600U, false) != 60U) return false;
 
+    /* 8. Gen12 BCS0 Execlist command/LRC encoders */
+    if (!xe_bcs_selftest()) return false;
+
     return true;
 }
 
@@ -952,6 +982,10 @@ void intel_xe_get_info(OliveGpuInfo *out) {
             if (cur_mhz >= 50U && cur_mhz <= 3000U) g_xe.info.gt_mhz_cur = cur_mhz;
         }
     }
+    g_xe.info.blit_count = xe_bcs_blit_count();
+    g_xe.info.blit_fill_mbs = xe_bcs_last_fill_mbs();
+    g_xe.info.blit_copy_mbs = xe_bcs_last_copy_mbs();
+    if (xe_bcs_ready()) g_xe.info.flags |= OLIVE_GPU_FLAG_HW_BLIT;
     *out = g_xe.info;
     spin_unlock_irqrestore(&g_xe.lock, flags);
 }
@@ -1036,6 +1070,8 @@ usize intel_xe_status_text(char *buf, usize cap) {
     sb_append(buf, &p, cap, (gi.flags & OLIVE_GPU_FLAG_HW_FLIP) ? "HW" : "SW");
     sb_append(buf, &p, cap, "  Cur=");
     sb_append(buf, &p, cap, (gi.flags & OLIVE_GPU_FLAG_HW_CURSOR) ? "HW64" : "SW");
+    sb_append(buf, &p, cap, "  Blit=");
+    sb_append(buf, &p, cap, (gi.flags & OLIVE_GPU_FLAG_HW_BLIT) ? "HW" : "SW");
     sb_append(buf, &p, cap, "\n  Panel:    BLC=");
     if (gi.flags & OLIVE_GPU_FLAG_BACKLIGHT) {
         sb_u64(buf, &p, cap, gi.brightness_pct);
@@ -1075,6 +1111,7 @@ usize intel_xe_status_text(char *buf, usize cap) {
         sb_append(buf, &p, cap, " s=");
         sb_hex_compact(buf, &p, cap, g_xe.diag_surflive);
         sb_append(buf, &p, cap, "\n");
+        xe_bcs_diag_text(buf, &p, cap);
     }
     return p;
 }

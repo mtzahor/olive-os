@@ -1,0 +1,757 @@
+#include "gpu/intel_xe_internal.h"
+#include <olive/syscall.h>
+#include "mm/pmm.h"
+#include "mm/heap.h"
+#include "time/timer.h"
+#include "console/kprintf.h"
+#include "sync/spinlock.h"
+#include "arch/x86_64/cpu.h"
+#include "lib/string.h"
+
+/* --------------------------------------------------------------------------
+ * Intel Gen12 BCS0 (Blitter Command Streamer) Execlist Constants
+ * -------------------------------------------------------------------------- */
+#define BCS0_BASE                  0x22000U
+#define BCS_RING_TAIL              (BCS0_BASE + 0x030U)
+#define BCS_RING_HEAD              (BCS0_BASE + 0x034U)
+#define BCS_RING_START             (BCS0_BASE + 0x038U)
+#define BCS_RING_CTL               (BCS0_BASE + 0x03CU)
+#define BCS_RING_ACTHD_UDW         (BCS0_BASE + 0x05CU)
+#define BCS_RING_ACTHD             (BCS0_BASE + 0x074U)
+#define BCS_RING_HWS_PGA           (BCS0_BASE + 0x080U)
+#define BCS_EXECLIST_STATUS_LO     (BCS0_BASE + 0x234U)
+#define BCS_EXECLIST_STATUS_HI     (BCS0_BASE + 0x238U)
+#define BCS_RING_MODE_GEN7         (BCS0_BASE + 0x29CU)
+#define BCS_EXECLIST_SQ_LO0        (BCS0_BASE + 0x510U)
+#define BCS_EXECLIST_SQ_HI0        (BCS0_BASE + 0x514U)
+#define BCS_EXECLIST_SQ_LO1        (BCS0_BASE + 0x518U)
+#define BCS_EXECLIST_SQ_HI1        (BCS0_BASE + 0x51CU)
+#define BCS_EXECLIST_CONTROL       (BCS0_BASE + 0x550U)
+
+#define XE_REG_GUC_STATUS          0x00C000U
+
+#define BCS_GFX_RUN_LIST_ENABLE    ((1U << 31) | (1U << 15))
+#define BCS_EL_CTRL_LOAD           1U
+
+/* MI / 2D Blitter Commands */
+#define MI_NOOP                    0x00000000U
+#define MI_BATCH_BUFFER_END        (0x0AU << 23)
+#define MI_LOAD_REGISTER_IMM       (0x22U << 23)
+#define MI_LRI_FORCE_POSTED        (1U << 12)
+#define MI_LRI_LRM_CS_MMIO         (1U << 19)
+#define MI_FLUSH_DW                (0x26U << 23)
+#define MI_FLUSH_DW_OP_STOREDW     (1U << 14)
+#define MI_FLUSH_DW_USE_GTT        (1U << 2)
+
+#define XY_COLOR_BLT_CMD           ((2U << 29) | (0x50U << 22))
+#define XY_FAST_COPY_BLT_CMD       ((2U << 29) | (0x42U << 22))
+#define BLT_WRITE_RGBA             (3U << 20)
+#define BLT_DEPTH_32               (3U << 24)
+#define BLT_ROP_COLOR_COPY         (0xF0U << 16)
+
+/* PPGTT 48-bit PTE flags */
+#define XE_PPGTT_PRESENT           (1ULL << 0)
+#define XE_PPGTT_RW                (1ULL << 1)
+#define XE_PPGTT_ADDR_MASK         0x000FFFFFFFFFF000ULL
+
+/* BCS0 Virtual Address Map (inside dedicated 48-bit PPGTT) */
+#define XE_PPGTT_FB0_VA            0x000010000000ULL
+#define XE_PPGTT_FB1_VA            0x000012000000ULL
+#define XE_PPGTT_TESTA_VA          0x000014000000ULL
+#define XE_PPGTT_TESTB_VA          0x000014010000ULL
+#define XE_PPGTT_BENCHA_VA         0x000016000000ULL
+#define XE_PPGTT_BENCHB_VA         0x000017000000ULL
+
+#define BCS_RING_PAGES             4U       /* 16 KiB */
+#define BCS_RING_BYTES             (BCS_RING_PAGES * PAGE_SIZE)
+#define BCS_RING_DWORDS            (BCS_RING_BYTES / 4U)
+#define BCS_LRC_PAGES              3U       /* PPHWSP + reg state + tail guard */
+#define BCS_HWSP_FENCE_OFF         0x100U
+#define BCS_TEST_W                 64U
+#define BCS_TEST_H                 64U
+#define BCS_TEST_PAGES             4U       /* 16 KiB */
+#define BCS_BENCH_W                512U
+#define BCS_BENCH_H                512U
+#define BCS_BENCH_BYTES            (BCS_BENCH_W * BCS_BENCH_H * 4U) /* 1 MiB */
+#define BCS_BENCH_PAGES            (BCS_BENCH_BYTES / PAGE_SIZE)    /* 256 */
+
+#define BCS_SW_CTX_ID              1U
+#define BCS_COPY_ENGINE_CLASS      1ULL
+
+/* --------------------------------------------------------------------------
+ * Pure Command & Context Encoders (also exercised by xe_bcs_selftest())
+ * -------------------------------------------------------------------------- */
+static u64 xe_bcs_encode_lrc_desc(u32 ctx_ggtt, u32 sw_ctx_id, u32 sw_counter) {
+    /* Bits [31:12]=LRCA (aligned), [0]=valid, [4:3]=3 (64b/48b PPGTT), [5]=LLC/L3,
+     * [8]=privilege, [47:37]=SW_CTX_ID, [60:55]=SW_COUNTER, [63:61]=COPY_ENGINE(1) */
+    u64 desc = (u64)(ctx_ggtt & 0xFFFFF000U);
+    desc |= (1ULL << 0);
+    desc |= (3ULL << 3);
+    desc |= (1ULL << 5);
+    desc |= (1ULL << 8);
+    desc |= ((u64)(sw_ctx_id & 0x7FFU) << 37);
+    desc |= ((u64)(sw_counter & 0x3FU) << 55);
+    desc |= (BCS_COPY_ENGINE_CLASS << 61);
+    return desc;
+}
+
+static inline u32 lri_cmd(u32 num_regs) {
+    return MI_LOAD_REGISTER_IMM | MI_LRI_FORCE_POSTED | MI_LRI_LRM_CS_MMIO | (2U * num_regs - 1U);
+}
+
+/* Populate Gen12 XCS context image Page 1 following Linux gen12_xcs_offsets.
+ * Returns the dword index of the RING_TAIL value slot. */
+static usize xe_bcs_build_lrc_page1(u32 *reg, u32 ring_ggtt, u32 ring_bytes, u64 pml4_phys) {
+    memset(reg, 0, PAGE_SIZE);
+    usize i = 0;
+
+    /* Block 1: NOP(1) + LRI(13) */
+    reg[i++] = MI_NOOP;
+    reg[i++] = lri_cmd(13);
+
+    reg[i++] = BCS0_BASE + 0x244U; /* CTX_CONTEXT_CONTROL */
+    reg[i++] = (0x0009U << 16) | 0x0009U; /* INHIBIT_SYN_CTX_SWITCH | RESTORE_INHIBIT */
+
+    reg[i++] = BCS0_BASE + 0x034U; /* RING_HEAD */
+    reg[i++] = 0U;
+
+    reg[i++] = BCS0_BASE + 0x030U; /* RING_TAIL */
+    usize tail_slot = i;
+    reg[i++] = 0U;
+
+    reg[i++] = BCS0_BASE + 0x038U; /* RING_START */
+    reg[i++] = ring_ggtt & 0xFFFFF000U;
+
+    reg[i++] = BCS0_BASE + 0x03CU; /* RING_CTL */
+    reg[i++] = (ring_bytes - PAGE_SIZE) | 1U; /* size in 4K pages - 1 encoded + enable */
+
+    reg[i++] = BCS0_BASE + 0x168U; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x140U; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x110U; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x1C0U; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x1C4U; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x1C8U; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x180U; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x2B4U; reg[i++] = 0U;
+
+    for (int n = 0; n < 4; n++) reg[i++] = MI_NOOP;
+
+    /* Block 2: NOP(1) + LRI(9) -> 48-bit PPGTT PML4 stored in PDP0 (0x22270/0x22274) */
+    reg[i++] = MI_NOOP;
+    reg[i++] = lri_cmd(9);
+
+    reg[i++] = BCS0_BASE + 0x3A8U; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x28CU; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x288U; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x284U; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x280U; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x27CU; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x278U; reg[i++] = 0U;
+    reg[i++] = BCS0_BASE + 0x274U; reg[i++] = (u32)(pml4_phys >> 32); /* CTX_PDP0_UDW */
+    reg[i++] = BCS0_BASE + 0x270U; reg[i++] = (u32)(pml4_phys & 0xFFFFFFFFU); /* CTX_PDP0_LDW */
+
+    for (int n = 0; n < 12; n++) reg[i++] = MI_NOOP;
+    reg[i++] = MI_BATCH_BUFFER_END;
+
+    return tail_slot;
+}
+
+static usize xe_bcs_emit_color_blt(u32 *cs, u64 dst_va, u32 pitch_bytes,
+                                   u32 x1, u32 y1, u32 x2, u32 y2, u32 color) {
+    cs[0] = XY_COLOR_BLT_CMD | BLT_WRITE_RGBA | 5U; /* 7 - 2 */
+    cs[1] = BLT_DEPTH_32 | BLT_ROP_COLOR_COPY | (pitch_bytes & 0xFFFFU);
+    cs[2] = (y1 << 16) | (x1 & 0xFFFFU);
+    cs[3] = (y2 << 16) | (x2 & 0xFFFFU);
+    cs[4] = (u32)(dst_va & 0xFFFFFFFFU);
+    cs[5] = (u32)(dst_va >> 32);
+    cs[6] = color;
+    return 7U;
+}
+
+static usize xe_bcs_emit_fast_copy(u32 *cs, u64 dst_va, u32 dst_pitch,
+                                   u32 dx1, u32 dy1, u32 dx2, u32 dy2,
+                                   u64 src_va, u32 src_pitch, u32 sx1, u32 sy1) {
+    cs[0] = XY_FAST_COPY_BLT_CMD | 8U; /* 10 - 2 */
+    cs[1] = BLT_DEPTH_32 | (dst_pitch & 0xFFFFU);
+    cs[2] = (dy1 << 16) | (dx1 & 0xFFFFU);
+    cs[3] = (dy2 << 16) | (dx2 & 0xFFFFU);
+    cs[4] = (u32)(dst_va & 0xFFFFFFFFU);
+    cs[5] = (u32)(dst_va >> 32);
+    cs[6] = (sy1 << 16) | (sx1 & 0xFFFFU);
+    cs[7] = src_pitch & 0xFFFFU;
+    cs[8] = (u32)(src_va & 0xFFFFFFFFU);
+    cs[9] = (u32)(src_va >> 32);
+    return 10U;
+}
+
+static usize xe_bcs_emit_flush_dw(u32 *cs, u32 fence_ggtt, u32 seqno) {
+    cs[0] = MI_FLUSH_DW | MI_FLUSH_DW_OP_STOREDW | 3U; /* 5 - 2 */
+    cs[1] = (fence_ggtt & ~3U) | MI_FLUSH_DW_USE_GTT;
+    cs[2] = 0U;
+    cs[3] = seqno;
+    cs[4] = 0U;
+    return 5U;
+}
+
+/* --------------------------------------------------------------------------
+ * Runtime State
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    Spinlock lock;
+    bool initialized;
+    bool ready;
+
+    u64  pml4_phys;
+    u32  hwsp_ggtt;
+    u64  hwsp_phys;
+    u32  ring_ggtt;
+    u64  ring_pages[BCS_RING_PAGES];
+    u32  ring_tail_bytes;
+    u32  ctx_ggtt;
+    u64  lrc_pages[BCS_LRC_PAGES];
+    usize tail_slot;
+    u32  sw_counter;
+    u32  seqno;
+
+    u32  fb_w;
+    u32  fb_h;
+    u32  fb_pitch;
+    bool has_fb0;
+    bool has_fb1;
+
+    u64  testa_pages[BCS_TEST_PAGES];
+    u64  testb_pages[BCS_TEST_PAGES];
+    u64 *bencha_pages;
+    u64 *benchb_pages;
+
+    u64  blit_count;
+    u32  last_fill_mbs;
+    u32  last_copy_mbs;
+
+    /* Diagnostics */
+    const char *diag_state;
+    u32  diag_head;
+    u32  diag_tail;
+    u32  diag_acthd;
+    u32  diag_status;
+    u32  diag_guc;
+} XeBcsState;
+
+static XeBcsState g_bcs = {
+    .lock = SPINLOCK_INIT,
+    .diag_state = "off",
+};
+
+/* --------------------------------------------------------------------------
+ * 4-Level 48-Bit PPGTT Builder
+ * -------------------------------------------------------------------------- */
+static u64 ppgtt_ensure_table(u64 *parent, u32 idx) {
+    u64 e = parent[idx];
+    if (e & XE_PPGTT_PRESENT) {
+        return e & XE_PPGTT_ADDR_MASK;
+    }
+    u64 next = pmm_alloc_zero();
+    if (!next) return 0;
+    xe_clflush_range(phys_to_virt(next), PAGE_SIZE);
+    parent[idx] = next | XE_PPGTT_PRESENT | XE_PPGTT_RW;
+    xe_clflush_range(&parent[idx], 8);
+    return next;
+}
+
+static bool ppgtt_map_page(u64 va, u64 pa) {
+    u64 *pml4 = (u64 *)phys_to_virt(g_bcs.pml4_phys);
+    u64 pdpt_p = ppgtt_ensure_table(pml4, (u32)((va >> 39) & 0x1FFU));
+    if (!pdpt_p) return false;
+    u64 pd_p = ppgtt_ensure_table((u64 *)phys_to_virt(pdpt_p), (u32)((va >> 30) & 0x1FFU));
+    if (!pd_p) return false;
+    u64 pt_p = ppgtt_ensure_table((u64 *)phys_to_virt(pd_p), (u32)((va >> 21) & 0x1FFU));
+    if (!pt_p) return false;
+    u64 *pt = (u64 *)phys_to_virt(pt_p);
+    u32 idx = (u32)((va >> 12) & 0x1FFU);
+    pt[idx] = (pa & XE_PPGTT_ADDR_MASK) | XE_PPGTT_PRESENT | XE_PPGTT_RW;
+    xe_clflush_range(&pt[idx], 8);
+    return true;
+}
+
+static bool ppgtt_map_pages(u64 base_va, const u64 *pages, usize count) {
+    for (usize i = 0; i < count; i++) {
+        if (!ppgtt_map_page(base_va + (u64)i * PAGE_SIZE, pages[i])) return false;
+    }
+    return true;
+}
+
+static void ring_write_dw(u32 val) {
+    u32 byte_off = g_bcs.ring_tail_bytes;
+    u32 page_idx = byte_off / PAGE_SIZE;
+    u32 page_off = byte_off & (PAGE_SIZE - 1U);
+    u32 *p = (u32 *)((u8 *)phys_to_virt(g_bcs.ring_pages[page_idx]) + page_off);
+    *p = val;
+    g_bcs.ring_tail_bytes = (byte_off + 4U) & (BCS_RING_BYTES - 1U);
+}
+
+static bool bcs_submit_locked(const u32 *cmds, usize dword_count, u32 timeout_ms) {
+    u32 start_tail = g_bcs.ring_tail_bytes;
+    for (usize i = 0; i < dword_count; i++) {
+        ring_write_dw(cmds[i]);
+    }
+    /* Pad to 8-byte boundary */
+    if (g_bcs.ring_tail_bytes & 4U) {
+        ring_write_dw(MI_NOOP);
+    }
+
+    u32 fence_seq = ++g_bcs.seqno;
+    u32 fdw[5];
+    xe_bcs_emit_flush_dw(fdw, g_bcs.hwsp_ggtt + BCS_HWSP_FENCE_OFF, fence_seq);
+    for (int i = 0; i < 5; i++) ring_write_dw(fdw[i]);
+    if (g_bcs.ring_tail_bytes & 4U) ring_write_dw(MI_NOOP);
+
+    /* Flush all ring pages touched */
+    u32 cur = start_tail & ~(PAGE_SIZE - 1U);
+    for (u32 i = 0; i < BCS_RING_PAGES; i++) {
+        xe_clflush_range(phys_to_virt(g_bcs.ring_pages[i]), PAGE_SIZE);
+    }
+    (void)cur;
+
+    /* Update LRC Page 1 RING_TAIL and flush */
+    u32 *reg = (u32 *)phys_to_virt(g_bcs.lrc_pages[1]);
+    reg[g_bcs.tail_slot] = g_bcs.ring_tail_bytes;
+    xe_clflush_range(&reg[g_bcs.tail_slot], 64);
+
+    /* Submit via Gen12 Execlist Submission Queue */
+    g_bcs.sw_counter = (g_bcs.sw_counter + 1U) & 0x3FU;
+    if (g_bcs.sw_counter == 0) g_bcs.sw_counter = 1U;
+    u64 desc = xe_bcs_encode_lrc_desc(g_bcs.ctx_ggtt, BCS_SW_CTX_ID, g_bcs.sw_counter);
+
+    bool fw = xe_fw_gt_get();
+    xe_mmio_w32(BCS_EXECLIST_SQ_LO0, (u32)(desc & 0xFFFFFFFFU));
+    xe_mmio_w32(BCS_EXECLIST_SQ_HI0, (u32)(desc >> 32));
+    xe_mmio_w32(BCS_EXECLIST_SQ_LO1, 0U);
+    xe_mmio_w32(BCS_EXECLIST_SQ_HI1, 0U);
+    xe_mmio_w32(BCS_EXECLIST_CONTROL, BCS_EL_CTRL_LOAD);
+    if (fw) xe_fw_gt_put();
+
+    /* Bounded poll on HWSP fence seqno */
+    volatile u32 *fence_ptr = (volatile u32 *)((u8 *)phys_to_virt(g_bcs.hwsp_phys) + BCS_HWSP_FENCE_OFF);
+    u64 t0 = timer_now_ns();
+    u64 limit_ns = (u64)timeout_ms * 1000000ULL;
+    for (;;) {
+        __asm__ volatile("clflush (%0); mfence" :: "r"((const void *)fence_ptr) : "memory");
+        u32 got = *fence_ptr;
+        if (got == fence_seq || (i32)(got - fence_seq) >= 0) {
+            return true;
+        }
+        if (timer_now_ns() - t0 >= limit_ns) break;
+        cpu_pause();
+    }
+
+    /* Capture failure diagnostics safely */
+    if (xe_fw_gt_get()) {
+        g_bcs.diag_head = xe_mmio_r32(BCS_RING_HEAD);
+        g_bcs.diag_tail = xe_mmio_r32(BCS_RING_TAIL);
+        g_bcs.diag_acthd = xe_mmio_r32(BCS_RING_ACTHD);
+        g_bcs.diag_status = xe_mmio_r32(BCS_EXECLIST_STATUS_LO);
+        g_bcs.diag_guc = xe_mmio_r32(XE_REG_GUC_STATUS);
+        xe_fw_gt_put();
+    }
+    return false;
+}
+
+static bool alloc_page_array(u64 *out, usize count) {
+    for (usize i = 0; i < count; i++) {
+        u64 pa = pmm_alloc_zero();
+        if (!pa) {
+            for (usize j = 0; j < i; j++) { pmm_free_frame(out[j]); out[j] = 0; }
+            return false;
+        }
+        xe_clflush_range(phys_to_virt(pa), PAGE_SIZE);
+        out[i] = pa;
+    }
+    return true;
+}
+
+static bool resolve_surf(u32 surf_id, u64 *out_va, u32 *out_w, u32 *out_h, u32 *out_pitch) {
+    if (surf_id == OLIVE_GPU_SURF_FB0 && g_bcs.has_fb0) {
+        *out_va = XE_PPGTT_FB0_VA; *out_w = g_bcs.fb_w; *out_h = g_bcs.fb_h; *out_pitch = g_bcs.fb_pitch;
+        return true;
+    }
+    if (surf_id == OLIVE_GPU_SURF_FB1 && g_bcs.has_fb1) {
+        *out_va = XE_PPGTT_FB1_VA; *out_w = g_bcs.fb_w; *out_h = g_bcs.fb_h; *out_pitch = g_bcs.fb_pitch;
+        return true;
+    }
+    if (surf_id == OLIVE_GPU_SURF_BENCH && g_bcs.bencha_pages) {
+        *out_va = XE_PPGTT_BENCHA_VA; *out_w = BCS_BENCH_W; *out_h = BCS_BENCH_H; *out_pitch = BCS_BENCH_W * 4U;
+        return true;
+    }
+    return false;
+}
+
+/* --------------------------------------------------------------------------
+ * Public Internal API
+ * -------------------------------------------------------------------------- */
+bool xe_bcs_selftest(void) {
+    /* 1. Gen12 LRC descriptor encoding */
+    u64 d = xe_bcs_encode_lrc_desc(0x05100000U | 0xFFFU, 7U, 3U);
+    if ((d & 0xFFFFF000U) != 0x05100000U) return false;
+    if ((d & 1ULL) == 0 || ((d >> 3) & 3ULL) != 3ULL) return false;
+    if (((d >> 37) & 0x7FFULL) != 7ULL) return false;
+    if (((d >> 55) & 0x3FULL) != 3ULL) return false;
+    if (((d >> 61) & 7ULL) != BCS_COPY_ENGINE_CLASS) return false;
+
+    /* 2. LRC Page 1 builder (exact gen12_xcs_offsets layout) */
+    u32 page1[1024];
+    usize tslot = xe_bcs_build_lrc_page1(page1, 0x05010000U, BCS_RING_BYTES, 0x0000000123456000ULL);
+    if (page1[0] != MI_NOOP) return false;
+    if (page1[1] != lri_cmd(13)) return false;
+    if (page1[tslot - 1] != BCS_RING_TAIL) return false;
+    if (page1[tslot] != 0U) return false;
+    if (page1[tslot + 2] != 0x05010000U) return false;
+
+    /* 3. XY_COLOR_BLT packet */
+    u32 cs[16];
+    if (xe_bcs_emit_color_blt(cs, 0x14000000ULL, 256U, 0, 0, 64, 64, 0xFFA8C66CU) != 7U) return false;
+    if (cs[0] != (XY_COLOR_BLT_CMD | BLT_WRITE_RGBA | 5U)) return false;
+    if (cs[1] != (BLT_DEPTH_32 | BLT_ROP_COLOR_COPY | 256U)) return false;
+    if (cs[6] != 0xFFA8C66CU) return false;
+
+    /* 4. XY_FAST_COPY_BLT packet */
+    if (xe_bcs_emit_fast_copy(cs, 0x14010000ULL, 256U, 0, 0, 64, 64, 0x14000000ULL, 256U, 0, 0) != 10U) {
+        return false;
+    }
+    if (cs[0] != (XY_FAST_COPY_BLT_CMD | 8U)) return false;
+    if (cs[8] != 0x14000000U || cs[9] != 0U) return false;
+
+    /* 5. MI_FLUSH_DW packet */
+    if (xe_bcs_emit_flush_dw(cs, 0x05000100U, 42U) != 5U) return false;
+    if (cs[0] != (MI_FLUSH_DW | MI_FLUSH_DW_OP_STOREDW | 3U)) return false;
+    if (cs[1] != (0x05000100U | MI_FLUSH_DW_USE_GTT)) return false;
+    if (cs[3] != 42U) return false;
+
+    return true;
+}
+
+void xe_bcs_init(const OliveFramebuffer *fb, u32 surf0_ggtt,
+                 const u64 *fb1_pages, usize fb1_count) {
+    memset(&g_bcs, 0, sizeof(g_bcs));
+    spin_init(&g_bcs.lock);
+    g_bcs.diag_state = "init";
+
+    g_bcs.pml4_phys = pmm_alloc_zero();
+    g_bcs.hwsp_phys = pmm_alloc_zero();
+    if (!g_bcs.pml4_phys || !g_bcs.hwsp_phys) { g_bcs.diag_state = "nomem"; return; }
+    xe_clflush_range(phys_to_virt(g_bcs.pml4_phys), PAGE_SIZE);
+    xe_clflush_range(phys_to_virt(g_bcs.hwsp_phys), PAGE_SIZE);
+
+    if (!alloc_page_array(g_bcs.ring_pages, BCS_RING_PAGES) ||
+        !alloc_page_array(g_bcs.lrc_pages, BCS_LRC_PAGES) ||
+        !alloc_page_array(g_bcs.testa_pages, BCS_TEST_PAGES) ||
+        !alloc_page_array(g_bcs.testb_pages, BCS_TEST_PAGES)) {
+        g_bcs.diag_state = "nomem";
+        return;
+    }
+
+    usize hwsp_pte = xe_ggtt_alloc(1, 16);
+    usize ring_pte = xe_ggtt_alloc(BCS_RING_PAGES, 16);
+    usize ctx_pte  = xe_ggtt_alloc(BCS_LRC_PAGES, 16);
+    if (!hwsp_pte || !ring_pte || !ctx_pte) { g_bcs.diag_state = "ggtt"; return; }
+
+    g_bcs.hwsp_ggtt = (u32)(hwsp_pte * PAGE_SIZE);
+    g_bcs.ring_ggtt = (u32)(ring_pte * PAGE_SIZE);
+    g_bcs.ctx_ggtt  = (u32)(ctx_pte * PAGE_SIZE);
+
+    xe_ggtt_map_pages(hwsp_pte, &g_bcs.hwsp_phys, 1);
+    xe_ggtt_map_pages(ring_pte, g_bcs.ring_pages, BCS_RING_PAGES);
+    xe_ggtt_map_pages(ctx_pte, g_bcs.lrc_pages, BCS_LRC_PAGES);
+
+    /* Map scratch test surfaces into 48-bit PPGTT */
+    if (!ppgtt_map_pages(XE_PPGTT_TESTA_VA, g_bcs.testa_pages, BCS_TEST_PAGES) ||
+        !ppgtt_map_pages(XE_PPGTT_TESTB_VA, g_bcs.testb_pages, BCS_TEST_PAGES)) {
+        g_bcs.diag_state = "ppgtt";
+        return;
+    }
+
+    /* Map FB0 (from live GGTT PTEs) and FB1 (if available) into PPGTT */
+    if (fb && fb->width > 0 && fb->height > 0 && fb->pixels_per_scanline > 0) {
+        g_bcs.fb_w = fb->width;
+        g_bcs.fb_h = fb->height;
+        g_bcs.fb_pitch = fb->pixels_per_scanline * 4U;
+        usize fb_pages = (usize)(ALIGN_UP((u64)fb->height * (u64)g_bcs.fb_pitch, PAGE_SIZE) / PAGE_SIZE);
+        if (fb_pages > 0 && fb_pages <= 8192U) {
+            bool ok0 = true;
+            usize s0_pte = (usize)(surf0_ggtt / PAGE_SIZE);
+            for (usize i = 0; i < fb_pages; i++) {
+                u64 pte = xe_ggtt_read_pte(s0_pte + i);
+                if (!(pte & 1ULL)) { ok0 = false; break; }
+                if (!ppgtt_map_page(XE_PPGTT_FB0_VA + (u64)i * PAGE_SIZE, pte & XE_PPGTT_ADDR_MASK)) {
+                    ok0 = false; break;
+                }
+            }
+            g_bcs.has_fb0 = ok0;
+            if (fb1_pages && fb1_count == fb_pages) {
+                g_bcs.has_fb1 = ppgtt_map_pages(XE_PPGTT_FB1_VA, fb1_pages, fb1_count);
+            }
+        }
+    }
+
+    /* Allocate 1 MiB A/B benchmark surfaces */
+    g_bcs.bencha_pages = (u64 *)kzalloc(BCS_BENCH_PAGES * sizeof(u64));
+    g_bcs.benchb_pages = (u64 *)kzalloc(BCS_BENCH_PAGES * sizeof(u64));
+    if (g_bcs.bencha_pages && g_bcs.benchb_pages &&
+        alloc_page_array(g_bcs.bencha_pages, BCS_BENCH_PAGES) &&
+        alloc_page_array(g_bcs.benchb_pages, BCS_BENCH_PAGES)) {
+        (void)ppgtt_map_pages(XE_PPGTT_BENCHA_VA, g_bcs.bencha_pages, BCS_BENCH_PAGES);
+        (void)ppgtt_map_pages(XE_PPGTT_BENCHB_VA, g_bcs.benchb_pages, BCS_BENCH_PAGES);
+    }
+
+    /* Build Gen12 XCS LRC Page 1 and flush */
+    u32 *reg = (u32 *)phys_to_virt(g_bcs.lrc_pages[1]);
+    g_bcs.tail_slot = xe_bcs_build_lrc_page1(reg, g_bcs.ring_ggtt, BCS_RING_BYTES, g_bcs.pml4_phys);
+    xe_clflush_range(reg, PAGE_SIZE);
+
+    /* Enable Execlist submission mode on BCS0 & set HWSP PGA */
+    if (!xe_fw_gt_get()) { g_bcs.diag_state = "fw"; return; }
+    g_bcs.diag_guc = xe_mmio_r32(XE_REG_GUC_STATUS);
+    xe_mmio_w32(BCS_RING_MODE_GEN7, BCS_GFX_RUN_LIST_ENABLE);
+    xe_mmio_w32(BCS_RING_HWS_PGA, g_bcs.hwsp_ggtt);
+    (void)xe_mmio_r32(BCS_RING_HWS_PGA);
+    xe_fw_gt_put();
+
+    g_bcs.initialized = true;
+
+    /* Run real hardware smoke test: fill TESTA + fast-copy TESTB<-TESTA + fence */
+    u32 cmds[17];
+    const u32 test_color = 0xFFA8C66CU;
+    usize n = 0;
+    n += xe_bcs_emit_color_blt(cmds + n, XE_PPGTT_TESTA_VA, BCS_TEST_W * 4U,
+                               0, 0, BCS_TEST_W, BCS_TEST_H, test_color);
+    n += xe_bcs_emit_fast_copy(cmds + n, XE_PPGTT_TESTB_VA, BCS_TEST_W * 4U,
+                               0, 0, BCS_TEST_W, BCS_TEST_H,
+                               XE_PPGTT_TESTA_VA, BCS_TEST_W * 4U, 0, 0);
+
+    if (!bcs_submit_locked(cmds, n, 30)) {
+        g_bcs.diag_state = "tout";
+        kprintf("[GPU]  BCS0 smoke test timeout (head=0x%x tail=0x%x act=0x%x st=0x%x guc=0x%x)\n",
+                g_bcs.diag_head, g_bcs.diag_tail, g_bcs.diag_acthd, g_bcs.diag_status, g_bcs.diag_guc);
+        return;
+    }
+
+    for (u32 i = 0; i < BCS_TEST_PAGES; i++) {
+        xe_clflush_range(phys_to_virt(g_bcs.testa_pages[i]), PAGE_SIZE);
+        xe_clflush_range(phys_to_virt(g_bcs.testb_pages[i]), PAGE_SIZE);
+    }
+    const u32 *ta0 = (const u32 *)phys_to_virt(g_bcs.testa_pages[0]);
+    const u32 *taL = (const u32 *)phys_to_virt(g_bcs.testa_pages[BCS_TEST_PAGES - 1]);
+    const u32 *tb0 = (const u32 *)phys_to_virt(g_bcs.testb_pages[0]);
+    const u32 *tbL = (const u32 *)phys_to_virt(g_bcs.testb_pages[BCS_TEST_PAGES - 1]);
+    if (ta0[0] != test_color || taL[1023] != test_color ||
+        tb0[0] != test_color || tbL[1023] != test_color) {
+        g_bcs.diag_state = "vrfy";
+        kprintf("[GPU]  BCS0 pixel verify mismatch (a0=0x%x b0=0x%x)\n", ta0[0], tb0[0]);
+        return;
+    }
+
+    g_bcs.ready = true;
+    g_bcs.blit_count = 2;
+    g_bcs.diag_state = "ok";
+    kprintf("[GPU]  BCS0 Gen12 Execlist blitter online (48-bit PPGTT verified)\n");
+}
+
+bool xe_bcs_ready(void) { return g_bcs.ready; }
+u64  xe_bcs_blit_count(void) { return g_bcs.blit_count; }
+u32  xe_bcs_last_fill_mbs(void) { return g_bcs.last_fill_mbs; }
+u32  xe_bcs_last_copy_mbs(void) { return g_bcs.last_copy_mbs; }
+
+i64 xe_bcs_fill(const OliveGpuBlitReq *req) {
+    if (!g_bcs.ready || !req || req->width == 0 || req->height == 0) return OLIVE_ERR_NOTFOUND;
+    u64 dst_va = 0; u32 dw = 0, dh = 0, dp = 0;
+    if (!resolve_surf(req->dst_surf, &dst_va, &dw, &dh, &dp)) return OLIVE_ERR_INVAL;
+    if (req->dst_x >= dw || req->dst_y >= dh ||
+        req->dst_x + req->width > dw || req->dst_y + req->height > dh) return OLIVE_ERR_INVAL;
+
+    u64 flags = spin_lock_irqsave(&g_bcs.lock);
+    u32 cmds[7];
+    usize n = xe_bcs_emit_color_blt(cmds, dst_va, dp, req->dst_x, req->dst_y,
+                                    req->dst_x + req->width, req->dst_y + req->height,
+                                    req->color_argb);
+    bool ok = bcs_submit_locked(cmds, n, 25);
+    if (ok) g_bcs.blit_count++;
+    spin_unlock_irqrestore(&g_bcs.lock, flags);
+    return ok ? OLIVE_OK : OLIVE_ERR_AGAIN;
+}
+
+i64 xe_bcs_copy(const OliveGpuBlitReq *req) {
+    if (!g_bcs.ready || !req || req->width == 0 || req->height == 0) return OLIVE_ERR_NOTFOUND;
+    u64 dst_va = 0, src_va = 0; u32 dw = 0, dh = 0, dp = 0, sw = 0, sh = 0, sp = 0;
+    if (!resolve_surf(req->dst_surf, &dst_va, &dw, &dh, &dp)) return OLIVE_ERR_INVAL;
+    if (!resolve_surf(req->src_surf, &src_va, &sw, &sh, &sp)) return OLIVE_ERR_INVAL;
+    if (req->dst_x + req->width > dw || req->dst_y + req->height > dh ||
+        req->src_x + req->width > sw || req->src_y + req->height > sh) return OLIVE_ERR_INVAL;
+
+    u64 flags = spin_lock_irqsave(&g_bcs.lock);
+    u32 cmds[10];
+    usize n = xe_bcs_emit_fast_copy(cmds, dst_va, dp, req->dst_x, req->dst_y,
+                                    req->dst_x + req->width, req->dst_y + req->height,
+                                    src_va, sp, req->src_x, req->src_y);
+    bool ok = bcs_submit_locked(cmds, n, 25);
+    if (ok) g_bcs.blit_count++;
+    spin_unlock_irqrestore(&g_bcs.lock, flags);
+    return ok ? OLIVE_OK : OLIVE_ERR_AGAIN;
+}
+
+i64 xe_bcs_bench(OliveGpuBenchResult *out) {
+    if (!out) return OLIVE_ERR_INVAL;
+    memset(out, 0, sizeof(*out));
+    out->bytes_per_op = BCS_BENCH_BYTES;
+
+    if (g_bcs.ready && g_bcs.bencha_pages && g_bcs.benchb_pages) {
+        const u32 iters = 32U;
+        const u32 pat = 0xFF7CA854U;
+        u64 flags = spin_lock_irqsave(&g_bcs.lock);
+        u32 cmds[10];
+
+        u64 t0 = timer_now_ns();
+        for (u32 i = 0; i < iters; i++) {
+            usize n = xe_bcs_emit_color_blt(cmds, XE_PPGTT_BENCHA_VA, BCS_BENCH_W * 4U,
+                                            0, 0, BCS_BENCH_W, BCS_BENCH_H, pat);
+            if (!bcs_submit_locked(cmds, n, 40)) {
+                spin_unlock_irqrestore(&g_bcs.lock, flags);
+                return OLIVE_ERR_AGAIN;
+            }
+        }
+        u64 fill_ns = timer_now_ns() - t0;
+
+        t0 = timer_now_ns();
+        for (u32 i = 0; i < iters; i++) {
+            usize n = xe_bcs_emit_fast_copy(cmds, XE_PPGTT_BENCHB_VA, BCS_BENCH_W * 4U,
+                                            0, 0, BCS_BENCH_W, BCS_BENCH_H,
+                                            XE_PPGTT_BENCHA_VA, BCS_BENCH_W * 4U, 0, 0);
+            if (!bcs_submit_locked(cmds, n, 40)) {
+                spin_unlock_irqrestore(&g_bcs.lock, flags);
+                return OLIVE_ERR_AGAIN;
+            }
+        }
+        u64 copy_ns = timer_now_ns() - t0;
+        g_bcs.blit_count += iters * 2ULL;
+
+        xe_clflush_range(phys_to_virt(g_bcs.benchb_pages[0]), 64);
+        xe_clflush_range(phys_to_virt(g_bcs.benchb_pages[BCS_BENCH_PAGES - 1]), PAGE_SIZE);
+        const u32 *b0 = (const u32 *)phys_to_virt(g_bcs.benchb_pages[0]);
+        const u32 *bL = (const u32 *)phys_to_virt(g_bcs.benchb_pages[BCS_BENCH_PAGES - 1]);
+        bool verified = (b0[0] == pat && bL[1023] == pat);
+
+        u64 fill_us = fill_ns / 1000ULL; if (fill_us == 0) fill_us = 1;
+        u64 copy_us = copy_ns / 1000ULL; if (copy_us == 0) copy_us = 1;
+        u64 total_b = (u64)BCS_BENCH_BYTES * (u64)iters;
+        u32 fill_mbs = (u32)((total_b * 1000000ULL) / (fill_us * 1048576ULL));
+        u32 copy_mbs = (u32)((total_b * 1000000ULL) / (copy_us * 1048576ULL));
+
+        g_bcs.last_fill_mbs = fill_mbs;
+        g_bcs.last_copy_mbs = copy_mbs;
+        spin_unlock_irqrestore(&g_bcs.lock, flags);
+
+        out->hw_engine = 1U;
+        out->iterations = iters;
+        out->fill_us = (u32)fill_us;
+        out->copy_us = (u32)copy_us;
+        out->fill_mb_s = fill_mbs;
+        out->copy_mb_s = copy_mbs;
+        out->verified = verified ? 1U : 0U;
+        return OLIVE_OK;
+    }
+
+    /* CPU 64-bit integer software fallback (used in QEMU & non-BCS systems) */
+    const u32 iters = 8U;
+    const u32 pat32 = 0xFF7CA854U;
+    const u64 pat64 = ((u64)pat32 << 32) | (u64)pat32;
+    u64 *pa_arr = (u64 *)kzalloc(BCS_BENCH_PAGES * sizeof(u64));
+    u64 *pb_arr = (u64 *)kzalloc(BCS_BENCH_PAGES * sizeof(u64));
+    if (!pa_arr || !pb_arr) {
+        if (pa_arr) kfree(pa_arr);
+        if (pb_arr) kfree(pb_arr);
+        return OLIVE_ERR_NOMEM;
+    }
+    if (!alloc_page_array(pa_arr, BCS_BENCH_PAGES) || !alloc_page_array(pb_arr, BCS_BENCH_PAGES)) {
+        for (usize i = 0; i < BCS_BENCH_PAGES; i++) {
+            if (pa_arr[i]) pmm_free_frame(pa_arr[i]);
+            if (pb_arr[i]) pmm_free_frame(pb_arr[i]);
+        }
+        kfree(pa_arr);
+        kfree(pb_arr);
+        return OLIVE_ERR_NOMEM;
+    }
+
+    u64 t0 = timer_now_ns();
+    for (u32 it = 0; it < iters; it++) {
+        for (usize p = 0; p < BCS_BENCH_PAGES; p++) {
+            u64 *dst = (u64 *)phys_to_virt(pa_arr[p]);
+            for (usize k = 0; k < PAGE_SIZE / 8U; k++) dst[k] = pat64;
+        }
+    }
+    u64 fill_ns = timer_now_ns() - t0;
+
+    t0 = timer_now_ns();
+    for (u32 it = 0; it < iters; it++) {
+        for (usize p = 0; p < BCS_BENCH_PAGES; p++) {
+            memcpy(phys_to_virt(pb_arr[p]), phys_to_virt(pa_arr[p]), PAGE_SIZE);
+        }
+    }
+    u64 copy_ns = timer_now_ns() - t0;
+
+    const u32 *b0 = (const u32 *)phys_to_virt(pb_arr[0]);
+    const u32 *bL = (const u32 *)phys_to_virt(pb_arr[BCS_BENCH_PAGES - 1]);
+    bool verified = (b0[0] == pat32 && bL[1023] == pat32);
+
+    for (usize i = 0; i < BCS_BENCH_PAGES; i++) {
+        pmm_free_frame(pa_arr[i]);
+        pmm_free_frame(pb_arr[i]);
+    }
+    kfree(pa_arr);
+    kfree(pb_arr);
+
+    u64 fill_us = fill_ns / 1000ULL; if (fill_us == 0) fill_us = 1;
+    u64 copy_us = copy_ns / 1000ULL; if (copy_us == 0) copy_us = 1;
+    u64 total_b = (u64)BCS_BENCH_BYTES * (u64)iters;
+    u32 fill_mbs = (u32)((total_b * 1000000ULL) / (fill_us * 1048576ULL));
+    u32 copy_mbs = (u32)((total_b * 1000000ULL) / (copy_us * 1048576ULL));
+
+    g_bcs.last_fill_mbs = fill_mbs;
+    g_bcs.last_copy_mbs = copy_mbs;
+
+    out->hw_engine = 0U;
+    out->iterations = iters;
+    out->fill_us = (u32)fill_us;
+    out->copy_us = (u32)copy_us;
+    out->fill_mb_s = fill_mbs;
+    out->copy_mb_s = copy_mbs;
+    out->verified = verified ? 1U : 0U;
+    return OLIVE_OK;
+}
+
+static void bcs_append(char *buf, usize *pos, usize cap, const char *s) {
+    while (*s && *pos + 1 < cap) buf[(*pos)++] = *s++;
+    if (cap) buf[*pos] = 0;
+}
+
+static void bcs_hex_c(char *buf, usize *pos, usize cap, u64 v) {
+    static const char h[] = "0123456789abcdef";
+    char tmp[16]; int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    else while (v > 0) { tmp[n++] = h[v & 0xFU]; v >>= 4; }
+    while (n > 0 && *pos + 1 < cap) buf[(*pos)++] = tmp[--n];
+    if (cap) buf[*pos] = 0;
+}
+
+void xe_bcs_diag_text(char *buf, usize *pos, usize cap) {
+    bcs_append(buf, pos, cap, "  BCS0:     ");
+    bcs_append(buf, pos, cap, g_bcs.diag_state ? g_bcs.diag_state : "off");
+    if (!g_bcs.ready && g_bcs.initialized) {
+        bcs_append(buf, pos, cap, " h=");
+        bcs_hex_c(buf, pos, cap, g_bcs.diag_head);
+        bcs_append(buf, pos, cap, " st=");
+        bcs_hex_c(buf, pos, cap, g_bcs.diag_status);
+        bcs_append(buf, pos, cap, " g=");
+        bcs_hex_c(buf, pos, cap, g_bcs.diag_guc);
+    } else if (g_bcs.ready && g_bcs.last_copy_mbs > 0) {
+        bcs_append(buf, pos, cap, " fill/copy ready");
+    }
+    bcs_append(buf, pos, cap, "\n");
+}
