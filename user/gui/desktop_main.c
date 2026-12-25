@@ -72,7 +72,9 @@ int main(void) {
     wm_init();
 
     if (wp_prev) {
+        wm_set_hw_cursor_visible(false);
         bootsplash_play(false);
+        wm_set_hw_cursor_visible(true);
     }
 
     /* Wait for out-of-process Terminal to render its first frame */

@@ -378,6 +378,12 @@ void wm_set_theme(ThemeId id) {
     g_dirty_all = true;
 }
 
+void wm_set_hw_cursor_visible(bool visible) {
+    if (g_hw_cursor_active) {
+        sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_CURSOR_ENABLE, visible ? 1ULL : 0ULL, 0);
+    }
+}
+
 void wm_play_bootsplash(void) {
     if (g_wp_prev) {
         if (g_hw_cursor_active) {

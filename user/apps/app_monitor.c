@@ -204,7 +204,16 @@ static void mon_draw(i32 w, i32 h) {
         draw_badge(28, 126, bw, "VBlank Sync", (g_gpu.flags & OLIVE_GPU_FLAG_VBLANK) != 0);
         draw_badge(28 + (bw + 6), 126, bw, "HW Page Flip", (g_gpu.flags & OLIVE_GPU_FLAG_HW_FLIP) != 0);
         draw_badge(28 + (bw + 6) * 2, 126, bw, "HW Cursor", (g_gpu.flags & OLIVE_GPU_FLAG_HW_CURSOR) != 0);
-        draw_badge(28 + (bw + 6) * 3, 126, bw, "Backlight PWM", (g_gpu.flags & OLIVE_GPU_FLAG_BACKLIGHT) != 0);
+        char blc_lbl[20];
+        if (g_gpu.flags & OLIVE_GPU_FLAG_BACKLIGHT) {
+            usize bp = 0;
+            a_append(blc_lbl, &bp, sizeof(blc_lbl), "BLC ");
+            bp += a_fmt_u64(blc_lbl + bp, sizeof(blc_lbl) - bp, g_gpu.brightness_pct);
+            a_append(blc_lbl, &bp, sizeof(blc_lbl), "%");
+        } else {
+            a_strcpy(blc_lbl, "Backlight PWM", sizeof(blc_lbl));
+        }
+        draw_badge(28 + (bw + 6) * 3, 126, bw, blc_lbl, (g_gpu.flags & OLIVE_GPU_FLAG_BACKLIGHT) != 0);
 
         /* Counters & GT Memory row */
         i32 cw = (w - 32 - 12) / 2;

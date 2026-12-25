@@ -181,6 +181,7 @@ void wm_show_toast(const char *msg);
 void wm_open_power_menu(bool open);
 void wm_open_theme_menu(bool open);
 void wm_set_brightness(u32 pct);
+void wm_set_hw_cursor_visible(bool visible);
 void wm_toggle_launcher(void);
 void wm_set_subtitle(AppId id, const char *sub);
 void wm_on_app_crashed(AppId id, const OliveProcStatus *pst);
