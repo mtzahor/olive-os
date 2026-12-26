@@ -1,4 +1,6 @@
 #include "posix_sh.h"
+#include "man_pages.h"
+#include "vi_editor.h"
 
 /* Freestanding pure-integer POSIX builtins & core utilities.
  * Zero libc, zero malloc, zero float/SSE, zero unsafe C APIs. */
@@ -1881,6 +1883,7 @@ bool psh_is_builtin_or_util(const char *name) {
         "strings", "seq", "yes", "xargs", "awk", "base64",
         "uname", "hostname", "whoami", "id", "nproc", "free", "uptime", "date",
         "dmesg", "reboot", "poweroff", "shutdown",
+        "man", "apropos", "whatis", "vi", "view", "ex",
         NULL
     };
     for (int i = 0; k_cmds[i]; i++) {
@@ -2150,6 +2153,24 @@ i32 psh_dispatch_cmd(PosixShell *sh, const char *raw_cmd, int argc, char **argv,
         psh_buf_puts(out, "Shutting down...\n");
         if (sh->ops.power_action) sh->ops.power_action(sh->ops.ctx, PSH_PWR_POWEROFF);
         return 0;
+    }
+
+    if (psh_strcmp(c, "man") == 0) return man_cmd_man(sh, argc, argv, out, err);
+    if (psh_strcmp(c, "apropos") == 0) return man_cmd_apropos(sh, argc, argv, out, err);
+    if (psh_strcmp(c, "whatis") == 0) return man_cmd_whatis(sh, argc, argv, out, err);
+    if (psh_strcmp(c, "vi") == 0 || psh_strcmp(c, "view") == 0 || psh_strcmp(c, "ex") == 0) {
+        bool has_c = false;
+        bool ro = (psh_strcmp(c, "view") == 0);
+        const char *file = NULL;
+        for (int i = 1; i < argc; i++) {
+            if (psh_strcmp(argv[i], "-c") == 0) { has_c = true; if (i + 1 < argc) i++; }
+            else if (psh_strcmp(argv[i], "-R") == 0) { ro = true; }
+            else if (argv[i][0] != '-') { file = argv[i]; }
+        }
+        if (has_c || sh->in_pipeline || psh_strcmp(c, "ex") == 0 || !sh->ops.launch_vi) {
+            return vi_cmd_batch(sh, argc, argv, out, err);
+        }
+        return sh->ops.launch_vi(sh->ops.ctx, file, ro);
     }
 
     psh_buf_puts(err, c);

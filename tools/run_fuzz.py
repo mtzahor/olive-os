@@ -58,7 +58,12 @@ TARGETS = {
     },
     "posix_sh": {
         "harness": "tests/fuzz/fuzz_posix_sh.c",
-        "sources": ["user/lib/posix_sh.c", "user/lib/posix_cmds.c"],
+        "sources": ["user/lib/posix_sh.c", "user/lib/posix_cmds.c", "user/lib/man_pages.c", "user/lib/vi_editor.c"],
+        "includes": ["include", "user/lib", "tests/fuzz/mocks"],
+    },
+    "vi_man": {
+        "harness": "tests/fuzz/fuzz_vi_man.c",
+        "sources": ["user/lib/posix_sh.c", "user/lib/posix_cmds.c", "user/lib/man_pages.c", "user/lib/vi_editor.c"],
         "includes": ["include", "user/lib", "tests/fuzz/mocks"],
     },
 }
@@ -207,6 +212,16 @@ def ensure_seeds(name: str) -> Path:
             b"case foo in f*) echo matched ;; esac\n"
             b"echo -n olive | base64 | base64 -d\n"
             b"seq 1 5 | awk '{s+=$1} END {print s}'\n"
+            b"man vi | head -n 5\n"
+            b"vi -c 'a hello' -c '1s/hello/world/' -c 'wq' /tmp/f\n"
+        )
+    elif name == "vi_man":
+        (sdir / "roff.1").write_bytes(
+            b"\x01.TH DEMO 1\n.SH NAME\ndemo \\- sample\n.SH DESCRIPTION\n"
+            b".TP\n.B -v\nVerbose output.\n"
+        )
+        (sdir / "keys.bin").write_bytes(
+            b"\x00ihello world\x080dw:%s/world/olive/g\n:u\n"
         )
     return sdir
 

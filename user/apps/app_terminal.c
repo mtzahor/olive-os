@@ -1,6 +1,7 @@
 #include "app_sdk.h"
 #include "../lib/acpi_user.h"
 #include "../lib/posix_sh.h"
+#include "../lib/vi_editor.h"
 
 #define TERM_MAX_LINES 320
 #define TERM_MAX_COLS  120
@@ -28,6 +29,8 @@ static u64  g_curl_va = 0;
 static PosixShell g_sh;
 static PshBuf *g_hook_out = NULL;
 static PshBuf *g_hook_err = NULL;
+static ViEditor g_vi;
+static bool g_vi_active = false;
 
 static void serial_write_chunked(const char *s, usize len) {
     usize off = 0;
@@ -914,6 +917,15 @@ static int find_app_id(const char *s) {
     return -1;
 }
 
+static bool is_man_heading(const char *s, usize len) {
+    return (len == 4 && psh_strncmp(s, "NAME", 4) == 0) ||
+           (len == 8 && psh_strncmp(s, "SYNOPSIS", 8) == 0) ||
+           (len == 11 && psh_strncmp(s, "DESCRIPTION", 11) == 0) ||
+           (len == 7 && psh_strncmp(s, "OPTIONS", 7) == 0) ||
+           (len == 8 && psh_strncmp(s, "EXAMPLES", 8) == 0) ||
+           (len == 8 && psh_strncmp(s, "SEE ALSO", 8) == 0);
+}
+
 static void term_sh_write(void *ctx, const char *data, usize len, bool is_err) {
     (void)ctx;
     if (!data || len == 0) return;
@@ -922,14 +934,19 @@ static void term_sh_write(void *ctx, const char *data, usize len, bool is_err) {
     for (usize i = 0; i < len; i++) {
         if (data[i] == '\n' || p + 1 >= TERM_MAX_COLS) {
             cur[p] = 0;
-            push_line(cur, is_err ? 5 : 0);
+            u8 col = is_err ? 5 : (is_man_heading(cur, p) ? 1 : 0);
+            push_line(cur, col);
             p = 0;
             if (data[i] != '\n') cur[p++] = data[i];
         } else if (data[i] != '\r') {
             cur[p++] = data[i];
         }
     }
-    if (p > 0) { cur[p] = 0; push_line(cur, is_err ? 5 : 0); }
+    if (p > 0) {
+        cur[p] = 0;
+        u8 col = is_err ? 5 : (is_man_heading(cur, p) ? 1 : 0);
+        push_line(cur, col);
+    }
     if (g_mirror_serial) {
         serial_write_chunked(data, len);
         if (data[len - 1] != '\n') sys_debug_write(APP_CAP_CONSOLE, "\n", 1);
@@ -982,6 +999,15 @@ static i64 term_sh_diag(void *ctx, u32 kind, char *buf, usize cap) {
 static u64  term_sh_time(void *ctx) { (void)ctx; return sys_get_time_ns(); }
 static void term_sh_sleep(void *ctx, u64 ms) { (void)ctx; sys_sleep_ms(ms); }
 static u32  term_sh_pid(void *ctx) { (void)ctx; return g_shm ? g_shm->app_pid : 0; }
+static i32 term_launch_vi(void *ctx, const char *path, bool readonly) {
+    (void)ctx;
+    vi_init(&g_vi, &g_sh, readonly);
+    (void)vi_open(&g_vi, path ? path : "");
+    g_vi_active = true;
+    app_request_redraw();
+    return 0;
+}
+
 static void term_sh_power(void *ctx, u32 act) {
     (void)ctx;
     if (act == PSH_PWR_REBOOT) app_send_action(ACT_REBOOT, 0, NULL);
@@ -1004,6 +1030,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
         if (argc >= 2 && u_strcmp(argv[1], "posix") == 0) {
             term_println_c("POSIX Builtins:  : true false echo printf cd pwd export unset env set shift alias unalias read", 3);
             term_println_c("                 test [ expr eval . source sh type which command history clear sleep time exit", 3);
+            term_println_c("Editor & Docs:   vi view ex  man [sec] <topic>  apropos <kw>  whatis <topic>", 1);
             term_println_c("Files & Dirs:    ls mkdir rmdir touch cp mv rm cat stat chmod basename dirname realpath", 0);
             term_println_c("                 find tree du df cmp diff cksum   (unified / RAMFS + /mnt/volN RO FAT32)", 0);
             term_println_c("Text & Streams:  head tail wc grep egrep fgrep sed cut tr sort uniq tee nl rev tac fold", 0);
@@ -1012,7 +1039,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
             term_println_c("Syntax:          |  >  >>  <  <<<  2>  2>&1  ;  &&  ||  '...'  \"...\"  $VAR  ${VAR:-d}", 1);
             term_println_c("                 $((expr))  $(cmd)  `cmd`  * ? [...]  if/elif/else/fi  for/while/until  case", 1);
         } else {
-            term_println_c("Core:     help [posix]  uname  sysinfo  uptime  mem  cpus  ps  caps  apps", 0);
+            term_println_c("Core:     help [posix]  man <topic>  apropos  whatis  vi [file]  view  uname  ps  caps", 0);
             term_println_c("POSIX:    sh  ls  cd  pwd  mkdir  cp  mv  rm  cat  grep  sed  awk  sort  wc  find  base64", 1);
             term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  audio  volume  beep  chime  acpi", 0);
             term_println_c("Storage:  lsblk  diskls [vol] [path]  diskcat <vol> <path>  (/mnt/vol0 in POSIX)", 0);
@@ -1166,12 +1193,13 @@ static void term_init(void) {
     ops.sleep_ms = term_sh_sleep;
     ops.get_pid = term_sh_pid;
     ops.power_action = term_sh_power;
+    ops.launch_vi = term_launch_vi;
     ops.native_hook = term_native_hook;
     psh_init(&g_sh, &ops);
 
     push_line("Olive Desktop Terminal  //  Isolated Ring 3 POSIX Shell", 1);
     push_line("Own CR3 + CapTable + Crash Shield  |  Unified / RAMFS + /mnt/volN (RO)", 2);
-    push_line("Type 'help', 'help posix', 'ls', or 'sh /home/demo.sh'.", 3);
+    push_line("Type 'help', 'man vi', 'vi /home/demo.sh', or 'sh /home/demo.sh'.", 3);
     push_line("", 0);
     app_set_tick(500);
 }
@@ -1187,7 +1215,139 @@ static u32 tag_col(u8 t) {
     }
 }
 
+static u32 vi_mode_color(ViMode m) {
+    switch (m) {
+    case VI_MODE_INSERT:      return g_th->ok;
+    case VI_MODE_REPLACE:     return g_th->danger;
+    case VI_MODE_VISUAL:
+    case VI_MODE_VISUAL_LINE: return g_th->warn;
+    case VI_MODE_COMMAND:
+    case VI_MODE_SEARCH:      return g_th->info;
+    default:                  return g_th->accent;
+    }
+}
+
+static void term_draw_vi(i32 w, i32 h) {
+    const i32 status_h = 24;
+    const i32 cmd_h = 22;
+    const i32 body_h = h - status_h - cmd_h;
+    const i32 lh = 17;
+    const i32 cw = agfx_text_w(&g_font_mono13, "M");
+    const i32 char_w = cw > 0 ? cw : 8;
+    const i32 gutter_w = g_vi.show_numbers ? 46 : 10;
+    const i32 text_x = gutter_w + 8;
+    i32 vis_rows = (body_h - 12) / lh;
+    if (vis_rows < 1) vis_rows = 1;
+    i32 vis_cols = (w - text_x - 10) / char_w;
+    if (vis_cols < 10) vis_cols = 10;
+    g_vi.view_cols = vis_cols;
+    vi_ensure_visible(&g_vi, vis_rows);
+
+    agfx_fill_rect(0, 0, w, body_h, g_th->term_bg);
+    if (g_vi.show_numbers) {
+        agfx_fill_rect(0, 0, gutter_w, body_h, g_th->card_bg);
+        agfx_vline(gutter_w, 0, body_h, g_th->border_subtle);
+    }
+
+    agfx_set_clip((ARect){ 0, 0, w, body_h });
+    for (i32 r = 0; r < vis_rows; r++) {
+        i32 line_idx = g_vi.top_row + r;
+        i32 y = 6 + r * lh;
+        if (line_idx >= g_vi.line_count) {
+            agfx_draw_text(&g_font_mono13, text_x, y, "~", g_th->text_muted);
+            continue;
+        }
+        if (g_vi.show_numbers) {
+            char nb[12]; psh_fmt_i64(nb, sizeof(nb), line_idx + 1);
+            i32 nw = agfx_text_w(&g_font_mono13, nb);
+            u32 ncol = (line_idx == g_vi.cur_row) ? g_th->accent : g_th->text_muted;
+            agfx_draw_text(&g_font_mono13, gutter_w - nw - 6, y, nb, ncol);
+        }
+
+        const char *ls = g_vi.lines[line_idx];
+        i32 llen = (i32)psh_strlen(ls);
+        if (line_idx == g_vi.cur_row && g_vi.mode != VI_MODE_VISUAL && g_vi.mode != VI_MODE_VISUAL_LINE) {
+            agfx_fill_rect(gutter_w + 1, y - 1, w - gutter_w - 1, lh, g_th->accent_soft);
+        }
+        /* Visual selection highlight */
+        if (g_vi.mode == VI_MODE_VISUAL || g_vi.mode == VI_MODE_VISUAL_LINE) {
+            i32 draw_cols = llen > 0 ? llen : 1;
+            for (i32 c = 0; c < draw_cols && c < vis_cols; c++) {
+                if (vi_cell_selected(&g_vi, line_idx, c)) {
+                    agfx_fill_rect(text_x + c * char_w, y - 1, char_w, lh, g_th->sel_bg);
+                }
+            }
+        }
+        agfx_draw_textn(&g_font_mono13, text_x, y, ls, (usize)(llen < vis_cols ? llen : vis_cols), g_th->text_primary);
+
+        /* Mode-aware cursor */
+        if (line_idx == g_vi.cur_row && g_blink_on &&
+            g_vi.mode != VI_MODE_COMMAND && g_vi.mode != VI_MODE_SEARCH) {
+            i32 cx = text_x + g_vi.cur_col * char_w;
+            if (g_vi.mode == VI_MODE_INSERT) {
+                agfx_fill_rect(cx, y, 2, lh - 2, g_th->ok);
+            } else if (g_vi.mode == VI_MODE_REPLACE) {
+                agfx_fill_rect(cx, y + lh - 4, char_w, 2, g_th->danger);
+            } else {
+                u32 ccol = vi_mode_color(g_vi.mode);
+                agfx_fill_rect(cx, y, char_w, lh - 2, ccol);
+                if (g_vi.cur_col < llen) {
+                    char ch[2] = { ls[g_vi.cur_col], 0 };
+                    agfx_draw_text(&g_font_mono13, cx, y, ch, g_th->term_bg);
+                }
+            }
+        }
+    }
+    agfx_reset_clip();
+
+    /* Status bar */
+    i32 sy = body_h;
+    agfx_fill_rect(0, sy, w, status_h, g_th->card_bg);
+    agfx_hline(0, sy, w, g_th->border_subtle);
+    u32 mcol = vi_mode_color(g_vi.mode);
+    const char *mname = vi_mode_name(g_vi.mode);
+    i32 mw = agfx_text_w(&g_font_ui12, mname) + 18;
+    agfx_fill_rrect(8, sy + 4, mw, 16, 4, mcol);
+    agfx_draw_text(&g_font_ui12, 17, sy + 5, mname, g_th->term_bg);
+
+    char info[96]; usize ip = 0;
+    a_append(info, &ip, sizeof(info), g_vi.filepath[0] ? g_vi.filepath : "[No Name]");
+    if (g_vi.dirty) a_append(info, &ip, sizeof(info), " [+]");
+    if (g_vi.readonly) a_append(info, &ip, sizeof(info), " [RO]");
+    agfx_draw_text(&g_font_ui12, mw + 18, sy + 5, info, g_th->text_primary);
+
+    char pos_s[64]; usize pp = 0;
+    a_append(pos_s, &pp, sizeof(pos_s), "Ln ");
+    pp += a_fmt_u64(pos_s + pp, sizeof(pos_s) - pp, (u64)(g_vi.cur_row + 1));
+    a_append(pos_s, &pp, sizeof(pos_s), ", Col ");
+    pp += a_fmt_u64(pos_s + pp, sizeof(pos_s) - pp, (u64)(g_vi.cur_col + 1));
+    u64 pct = g_vi.line_count > 1 ? ((u64)(g_vi.cur_row + 1) * 100ULL) / (u64)g_vi.line_count : 100ULL;
+    a_append(pos_s, &pp, sizeof(pos_s), "  ");
+    pp += a_fmt_u64(pos_s + pp, sizeof(pos_s) - pp, pct);
+    a_append(pos_s, &pp, sizeof(pos_s), "%");
+    i32 pw = agfx_text_w(&g_font_ui12, pos_s);
+    agfx_draw_text(&g_font_ui12, w - pw - 12, sy + 5, pos_s, g_th->text_secondary);
+
+    /* Bottom Ex/search/message bar */
+    i32 cy = sy + status_h;
+    agfx_fill_rect(0, cy, w, cmd_h, g_th->term_bg);
+    agfx_hline(0, cy, w, g_th->border_subtle);
+    if (g_vi.mode == VI_MODE_COMMAND || g_vi.mode == VI_MODE_SEARCH) {
+        char pfx[2] = { g_vi.mode == VI_MODE_COMMAND ? ':' : (g_vi.search_back ? '?' : '/'), 0 };
+        i32 px = agfx_draw_text(&g_font_mono13, 10, cy + 3, pfx, g_th->accent);
+        px = agfx_draw_textn(&g_font_mono13, px, cy + 3, g_vi.cmd_buf, g_vi.cmd_len, g_th->text_primary);
+        if (g_blink_on) agfx_fill_rect(px + 2, cy + 4, 7, 13, g_th->accent);
+    } else if (g_vi.status_msg[0]) {
+        agfx_draw_text(&g_font_mono13, 10, cy + 3, g_vi.status_msg,
+                       g_vi.status_is_err ? g_th->danger : g_th->text_secondary);
+    }
+}
+
 static void term_draw(i32 w, i32 h) {
+    if (g_vi_active) {
+        term_draw_vi(w, h);
+        return;
+    }
     i32 foot_h = 24, body_h = h - foot_h;
     agfx_fill_rect(0, 0, w, body_h, g_th->term_bg);
     agfx_fill_rect(0, body_h, w, foot_h, g_th->card_bg);
@@ -1225,6 +1385,16 @@ static void term_draw(i32 w, i32 h) {
 }
 
 static void term_key(u32 key, u32 mods) {
+    if (g_vi_active) {
+        vi_handle_key(&g_vi, key, mods);
+        g_blink_on = true;
+        if (g_vi.quit_requested) {
+            g_vi_active = false;
+            g_vi.quit_requested = false;
+            if (g_vi.status_msg[0]) push_line(g_vi.status_msg, g_vi.status_is_err ? 5 : 2);
+        }
+        return;
+    }
     if ((mods & OLIVE_MOD_CTRL) && (key == 'l' || key == 'L')) { g_line_count = 0; g_scroll = 0; return; }
     if ((mods & OLIVE_MOD_CTRL) && (key == 'c' || key == 'C')) {
         char prompt[48]; psh_prompt(&g_sh, prompt, sizeof(prompt));
@@ -1262,6 +1432,7 @@ static void term_key(u32 key, u32 mods) {
 }
 
 static void term_scroll(i32 dy) {
+    if (g_vi_active) { vi_scroll(&g_vi, dy); return; }
     g_scroll += dy;
     if (g_scroll < 0) g_scroll = 0;
     if (g_scroll > (i32)g_line_count) g_scroll = (i32)g_line_count;

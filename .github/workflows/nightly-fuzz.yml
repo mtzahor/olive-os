@@ -31,6 +31,7 @@ jobs:
           - wp_codec
           - aml
           - posix_sh
+          - vi_man
     steps:
       - name: Checkout
         uses: actions/checkout@v4

@@ -90,6 +90,14 @@ REQUIRED_MARKERS = [
     "posix-if-ok",
     "posix-arith=42",
     "b2xpdmU=",
+    "VI(1)",
+    "Olive OS Manual",
+    "grep (1)",
+    "awk (1)",
+    "HELLO(1)",
+    "Custom roff page",
+    "hello vi-editor",
+    "Read-only file system",
     "Shutting down...",
 ]
 
@@ -163,6 +171,18 @@ def main() -> int:
         "echo -n olive | base64",
         "lspci | grep -i intel | wc -l",
         "rm -rf /tmp/sh",
+        "man vi | head -n 6",
+        "man -k regex",
+        "whatis awk",
+        "man -l | wc -l",
+        "mkdir -p /etc/man",
+        "printf '.TH HELLO 1\\n.SH NAME\\nhello - Custom roff page\\n' > /etc/man/hello",
+        "man hello",
+        "rm -f /etc/man/hello",
+        "vi -c \"a hello olive\" -c \"1s/olive/vi-editor/\" -c \"wq\" /tmp/vitest.txt",
+        "cat /tmp/vitest.txt",
+        "rm -f /tmp/vitest.txt",
+        "vi -c \"wq\" /mnt/vol0/README.TXT",
         "shutdown",
     ]
     cmd_idx = 0
@@ -193,11 +213,14 @@ def main() -> int:
                 sent_cmds = True
                 last_send = time.monotonic()
 
-            if sent_cmds and cmd_idx < len(commands) and (time.monotonic() - last_send) > 0.35:
+            if sent_cmds and cmd_idx < len(commands) and (time.monotonic() - last_send) > 0.38:
                 cmd_str = commands[cmd_idx]
-                line = cmd_str + "\n"
-                proc.stdin.write(line.encode("ascii"))
-                proc.stdin.flush()
+                line = (cmd_str + "\n").encode("ascii")
+                for off in range(0, len(line), 24):
+                    proc.stdin.write(line[off:off + 24])
+                    proc.stdin.flush()
+                    if off + 24 < len(line):
+                        time.sleep(0.05)
                 if cmd_str == "shutdown":
                     shutdown_sent_at = time.monotonic()
                 cmd_idx += 1

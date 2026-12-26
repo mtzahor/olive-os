@@ -115,6 +115,11 @@ def main() -> int:
         type_cmd("caps", wait=1.0)
         shot("01_desktop_multiproc.png")
 
+        # 1b. Modal vi editor open on /home/demo.sh
+        type_cmd("vi /home/demo.sh", wait=1.1)
+        shot("11_vi_editor.png")
+        type_cmd(":q", wait=0.8)
+
         # 2. Frosted App Launcher overlay (Alt+Space) showing all 15 apps
         sendkey("alt-spc", wait=1.2)
         shot("02_launcher_15apps.png")

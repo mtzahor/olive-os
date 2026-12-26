@@ -1,6 +1,7 @@
 #include "olive.h"
 #include "lib/acpi_user.h"
 #include "lib/posix_sh.h"
+#include "lib/vi_editor.h"
 #include <olive/ramfs.h>
 
 static char g_diag[4096];
@@ -8,6 +9,7 @@ static u8 g_bench_stack[16384] __attribute__((aligned(16)));
 static u32 g_bench_ep = 0;
 static const u32 BENCH_ITERS = 500;
 static PosixShell g_sh;
+static ViEditor g_vi;
 static PshBuf *g_hook_out = NULL;
 static PshBuf *g_hook_err = NULL;
 
@@ -274,6 +276,89 @@ static i64  sh_diag(void *ctx, u32 kind, char *buf, usize cap) { (void)ctx; retu
 static u64  sh_time(void *ctx) { (void)ctx; return sys_get_time_ns(); }
 static void sh_sleep(void *ctx, u64 ms) { (void)ctx; sys_sleep_ms(ms); }
 static u32  sh_pid(void *ctx) { (void)ctx; return (u32)sys_thread_id(); }
+static void serial_vi_render(const ViEditor *ed) {
+    const i32 rows = 20;
+    u_print("\x1b[H\x1b[2J");
+    for (i32 r = 0; r < rows; r++) {
+        i32 li = ed->top_row + r;
+        if (li >= ed->line_count) {
+            u_print("~\r\n");
+            continue;
+        }
+        if (ed->show_numbers) {
+            char nb[12]; psh_fmt_i64(nb, sizeof(nb), li + 1);
+            usize nl = psh_strlen(nb);
+            for (usize k = nl; k < 3; k++) u_print(" ");
+            u_print(nb); u_print(" ");
+        }
+        u_print(ed->lines[li]);
+        u_print("\r\n");
+    }
+    u_print("\x1b[7m ");
+    u_print(vi_mode_name(ed->mode));
+    u_print(" | ");
+    u_print(ed->filepath[0] ? ed->filepath : "[No Name]");
+    if (ed->dirty) u_print(" [+]");
+    if (ed->readonly) u_print(" [RO]");
+    u_print("  Ln "); u_print_u64((u64)(ed->cur_row + 1));
+    u_print(" Col "); u_print_u64((u64)(ed->cur_col + 1));
+    u_print(" \x1b[0m\r\n");
+    if (ed->mode == VI_MODE_COMMAND || ed->mode == VI_MODE_SEARCH) {
+        char pfx[2] = { ed->mode == VI_MODE_COMMAND ? ':' : (ed->search_back ? '?' : '/'), 0 };
+        u_print(pfx);
+        u_print(ed->cmd_buf);
+    } else if (ed->status_msg[0]) {
+        u_print(ed->status_msg);
+    }
+    /* Move cursor */
+    i32 sr = (ed->cur_row - ed->top_row) + 1;
+    i32 sc = (ed->show_numbers ? 5 : 1) + ed->cur_col;
+    if (ed->mode == VI_MODE_COMMAND || ed->mode == VI_MODE_SEARCH) {
+        sr = rows + 2;
+        sc = 2 + (i32)ed->cmd_len;
+    }
+    u_print("\x1b["); u_print_u64((u64)sr); u_print(";"); u_print_u64((u64)sc); u_print("H");
+}
+
+static i32 shell_launch_vi(void *ctx, const char *path, bool readonly) {
+    (void)ctx;
+    vi_init(&g_vi, &g_sh, readonly);
+    g_vi.view_rows = 20;
+    (void)vi_open(&g_vi, path ? path : "");
+    int esc = 0;
+    while (!g_vi.quit_requested) {
+        vi_ensure_visible(&g_vi, 20);
+        serial_vi_render(&g_vi);
+        char ch = 0;
+        if (sys_console_read(INIT_CAP_CONSOLE, &ch, 1) <= 0) continue;
+        if (esc == 1) {
+            if (ch == '[') { esc = 2; continue; }
+            esc = 0;
+            if (ch == 27) { vi_handle_key(&g_vi, OLIVE_KEY_ESC, 0); continue; }
+            vi_handle_key(&g_vi, OLIVE_KEY_ESC, 0);
+        } else if (esc == 2) {
+            esc = 0;
+            if (ch == 'A') vi_handle_key(&g_vi, OLIVE_KEY_UP, 0);
+            else if (ch == 'B') vi_handle_key(&g_vi, OLIVE_KEY_DOWN, 0);
+            else if (ch == 'C') vi_handle_key(&g_vi, OLIVE_KEY_RIGHT, 0);
+            else if (ch == 'D') vi_handle_key(&g_vi, OLIVE_KEY_LEFT, 0);
+            else if (ch == 'H') vi_handle_key(&g_vi, OLIVE_KEY_HOME, 0);
+            else if (ch == 'F') vi_handle_key(&g_vi, OLIVE_KEY_END, 0);
+            continue;
+        }
+        if (ch == 27) { esc = 1; continue; }
+        u32 mods = 0;
+        u32 key = (u8)ch;
+        if ((u8)ch >= 1 && (u8)ch <= 26 && ch != '\n' && ch != '\r' && ch != '\t' && ch != '\b') {
+            mods = OLIVE_MOD_CTRL;
+            key = (u32)('a' + ((u8)ch - 1));
+        }
+        vi_handle_key(&g_vi, key, mods);
+    }
+    u_print("\x1b[H\x1b[2J");
+    return 0;
+}
+
 static void sh_power(void *ctx, u32 act) {
     (void)ctx;
     if (act == PSH_PWR_REBOOT) sys_reboot(INIT_CAP_SYSINFO);
@@ -291,6 +376,7 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
 
     if (u_strcmp(c, "help") == 0) {
         sout("  Olive: help sysinfo mem cpus lspci usb acpi caps ps klog write ipcbench fputest reboot shutdown\n");
+        sout("  Docs:  man [sec] <topic>  apropos <kw>  whatis <topic>  vi/view/ex [file]\n");
         sout("  POSIX: sh ls cd pwd mkdir rmdir touch cp mv rm cat grep sed awk cut tr sort uniq wc head tail\n");
         sout("         find tree df du stat chmod echo printf test [ expr env export alias unalias history base64\n");
     } else if (u_strcmp(c, "acpi") == 0) {
@@ -363,6 +449,7 @@ int main(void) {
     ops.sleep_ms = sh_sleep;
     ops.get_pid = sh_pid;
     ops.power_action = sh_power;
+    ops.launch_vi = shell_launch_vi;
     ops.native_hook = shell_native_hook;
     psh_init(&g_sh, &ops);
 

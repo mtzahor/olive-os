@@ -135,6 +135,9 @@ typedef struct {
     u32  (*get_pid)(void *ctx);
     void (*power_action)(void *ctx, u32 action);
 
+    /* Optional interactive editor callback (vi / view / ex) */
+    i32 (*launch_vi)(void *ctx, const char *path, bool readonly);
+
     /* Optional Olive OS native command hook (returns >=0 exit code if handled, -1 if not) */
     i32 (*native_hook)(void *ctx, const char *raw_cmd, int argc, char **argv,
                        const PshBuf *stdin_buf, PshBuf *stdout_buf, PshBuf *stderr_buf);
