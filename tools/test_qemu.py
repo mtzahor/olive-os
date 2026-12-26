@@ -78,6 +78,7 @@ REQUIRED_MARKERS = [
     "FACP",
     "DSDT",
     "PM Timer:",
+    "Battery & Power Status:",
     "Olive OS",
     "SSE2/FPU PASS",
     "olive-gui-ok",
@@ -135,7 +136,7 @@ def main() -> int:
     commands = [
         "help", "cpus", "lspci", "gpu", "gpubench", "audio", "chime", "volume 80",
         "lsblk", "diskls 0 /", "diskls 0 /EFI/OLIVE", "diskcat 0 /README.TXT",
-        "acpi", "acpi tables", "acpi devices", "acpi thermal", "acpi dump FACP",
+        "acpi", "acpi tables", "acpi devices", "acpi thermal", "acpi battery", "acpi dump FACP",
         "lsusb", "input", "net", "ping 10.0.2.2", "caps",
         "ls", "write NOTE.TXT hello-microkernel", "cat NOTE.TXT", "rm NOTE.TXT",
         "ps", "ipcbench", "fputest", "echo olive-gui-ok", "shutdown",

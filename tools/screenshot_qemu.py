@@ -182,6 +182,10 @@ def main() -> int:
         sendkey("alt-t", wait=2.1)
         sendkey("alt-7", wait=1.4)
         shot("09_theme_ivory_appearance.png")
+
+        # 10. Battery & Power Panel popover (Alt+B)
+        sendkey("alt-b", wait=1.2)
+        shot("10_battery_panel.png")
     finally:
         p.kill()
         p.wait()

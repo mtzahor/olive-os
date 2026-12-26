@@ -509,6 +509,11 @@ static void cmd_acpi(const char *arg) {
     } else if (u_strcmp(sub, "thermal") == 0) {
         uacpi_fmt_thermal(&s_acpi, s_out, sizeof(s_out));
         term_println_c(s_out, 0);
+    } else if (u_strcmp(sub, "battery") == 0) {
+        UAcpiBattery bat;
+        uacpi_read_battery(APP_CAP_SYSINFO, &s_acpi, &bat);
+        uacpi_fmt_battery(&s_acpi, &bat, s_out, sizeof(s_out));
+        term_println_c(s_out, 0);
     } else if (starts_with(sub, "ec")) {
         const char *rest = skip_ws(sub + 2);
         if (!*rest) {
@@ -572,7 +577,7 @@ static void cmd_acpi(const char *arg) {
         uacpi_fmt_hex_dump(raw, (usize)got, 0, s_out, sizeof(s_out));
         term_println_c(s_out, 0);
     } else {
-        term_println_c("  usage: acpi [info|tables|devices|thermal|ec [reg]|dump <SIG>|poweroff|reboot]", 4);
+        term_println_c("  usage: acpi [info|tables|devices|thermal|battery|ec [reg]|dump <SIG>|poweroff|reboot]", 4);
     }
 }
 

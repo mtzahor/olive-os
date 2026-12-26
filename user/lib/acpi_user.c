@@ -78,6 +78,9 @@ static void ua_append_hex(char *dst, usize *pos, usize cap, u64 v, int digits) {
 }
 
 static void ua_pad_to(char *dst, usize *pos, usize cap, usize line_start, usize col) {
+    if (*pos > line_start && (*pos - line_start) >= col && *pos + 1 < cap) {
+        dst[(*pos)++] = ' ';
+    }
     while ((*pos - line_start) < col && *pos + 1 < cap) {
         dst[(*pos)++] = ' ';
     }
@@ -401,6 +404,97 @@ bool uacpi_poll_power_button(u32 sysinfo_cap, OliveAcpiTelemetry *out_tel) {
         return true;
     }
     return false;
+}
+
+void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out) {
+    if (!out) return;
+    ua_memset(out, 0, sizeof(*out));
+    if (!st || !st->info.valid) {
+        out->ac_online = 1;
+        ua_strcpy(out->source, "AC Power", sizeof(out->source));
+        ua_strcpy(out->status_text, "AC Power", sizeof(out->status_text));
+        return;
+    }
+
+    bool found_ec = false;
+    for (u32 i = 0; i < st->aml.dev_count; i++) {
+        u32 k = st->aml.devs[i].kind;
+        if (k == UACPI_DEV_BATTERY) out->has_battery = 1;
+        else if (k == UACPI_DEV_AC) out->has_ac_dev = 1;
+        else if (k == UACPI_DEV_EC) found_ec = true;
+        else if (k == UACPI_DEV_LID) out->has_lid = 1;
+    }
+    out->has_ec = (st->info.ec_present || found_ec) ? 1 : 0;
+    out->ec_status = st->tel.ec_status;
+
+    if (!out->has_battery) {
+        out->ac_online = 1;
+        ua_strcpy(out->source, "AC Power (ACPI)", sizeof(out->source));
+        ua_strcpy(out->status_text, "AC Power", sizeof(out->status_text));
+        return;
+    }
+
+    /* Battery device discovered via AML (PNP0C0A).
+     * Never fabricate bogus percentages; only report EC percentage when a
+     * safe read-only EC register read returns a plausible 1..100 value. */
+    ua_strcpy(out->source, "ACPI BAT0 (AML)", sizeof(out->source));
+    ua_strcpy(out->status_text, "Battery Detected", sizeof(out->status_text));
+
+    if (st->info.ec_present && sysinfo_cap != 0) {
+        u8 bstat = 0, ac_reg = 0, rsoc = 0;
+        /* Common ASUS/Intel EC relative state-of-charge & AC/BAT status registers (RO) */
+        bool ok_rsoc = (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_READ, 0x05U, (u64)&rsoc) == OLIVE_OK);
+        if (!ok_rsoc || rsoc == 0 || rsoc > 100) {
+            ok_rsoc = (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_READ, 0x20U, (u64)&rsoc) == OLIVE_OK);
+        }
+        bool ok_st = (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_READ, 0x04U, (u64)&bstat) == OLIVE_OK);
+        bool ok_ac = (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_READ, 0x03U, (u64)&ac_reg) == OLIVE_OK);
+
+        if (ok_rsoc && rsoc >= 1 && rsoc <= 100) {
+            out->pct_valid = 1;
+            out->pct = rsoc;
+            ua_strcpy(out->source, "BAT0 (ACPI EC)", sizeof(out->source));
+            if (ok_ac && (ac_reg & 0x01U)) out->ac_online = 1;
+            if (ok_st && (bstat & 0x02U)) {
+                out->charging = 1;
+                out->ac_online = 1;
+                ua_strcpy(out->status_text, "Charging", sizeof(out->status_text));
+            } else if (ok_st && (bstat & 0x01U)) {
+                out->discharging = 1;
+                ua_strcpy(out->status_text, "Discharging", sizeof(out->status_text));
+            } else if (out->pct >= 99) {
+                out->full = 1;
+                out->ac_online = 1;
+                ua_strcpy(out->status_text, "Fully Charged", sizeof(out->status_text));
+            } else {
+                ua_strcpy(out->status_text, out->ac_online ? "On AC Power" : "On Battery", sizeof(out->status_text));
+            }
+        }
+    }
+}
+
+usize uacpi_fmt_battery(const UAcpiState *st, const UAcpiBattery *bat, char *buf, usize cap) {
+    usize p = 0;
+    if (!cap) return 0;
+    buf[0] = 0;
+    if (!bat) return 0;
+    ua_append(buf, &p, cap, "Battery & Power Status:\n");
+    ua_append(buf, &p, cap, "  Source:   "); ua_append(buf, &p, cap, bat->source);
+    ua_append(buf, &p, cap, "\n  State:    "); ua_append(buf, &p, cap, bat->status_text);
+    if (bat->pct_valid) {
+        ua_append(buf, &p, cap, " (");
+        ua_append_u64(buf, &p, cap, bat->pct);
+        ua_append(buf, &p, cap, "%)");
+    }
+    ua_append(buf, &p, cap, "\n  Battery:  "); ua_append(buf, &p, cap, bat->has_battery ? "PNP0C0A present" : "none");
+    ua_append(buf, &p, cap, "  AC_Dev="); ua_append(buf, &p, cap, bat->has_ac_dev ? "yes" : "no");
+    ua_append(buf, &p, cap, "  Lid="); ua_append(buf, &p, cap, bat->has_lid ? "yes" : "no");
+    ua_append(buf, &p, cap, "\n  EC:       "); ua_append(buf, &p, cap, bat->has_ec ? "present" : "none");
+    if (st) {
+        ua_append(buf, &p, cap, "  Profile="); ua_append(buf, &p, cap, uacpi_profile_name(st->info.preferred_pm_profile));
+    }
+    ua_append(buf, &p, cap, "\n");
+    return p;
 }
 
 const char *uacpi_profile_name(u8 profile) {

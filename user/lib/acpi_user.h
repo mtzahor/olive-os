@@ -49,10 +49,28 @@ typedef struct {
     UAcpiAmlSummary    aml;
 } UAcpiState;
 
+typedef struct {
+    u8   ac_online;
+    u8   has_battery;
+    u8   charging;
+    u8   discharging;
+    u8   full;
+    u8   pct_valid;
+    u8   pct;          /* 0..100 when pct_valid */
+    u8   has_ec;
+    u8   has_ac_dev;
+    u8   has_lid;
+    u8   ec_status;
+    u8   pad;
+    char source[24];
+    char status_text[24];
+} UAcpiBattery;
+
 void        uacpi_decode_eisa_id(u32 eisa, char out[8]);
 void        uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out);
 bool        uacpi_query(u32 sysinfo_cap, UAcpiState *out);
 bool        uacpi_poll_power_button(u32 sysinfo_cap, OliveAcpiTelemetry *out_tel);
+void        uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out);
 const char *uacpi_profile_name(u8 profile);
 const char *uacpi_dev_kind_name(u32 kind);
 
@@ -60,4 +78,5 @@ usize uacpi_fmt_summary(const UAcpiState *st, char *buf, usize cap);
 usize uacpi_fmt_tables(const OliveAcpiInfo *info, char *buf, usize cap);
 usize uacpi_fmt_devices(const UAcpiAmlSummary *aml, char *buf, usize cap);
 usize uacpi_fmt_thermal(const UAcpiState *st, char *buf, usize cap);
+usize uacpi_fmt_battery(const UAcpiState *st, const UAcpiBattery *bat, char *buf, usize cap);
 usize uacpi_fmt_hex_dump(const u8 *data, usize len, u32 base_off, char *buf, usize cap);

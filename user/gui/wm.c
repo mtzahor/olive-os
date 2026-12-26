@@ -62,6 +62,7 @@ static bool   g_dirty_cursor_only = false;
 
 static bool   g_power_menu = false;
 static bool   g_theme_menu = false;
+static bool   g_battery_menu = false;
 static bool   g_ctx_menu = false;
 static bool   g_launcher_open = false;
 static char   g_launcher_query[24];
@@ -99,6 +100,8 @@ static u64    g_last_tick_ns = 0;
 static WmPerfStats g_perf;
 static OliveAudioInfo g_audio_info;
 static OliveAcpiTelemetry g_acpi_tel;
+static UAcpiState g_acpi_state;
+static UAcpiBattery g_battery;
 static u64    g_perf_win_ns = 0;
 static u32    g_perf_frames_sec = 0;
 
@@ -199,11 +202,12 @@ static Rect dock_redraw_rect(void) {
     return (Rect){ d.x - 40, d.y - 68, d.w + 80, d.h + 84 };
 }
 
+static Rect menubar_battery_btn_rect(void) { i32 h = MENUBAR_H; return (Rect){ (i32)g_fb_w - 134, (h - 22) / 2, 60, 22 }; }
 static Rect menubar_theme_btn_rect(void) { i32 h = MENUBAR_H; return (Rect){ (i32)g_fb_w - 68, (h - 22) / 2, 26, 22 }; }
 static Rect menubar_power_btn_rect(void) { i32 h = MENUBAR_H; return (Rect){ (i32)g_fb_w - 36, (h - 22) / 2, 26, 22 }; }
 static Rect menubar_net_pill_rect(void) {
     i32 ilw = gfx_text_w(&g_font_ui12, g_input_badge);
-    i32 ix = (i32)g_fb_w - 82 - ilw - 14;
+    i32 ix = (i32)g_fb_w - 148 - ilw - 14;
     i32 h = MENUBAR_H;
     return (Rect){ ix - 140, (h - 22) / 2, 132, 22 };
 }
@@ -211,6 +215,7 @@ static Rect menubar_gpu_pill_rect(void) {
     Rect np = menubar_net_pill_rect();
     return (Rect){ np.x - 122, np.y, 114, np.h };
 }
+static Rect battery_menu_rect(void) { return (Rect){ (i32)g_fb_w - 310, MENUBAR_H + 6, 298, 296 }; }
 static Rect power_menu_rect(void) { return (Rect){ (i32)g_fb_w - 180, MENUBAR_H + 6, 170, 12 + 2 * 36 }; }
 static Rect theme_menu_rect(void) {
     i32 extra = ((g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT) ? 44 : 0) +
@@ -259,12 +264,25 @@ void wm_show_toast(const char *msg) {
 }
 void wm_open_power_menu(bool open) {
     g_power_menu = open;
-    if (open) { g_theme_menu = false; g_ctx_menu = false; g_launcher_open = false; }
+    if (open) { g_theme_menu = false; g_battery_menu = false; g_ctx_menu = false; g_launcher_open = false; }
     g_dirty_all = true;
 }
 void wm_open_theme_menu(bool open) {
     g_theme_menu = open;
-    if (open) { g_power_menu = false; g_ctx_menu = false; g_launcher_open = false; }
+    if (open) { g_power_menu = false; g_battery_menu = false; g_ctx_menu = false; g_launcher_open = false; }
+    g_dirty_all = true;
+}
+void wm_open_battery_menu(bool open) {
+    g_battery_menu = open;
+    if (open) {
+        g_power_menu = false;
+        g_theme_menu = false;
+        g_ctx_menu = false;
+        g_launcher_open = false;
+        (void)sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_TELEMETRY, (u64)&g_acpi_tel, 0);
+        g_acpi_state.tel = g_acpi_tel;
+        uacpi_read_battery(INIT_CAP_SYSINFO, &g_acpi_state, &g_battery);
+    }
     g_dirty_all = true;
 }
 void wm_set_brightness(u32 pct) {
@@ -286,7 +304,7 @@ void wm_set_brightness(u32 pct) {
 void wm_toggle_launcher(void) {
     g_launcher_open = !g_launcher_open;
     if (g_launcher_open) {
-        g_power_menu = g_theme_menu = g_ctx_menu = false;
+        g_power_menu = g_theme_menu = g_battery_menu = g_ctx_menu = false;
         g_launcher_qlen = 0;
         g_launcher_query[0] = 0;
         g_launcher_hover = -1;
@@ -615,6 +633,9 @@ void wm_init(void) {
     g_last_tick_ns = sys_get_time_ns();
     g_perf_win_ns = g_last_tick_ns;
     wm_refresh_audio();
+    (void)uacpi_query(INIT_CAP_SYSINFO, &g_acpi_state);
+    g_acpi_tel = g_acpi_state.tel;
+    uacpi_read_battery(INIT_CAP_SYSINFO, &g_acpi_state, &g_battery);
 
     apply_wallpaper_immediate((int)g_th->default_wp);
     layout_default_windows();
@@ -808,6 +829,16 @@ void wm_handle_event(const OliveInputEvent *ev) {
         if (g_power_menu && pt_in_rect(ev->x, ev->y, power_menu_rect())) hmi = (ev->y - power_menu_rect().y - 6) / 36;
         else if (g_theme_menu && pt_in_rect(ev->x, ev->y, theme_menu_rect())) hmi = (ev->y - theme_menu_rect().y - 6) / 34;
         else if (g_ctx_menu && pt_in_rect(ev->x, ev->y, ctx_menu_rect())) hmi = (ev->y - ctx_menu_rect().y - 6) / 32;
+        else if (g_battery_menu && pt_in_rect(ev->x, ev->y, battery_menu_rect())) {
+            Rect br = battery_menu_rect();
+            i32 ry = ev->y - br.y;
+            i32 rx = ev->x - br.x;
+            if (ry >= 246 && ry < 280) {
+                if (rx >= 12 && rx < 100) hmi = 0;
+                else if (rx >= 106 && rx < 194) hmi = 1;
+                else if (rx >= 200 && rx < 286) hmi = 2;
+            }
+        }
         if (hmi != g_hover_menu_idx) { g_hover_menu_idx = hmi; need_scene = true; g_dirty_all = true; }
 
         for (int i = 0; i < APP_COUNT; i++) {
@@ -891,6 +922,29 @@ void wm_handle_event(const OliveInputEvent *ev) {
             return;
         }
 
+        if (g_battery_menu) {
+            Rect br = battery_menu_rect();
+            if (pt_in_rect(ev->x, ev->y, br)) {
+                i32 ry = ev->y - br.y;
+                i32 rx = ev->x - br.x;
+                if (ry >= 246 && ry < 280) {
+                    g_battery_menu = false;
+                    if (rx >= 12 && rx < 100) {
+                        wm_open_app(APP_MONITOR);
+                    } else if (rx >= 106 && rx < 194) {
+                        wm_render();
+                        sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_REBOOT, 0);
+                    } else if (rx >= 200 && rx < 286) {
+                        wm_render();
+                        sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_POWEROFF, 0);
+                    }
+                    g_dirty_all = true;
+                }
+                return;
+            }
+            g_battery_menu = false;
+            g_dirty_all = true;
+        }
         if (g_power_menu) {
             Rect pr = power_menu_rect();
             if (pt_in_rect(ev->x, ev->y, pr)) {
@@ -977,6 +1031,7 @@ void wm_handle_event(const OliveInputEvent *ev) {
         if (ev->y < MENUBAR_H) {
             if (pt_in_rect(ev->x, ev->y, menubar_power_btn_rect())) { wm_open_power_menu(!g_power_menu); return; }
             if (pt_in_rect(ev->x, ev->y, menubar_theme_btn_rect())) { wm_open_theme_menu(!g_theme_menu); return; }
+            if (pt_in_rect(ev->x, ev->y, menubar_battery_btn_rect())) { wm_open_battery_menu(!g_battery_menu); return; }
             if (g_fb_w >= 1400U && pt_in_rect(ev->x, ev->y, menubar_gpu_pill_rect())) { wm_open_app(APP_MONITOR); return; }
             if (pt_in_rect(ev->x, ev->y, menubar_net_pill_rect())) { wm_open_app_with_arg(APP_BROWSER, "olive://network"); return; }
             return;
@@ -1096,6 +1151,7 @@ void wm_handle_event(const OliveInputEvent *ev) {
             if (ev->code == '0') { wm_open_app(APP_CRASHLAB); return; }
             if (ev->code == 't' || ev->code == 'T') { wm_set_theme((ThemeId)((g_theme_id + 1) % THEME_COUNT)); return; }
             if (ev->code == 'p' || ev->code == 'P') { wm_open_power_menu(!g_power_menu); return; }
+            if (ev->code == 'b' || ev->code == 'B') { wm_open_battery_menu(!g_battery_menu); return; }
             if (ev->code == '-' && (g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT)) {
                 u32 cur = g_gpu_info.brightness_pct > 15U ? g_gpu_info.brightness_pct - 10U : 5U;
                 wm_set_brightness(cur);
@@ -1121,8 +1177,8 @@ void wm_handle_event(const OliveInputEvent *ev) {
                 return;
             }
         }
-        if (ev->code == OLIVE_KEY_ESC && (g_power_menu || g_theme_menu || g_ctx_menu || g_launcher_open)) {
-            g_power_menu = g_theme_menu = g_ctx_menu = g_launcher_open = false;
+        if (ev->code == OLIVE_KEY_ESC && (g_power_menu || g_theme_menu || g_battery_menu || g_ctx_menu || g_launcher_open)) {
+            g_power_menu = g_theme_menu = g_battery_menu = g_ctx_menu = g_launcher_open = false;
             g_dirty_all = true;
             return;
         }
@@ -1161,6 +1217,9 @@ void wm_tick(u64 now_ns) {
             wm_render();
             sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_POWEROFF, 0);
         }
+        g_acpi_state.tel = g_acpi_tel;
+        uacpi_read_battery(INIT_CAP_SYSINFO, &g_acpi_state, &g_battery);
+        if (g_battery_menu) wm_request_redraw_rect(battery_menu_rect());
         if (g_has_netd && (sec % 2 == 0)) netd_get_status(&g_net_status);
         wm_request_redraw_rect((Rect){ 0, 0, (i32)g_fb_w, MENUBAR_H + 2 });
     }
@@ -1235,6 +1294,31 @@ void wm_tick(u64 now_ns) {
     }
 }
 
+static u32 battery_accent_color(void) {
+    if (g_battery.has_battery && g_battery.pct_valid) {
+        if (g_battery.charging) return g_th->ok;
+        if (g_battery.pct < 20U) return g_th->danger;
+        if (g_battery.pct < 40U) return g_th->warn;
+    }
+    return g_th->ok;
+}
+
+static void draw_battery_glyph(i32 x, i32 y, i32 w, i32 h, i32 nub_w, i32 nub_h, u32 fill_col, i32 pct) {
+    i32 rad = h >= 18 ? 5 : 3;
+    gfx_stroke_rrect(x, y, w, h, rad, g_th->text_secondary);
+    gfx_fill_rrect(x + w + 1, y + (h - nub_h) / 2, nub_w, nub_h, 1, g_th->text_secondary);
+    i32 pad = h >= 18 ? 3 : 2;
+    i32 iw = w - pad * 2;
+    i32 ih = h - pad * 2;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    i32 fw = (iw * pct) / 100;
+    if (fw < 2 && pct > 0) fw = 2;
+    if (fw > 0 && ih > 0) {
+        gfx_fill_rrect(x + pad, y + pad, fw, ih, rad > 2 ? 3 : 1, fill_col);
+    }
+}
+
 static void draw_menubar(void) {
     gfx_frost_rrect(0, 0, (i32)g_fb_w, MENUBAR_H, 0, g_th->glass_tint);
     gfx_hline(0, MENUBAR_H - 1, (i32)g_fb_w, g_th->border_subtle);
@@ -1297,7 +1381,7 @@ static void draw_menubar(void) {
     gfx_draw_text(&g_font_ui15b, ((i32)g_fb_w - lw) / 2, (MENUBAR_H - g_font_ui15b.line_height) / 2, clk, g_th->text_primary);
 
     i32 ilw = gfx_text_w(&g_font_ui12, g_input_badge);
-    i32 ix = (i32)g_fb_w - 82 - ilw - 14;
+    i32 ix = (i32)g_fb_w - 148 - ilw - 14;
     if (g_fb_w >= 1400U) {
         Rect gp = menubar_gpu_pill_rect();
         if (pt_in_rect(g_cur_x, g_cur_y, gp)) gfx_fill_rrect(gp.x, gp.y, gp.w, gp.h, 6, g_th->surface_hover);
@@ -1329,6 +1413,25 @@ static void draw_menubar(void) {
     }
     gfx_fill_circle(ix, MENUBAR_H / 2, 3, g_th->ok);
     gfx_draw_text(&g_font_ui12, ix + 9, (MENUBAR_H - g_font_ui12.line_height) / 2, g_input_badge, g_th->text_secondary);
+
+    Rect bb = menubar_battery_btn_rect();
+    if (g_battery_menu || pt_in_rect(g_cur_x, g_cur_y, bb)) {
+        gfx_fill_rrect(bb.x, bb.y, bb.w, bb.h, 6, g_th->surface_hover);
+    }
+    u32 bcol = battery_accent_color();
+    i32 bpct = (g_battery.has_battery && g_battery.pct_valid) ? (i32)g_battery.pct
+               : (g_battery.has_battery ? 65 : 100);
+    draw_battery_glyph(bb.x + 6, bb.y + (bb.h - 11) / 2, 20, 11, 2, 5, bcol, bpct);
+    char btxt[12]; usize bp = 0;
+    if (g_battery.has_battery && g_battery.pct_valid) {
+        bp += g_fmt_u64(btxt + bp, sizeof(btxt) - bp, g_battery.pct);
+        g_append(btxt, &bp, sizeof(btxt), "%");
+    } else if (g_battery.has_battery) {
+        g_append(btxt, &bp, sizeof(btxt), "BAT");
+    } else {
+        g_append(btxt, &bp, sizeof(btxt), "AC");
+    }
+    gfx_draw_text(&g_font_ui12, bb.x + 32, (MENUBAR_H - g_font_ui12.line_height) / 2, btxt, g_th->text_secondary);
 
     Rect tb = menubar_theme_btn_rect();
     if (g_theme_menu || pt_in_rect(g_cur_x, g_cur_y, tb)) gfx_fill_rrect(tb.x, tb.y, tb.w, tb.h, 6, g_th->surface_hover);
@@ -1641,6 +1744,119 @@ static void draw_launcher(void) {
 
 static void draw_menus(void) {
     u32 menu_tint = (g_th->glass_tint & 0x00FFFFFFU) | (218U << 24);
+    if (g_battery_menu) {
+        Rect r = battery_menu_rect();
+        gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, 14, 20, g_th->is_light ? 56 : 118, 8);
+        gfx_draw_frost_panel(r.x, r.y, r.w, r.h, 14, menu_tint);
+
+        /* Hero Battery Card */
+        i32 hx = r.x + 12, hy = r.y + 12, hw = r.w - 24, hh = 84;
+        gfx_fill_rrect(hx, hy, hw, hh, 10, g_th->card_bg_alt);
+        gfx_stroke_rrect(hx, hy, hw, hh, 10, g_th->border_subtle);
+        gfx_draw_text(&g_font_ui14, hx + 12, hy + 10, "Battery & Power", g_th->text_primary);
+
+        const char *prof = uacpi_profile_name(g_acpi_state.info.preferred_pm_profile);
+        if (prof[0] == 'U') prof = "ACPI";
+        i32 pw = gfx_text_w(&g_font_ui12, prof) + 16;
+        Rect pr = { hx + hw - pw - 10, hy + 9, pw, 20 };
+        gfx_fill_rrect(pr.x, pr.y, pr.w, pr.h, 6, g_th->accent_soft);
+        gfx_draw_text_center(&g_font_ui12, pr, prof, g_th->accent);
+
+        u32 bcol = battery_accent_color();
+        i32 bpct = (g_battery.has_battery && g_battery.pct_valid) ? (i32)g_battery.pct
+                   : (g_battery.has_battery ? 65 : 100);
+        draw_battery_glyph(hx + 12, hy + 44, 44, 22, 3, 10, bcol, bpct);
+
+        char hero[24]; usize hp = 0;
+        if (g_battery.has_battery && g_battery.pct_valid) {
+            hp += g_fmt_u64(hero + hp, sizeof(hero) - hp, g_battery.pct);
+            g_append(hero, &hp, sizeof(hero), "%");
+        } else if (g_battery.has_battery) {
+            g_append(hero, &hp, sizeof(hero), "BAT0");
+        } else {
+            g_append(hero, &hp, sizeof(hero), "AC Power");
+        }
+        gfx_draw_text(&g_font_ui15b, hx + 68, hy + 38, hero, g_th->text_primary);
+        gfx_draw_text_trunc(&g_font_ui12, hx + 68, hy + 59, hw - 80, g_battery.source, g_th->text_muted);
+
+        /* 2-Column Live Telemetry Cards */
+        i32 ty = r.y + 106, th = 78, cw = (hw - 10) / 2;
+        gfx_fill_rrect(hx, ty, cw, th, 10, g_th->card_bg_alt);
+        gfx_stroke_rrect(hx, ty, cw, th, 10, g_th->border_subtle);
+        gfx_draw_text(&g_font_ui12, hx + 10, ty + 9, "THERMAL", g_th->text_muted);
+        char tval[24]; usize tp = 0;
+        if (g_acpi_tel.pkg_temp_valid || g_acpi_tel.cpu_temp_valid) {
+            i32 tc = g_acpi_tel.pkg_temp_valid ? g_acpi_tel.pkg_temp_c : g_acpi_tel.cpu_temp_c;
+            tp += g_fmt_u64(tval + tp, sizeof(tval) - tp, (u64)(tc > 0 ? tc : 0));
+            g_append(tval, &tp, sizeof(tval), " C");
+        } else {
+            g_append(tval, &tp, sizeof(tval), "DTS n/a");
+        }
+        gfx_draw_text(&g_font_ui15b, hx + 10, ty + 30, tval, g_th->text_primary);
+        char tsub[28]; usize tsp = 0;
+        if (g_acpi_tel.tj_max_c > 0) {
+            g_append(tsub, &tsp, sizeof(tsub), "TjMax ");
+            tsp += g_fmt_u64(tsub + tsp, sizeof(tsub) - tsp, (u64)g_acpi_tel.tj_max_c);
+            g_append(tsub, &tsp, sizeof(tsub), " C");
+        } else {
+            g_append(tsub, &tsp, sizeof(tsub), g_acpi_tel.hwp_supported ? "HWP active" : "No Intel DTS");
+        }
+        gfx_draw_text(&g_font_ui12, hx + 10, ty + 54, tsub, g_th->text_secondary);
+
+        i32 fx = hx + cw + 10;
+        gfx_fill_rrect(fx, ty, cw, th, 10, g_th->card_bg_alt);
+        gfx_stroke_rrect(fx, ty, cw, th, 10, g_th->border_subtle);
+        gfx_draw_text(&g_font_ui12, fx + 10, ty + 9, "ACPI / EC", g_th->text_muted);
+        char fval[24]; usize fp = 0;
+        fp += g_fmt_u64(fval + fp, sizeof(fval) - fp, g_acpi_state.info.table_count);
+        g_append(fval, &fp, sizeof(fval), " tables");
+        gfx_draw_text(&g_font_ui15b, fx + 10, ty + 30, fval, g_th->text_primary);
+        char fsub[28]; usize fsp = 0;
+        if (g_battery.has_ec) {
+            g_append(fsub, &fsp, sizeof(fsub), "EC 0x");
+            fsp += g_fmt_hex(fsub + fsp, sizeof(fsub) - fsp, g_battery.ec_status, 2);
+        } else if (g_acpi_tel.pm_timer_valid) {
+            g_append(fsub, &fsp, sizeof(fsub), "PM 3.58 MHz");
+        } else {
+            g_append(fsub, &fsp, sizeof(fsub), "EC none");
+        }
+        gfx_draw_text(&g_font_ui12, fx + 10, ty + 54, fsub, g_th->text_secondary);
+
+        /* Sleep States & Devices Strip */
+        i32 sy = r.y + 194, sh = 42;
+        gfx_fill_rrect(hx, sy, hw, sh, 10, g_th->card_bg_alt);
+        gfx_stroke_rrect(hx, sy, hw, sh, 10, g_th->border_subtle);
+        static const int s_list[3] = { 3, 4, 5 };
+        for (int k = 0; k < 3; k++) {
+            int s = s_list[k];
+            bool pres = g_acpi_state.aml.sleep[s].present || (s == 5 && g_acpi_state.info.has_s5);
+            Rect sr = { hx + 10 + k * 42, sy + 10, 36, 22 };
+            gfx_fill_rrect(sr.x, sr.y, sr.w, sr.h, 6, pres ? g_th->accent_soft : g_th->term_bg);
+            char sl[4] = { 'S', (char)('0' + s), 0, 0 };
+            gfx_draw_text_center(&g_font_ui12, sr, sl, pres ? g_th->accent : g_th->text_muted);
+        }
+        char devs[24]; usize dp = 0;
+        dp += g_fmt_u64(devs + dp, sizeof(devs) - dp, g_acpi_state.aml.dev_count);
+        g_append(devs, &dp, sizeof(devs), " AML devs");
+        i32 dw = gfx_text_w(&g_font_ui12, devs);
+        gfx_draw_text(&g_font_ui12, hx + hw - dw - 12, sy + 13, devs, g_th->text_secondary);
+
+        /* Action Buttons Row */
+        static const char *btns[3] = { "Monitor", "Restart", "Shut Down" };
+        for (int k = 0; k < 3; k++) {
+            Rect br = { hx + k * 94, r.y + 246, 86, 34 };
+            bool hov = (g_hover_menu_idx == k);
+            u32 bg = (k == 2)
+                ? (hov ? ARGB(220, 224, 82, 76) : ARGB(42, 239, 98, 92))
+                : (hov ? g_th->sel_bg : g_th->pill_bg);
+            u32 fg = (k == 2)
+                ? (hov ? RGB(255, 255, 255) : g_th->danger)
+                : (hov ? g_th->accent_text : g_th->text_primary);
+            gfx_fill_rrect(br.x, br.y, br.w, br.h, 8, bg);
+            if (!hov && k != 2) gfx_stroke_rrect(br.x, br.y, br.w, br.h, 8, g_th->border_subtle);
+            gfx_draw_text_center(&g_font_ui12, br, btns[k], fg);
+        }
+    }
     if (g_power_menu) {
         Rect r = power_menu_rect();
         gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, 12, 18, g_th->is_light ? 56 : 112, 8);
@@ -1849,7 +2065,7 @@ void wm_render(void) {
     if (full_scene || clip.y <= MENUBAR_H + 2) draw_menubar();
     if (full_scene || rect_intersect(dock_redraw_rect(), clip).w > 0) draw_dock();
     if (g_launcher_open) draw_launcher();
-    if (g_power_menu || g_theme_menu || g_ctx_menu) draw_menus();
+    if (g_power_menu || g_theme_menu || g_battery_menu || g_ctx_menu) draw_menus();
 
     if (g_toast_until_ns != 0) {
         u64 now = sys_get_time_ns();
