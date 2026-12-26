@@ -180,6 +180,7 @@ static void heartbeat_thread(void *arg) {
     u64 secs = 0;
     char status[40];
     for (;;) {
+        (void)sched_reap_deferred();
         format_uptime(secs, status, sizeof(status));
         fb_draw_status(status);
         sched_sleep_ms(1000);

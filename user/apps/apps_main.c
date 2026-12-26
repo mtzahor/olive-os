@@ -12,6 +12,73 @@ u32  g_want_tick_ms = 0;
 static const AppCallbacks *g_cb = NULL;
 static bool g_dirty = true;
 static ARect g_dirty_r = { 0, 0, 0, 0 };
+static u64 g_shm_va = 0;
+static usize g_shm_bytes = 0;
+static u32 g_bb_vmo = 0;
+static u64 g_bb_va = 0;
+static usize g_bb_bytes = 0;
+
+NORETURN void app_clean_exit(i32 code) {
+    if (g_cb && g_cb->on_close) g_cb->on_close();
+    if (g_bb_va && g_bb_bytes) {
+        sys_vmo_unmap(g_bb_va, g_bb_bytes);
+        g_bb_va = 0;
+    }
+    if (g_bb_vmo) {
+        sys_cap_close(g_bb_vmo);
+        g_bb_vmo = 0;
+    }
+    if (g_shm_va && g_shm_bytes) {
+        sys_vmo_unmap(g_shm_va, g_shm_bytes);
+        g_shm_va = 0;
+    }
+    sys_cap_close(APP_CAP_SURFACE);
+    sys_cap_close(APP_CAP_WM_CHAN);
+    sys_exit((i64)code);
+}
+
+static void ev_push(const OliveMsg *m);
+
+bool app_poll_wm_while_busy(bool *out_ctrl_c) {
+    if (out_ctrl_c) *out_ctrl_c = false;
+    OliveMsg m;
+    for (int iter = 0; iter < 16; iter++) {
+        i64 rc = sys_chan_try_recv(APP_CAP_WM_CHAN, &m);
+        if (rc == OLIVE_ERR_AGAIN) return false;
+        if (rc == OLIVE_ERR_CLOSED || rc < 0) return true;
+        if (m.tag == WM_EV_CLOSE) {
+            for (u32 ci = 0; ci < m.cap_count && ci < OLIVE_MSG_MAX_CAPS; ci++) {
+                if (m.caps[ci]) sys_cap_close(m.caps[ci]);
+            }
+            return true;
+        }
+        if (m.tag == WM_EV_KEY && m.data_len >= sizeof(WmKeyPayload)) {
+            WmKeyPayload kp;
+            a_memcpy(&kp, m.data, sizeof(kp));
+            if (kp.key == 3 || ((kp.mods & OLIVE_MOD_CTRL) && (kp.key == 'c' || kp.key == 'C'))) {
+                if (out_ctrl_c) *out_ctrl_c = true;
+                for (u32 ci = 0; ci < m.cap_count && ci < OLIVE_MSG_MAX_CAPS; ci++) {
+                    if (m.caps[ci]) sys_cap_close(m.caps[ci]);
+                }
+                continue;
+            }
+        }
+        if (m.tag == WM_EV_TICK) {
+            for (u32 ci = 0; ci < m.cap_count && ci < OLIVE_MSG_MAX_CAPS; ci++) {
+                if (m.caps[ci]) sys_cap_close(m.caps[ci]);
+            }
+            continue;
+        }
+        if (m.cap_count > 0) {
+            for (u32 ci = 0; ci < m.cap_count && ci < OLIVE_MSG_MAX_CAPS; ci++) {
+                if (m.caps[ci]) sys_cap_close(m.caps[ci]);
+            }
+            m.cap_count = 0;
+        }
+        ev_push(&m);
+    }
+    return false;
+}
 
 /* Local queue for WM events arriving while awaiting a synchronous RPC reply */
 #define EV_Q_CAP 32
@@ -94,7 +161,7 @@ static bool rpc_call(u32 op, const char *arg, u32 len, u32 cap0, WmRpcRepPayload
             a_memcpy(rep, m.data, sizeof(WmRpcRepPayload));
             return true;
         }
-        if (m.tag == WM_EV_CLOSE) sys_exit(0);
+        if (m.tag == WM_EV_CLOSE) app_clean_exit(0);
         ev_push(&m);
     }
 }
@@ -292,7 +359,7 @@ static void dispatch_wm_msg(const OliveMsg *m) {
         g_dirty = true;
         break;
     case WM_EV_CLOSE:
-        sys_exit(0);
+        app_clean_exit(0);
     default:
         break;
     }
@@ -368,6 +435,8 @@ int main(u64 app_id) {
         sys_exit(2);
     }
     g_shm = (OliveAppShm *)shm_va;
+    g_shm_va = shm_va;
+    g_shm_bytes = OLIVE_SHM_PIXEL_OFF + (usize)g_shm->stride * (usize)g_shm->fb_height * sizeof(u32);
     u32 *shm_px = (u32 *)(shm_va + OLIVE_SHM_PIXEL_OFF);
     g_px = shm_px;
     g_w = (i32)g_shm->width;
@@ -381,6 +450,11 @@ int main(u64 app_id) {
         u64 bb_va = 0;
         if (sys_vmo_map((u32)bb_vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &bb_va) == OLIVE_OK) {
             g_px = (u32 *)bb_va;
+            g_bb_vmo = (u32)bb_vmo;
+            g_bb_va = bb_va;
+            g_bb_bytes = px_bytes;
+        } else {
+            sys_cap_close((u32)bb_vmo);
         }
     }
     if (g_shm->theme_id < THEME_COUNT) {
@@ -403,7 +477,7 @@ int main(u64 app_id) {
         if (ev_pop(&m)) {
             dispatch_wm_msg(&m);
         } else {
-            if (sys_chan_recv(APP_CAP_WM_CHAN, &m) != OLIVE_OK) sys_exit(0);
+            if (sys_chan_recv(APP_CAP_WM_CHAN, &m) != OLIVE_OK) app_clean_exit(0);
             dispatch_wm_msg(&m);
         }
         /* Coalesce queued events before repainting */

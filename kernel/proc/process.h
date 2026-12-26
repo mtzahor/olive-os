@@ -17,6 +17,7 @@ typedef struct Process {
     CapObject header;
     Spinlock lock;
     u32 pid;
+    u32 parent_pid;
     char name[32];
     u64 pml4_phys;
     u64 next_mmap_va;
@@ -38,4 +39,5 @@ i64  process_vma_add_locked(Process *proc, u64 va, usize size, CapObject *obj, u
 i64  process_unmap_vma(Process *proc, u64 va, usize size);
 void process_release_all_vmas(Process *proc);
 void process_kill(Process *p, i64 exit_code);
+void process_kill_descendants(u32 parent_pid, i64 exit_code);
 NORETURN void process_fault_current(Process *p, u32 vec, u64 rip, u64 cr2);

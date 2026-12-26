@@ -473,6 +473,32 @@ void wm_open_app(AppId id) {
     wm_open_app_with_arg(id, NULL);
 }
 
+NORETURN void wm_shutdown(bool reboot) {
+    wm_show_toast(reboot ? "Rebooting — closing apps..." : "Shutting down — closing apps...");
+    wm_render();
+    u32 reaped = host_shutdown_all();
+    for (int i = 0; i < APP_COUNT; i++) {
+        g_wins[i].open = false;
+        g_wins[i].minimized = false;
+        g_wins[i].dragging = false;
+        g_wins[i].resizing = false;
+        g_wins[i].animating_rect = false;
+    }
+    u_print("[DESKTOP] Reaped ");
+    u_print_u64((u64)reaped);
+    u_print(reboot ? " GUI app(s) before reboot\n" : " GUI app(s) before poweroff\n");
+    if (g_has_ramfs) {
+        g_has_ramfs = false;
+        sys_cap_close(INIT_CAP_RAMFS);
+    }
+    if (g_has_netd) {
+        g_has_netd = false;
+        sys_cap_close(INIT_CAP_NETD);
+    }
+    if (reboot) sys_reboot(INIT_CAP_SYSINFO);
+    sys_poweroff(INIT_CAP_SYSINFO);
+}
+
 void wm_close_app(AppId id) {
     if (id >= APP_COUNT) return;
     host_close(id);
@@ -941,11 +967,9 @@ void wm_handle_event(const OliveInputEvent *ev) {
                     if (rx >= 12 && rx < 100) {
                         wm_open_app(APP_MONITOR);
                     } else if (rx >= 106 && rx < 194) {
-                        wm_render();
-                        sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_REBOOT, 0);
+                        wm_shutdown(true);
                     } else if (rx >= 200 && rx < 286) {
-                        wm_render();
-                        sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_POWEROFF, 0);
+                        wm_shutdown(false);
                     }
                     g_dirty_all = true;
                 }
@@ -959,8 +983,8 @@ void wm_handle_event(const OliveInputEvent *ev) {
             if (pt_in_rect(ev->x, ev->y, pr)) {
                 int idx = (ev->y - pr.y - 6) / 36;
                 g_power_menu = false;
-                if (idx == 0) { wm_render(); sys_reboot(INIT_CAP_SYSINFO); }
-                else if (idx == 1) { wm_render(); sys_poweroff(INIT_CAP_SYSINFO); }
+                if (idx == 0) { wm_shutdown(true); }
+                else if (idx == 1) { wm_shutdown(false); }
                 g_dirty_all = true;
                 return;
             }
@@ -1222,9 +1246,7 @@ void wm_tick(u64 now_ns) {
         g_last_sec = sec;
         sys_sysinfo(INIT_CAP_SYSINFO, &g_sysinfo);
         if (uacpi_poll_power_button(INIT_CAP_SYSINFO, &g_acpi_tel)) {
-            wm_show_toast("ACPI Power Button pressed — shutting down...");
-            wm_render();
-            sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_POWEROFF, 0);
+            wm_shutdown(false);
         }
         g_acpi_state.tel = g_acpi_tel;
         uacpi_read_battery(INIT_CAP_SYSINFO, &g_acpi_state, &g_battery);

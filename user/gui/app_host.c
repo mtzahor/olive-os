@@ -498,15 +498,98 @@ bool host_spawn(AppId id, i32 cw, i32 ch, const char *open_arg) {
     return true;
 }
 
+static bool host_drain_chan_discard(u32 ch) {
+    bool closed = false;
+    OliveMsg m;
+    for (int iter = 0; iter < 64; iter++) {
+        i64 rc = sys_chan_try_recv(ch, &m);
+        if (rc == OLIVE_ERR_AGAIN) break;
+        if (rc == OLIVE_ERR_CLOSED || rc < 0) {
+            closed = true;
+            break;
+        }
+        for (u32 ci = 0; ci < m.cap_count && ci < OLIVE_MSG_MAX_CAPS; ci++) {
+            if (m.caps[ci]) sys_cap_close(m.caps[ci]);
+        }
+    }
+    return closed;
+}
+
 void host_close(AppId id) {
     if (id >= APP_COUNT || !g_apps[id].running) return;
     HostedApp *a = &g_apps[id];
     a->closing = true;
     host_send_msg(id, WM_EV_CLOSE, NULL, 0);
-    sys_proc_kill(a->proc_cap, 0);
+
+    bool exited = false;
+    for (u32 ms = 0; ms < 150; ms += 4) {
+        if (host_drain_chan_discard(a->wm_chan)) {
+            exited = true;
+            break;
+        }
+        OliveProcStatus pst;
+        g_memset(&pst, 0, sizeof(pst));
+        if (sys_proc_status(a->proc_cap, &pst) == OLIVE_OK && !pst.alive) {
+            exited = true;
+            break;
+        }
+        sys_sleep_ms(4);
+    }
+    if (!exited) {
+        sys_proc_kill(a->proc_cap, 0);
+    }
     sys_thread_join(a->thr_cap);
     host_cleanup_slot(a);
     host_broadcast_summaries();
+}
+
+u32 host_shutdown_all(void) {
+    bool any = false;
+    /* Phase 1: send WM_EV_CLOSE to all running apps in parallel */
+    for (int i = 0; i < APP_COUNT; i++) {
+        if (!g_apps[i].running) continue;
+        g_apps[i].closing = true;
+        host_send_msg((AppId)i, WM_EV_CLOSE, NULL, 0);
+        any = true;
+    }
+    if (!any) return 0;
+
+    u32 reaped = 0;
+    /* Phase 2: parallel grace wait (up to 250ms) */
+    for (u32 ms = 0; ms < 250; ms += 4) {
+        bool still_running = false;
+        for (int i = 0; i < APP_COUNT; i++) {
+            HostedApp *a = &g_apps[i];
+            if (!a->running) continue;
+            bool ch_closed = host_drain_chan_discard(a->wm_chan);
+            OliveProcStatus pst;
+            g_memset(&pst, 0, sizeof(pst));
+            i64 src = sys_proc_status(a->proc_cap, &pst);
+            if (ch_closed || (src == OLIVE_OK && !pst.alive)) {
+                if (src == OLIVE_OK && pst.alive) {
+                    sys_proc_kill(a->proc_cap, 0);
+                }
+                sys_thread_join(a->thr_cap);
+                host_cleanup_slot(a);
+                reaped++;
+            } else {
+                still_running = true;
+            }
+        }
+        if (!still_running) return reaped;
+        sys_sleep_ms(4);
+    }
+
+    /* Phase 3: force-reap any stragglers */
+    for (int i = 0; i < APP_COUNT; i++) {
+        HostedApp *a = &g_apps[i];
+        if (!a->running) continue;
+        sys_proc_kill(a->proc_cap, -15);
+        sys_thread_join(a->thr_cap);
+        host_cleanup_slot(a);
+        reaped++;
+    }
+    return reaped;
 }
 
 void host_kill(AppId id, i64 code) {
@@ -836,14 +919,12 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
         break;
     case ACT_REBOOT:
         if (meta->needs_sysinfo) {
-            wm_render();
-            sys_reboot(INIT_CAP_SYSINFO);
+            wm_shutdown(true);
         }
         break;
     case ACT_POWEROFF:
         if (meta->needs_sysinfo) {
-            wm_render();
-            sys_poweroff(INIT_CAP_SYSINFO);
+            wm_shutdown(false);
         }
         break;
     case ACT_KILL_APP:
@@ -879,7 +960,24 @@ void host_poll_all(u64 now_ns) {
         for (int iter = 0; iter < 16 && a->running; iter++) {
             OliveMsg msg;
             i64 rc = sys_chan_try_recv(a->wm_chan, &msg);
-            if (rc == OLIVE_ERR_AGAIN) break;
+            if (rc == OLIVE_ERR_AGAIN) {
+                OliveProcStatus pst;
+                g_memset(&pst, 0, sizeof(pst));
+                if (sys_proc_status(a->proc_cap, &pst) == OLIVE_OK && !pst.alive) {
+                    i64 code = sys_thread_join(a->thr_cap);
+                    sys_proc_status(a->proc_cap, &pst);
+                    if (pst.exit_code == 0) pst.exit_code = code;
+                    bool was_closing = a->closing;
+                    host_cleanup_slot(a);
+                    if (!was_closing && (pst.crashed || pst.exit_code < 0)) {
+                        wm_on_app_crashed((AppId)i, &pst);
+                    } else if (!was_closing) {
+                        wm_close_app((AppId)i);
+                    }
+                    host_broadcast_summaries();
+                }
+                break;
+            }
             if (rc == OLIVE_ERR_CLOSED || rc < 0) {
                 OliveProcStatus pst;
                 g_memset(&pst, 0, sizeof(pst));

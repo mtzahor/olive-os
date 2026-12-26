@@ -14,6 +14,16 @@ static Thread *g_all_head = NULL;
 static Thread *g_ready_head = NULL;
 static Thread *g_ready_tail = NULL;
 static volatile bool g_sched_go = false;
+static volatile u64 g_reaped_threads = 0;
+
+static bool is_running_on_any_cpu_locked(Thread *t) {
+    u32 ncpus = smp_cpu_count();
+    for (u32 i = 0; i < ncpus; i++) {
+        CpuLocal *c = smp_cpu(i);
+        if (c && c->current == t) return true;
+    }
+    return false;
+}
 
 static void idle_thread_fn(void *arg) {
     (void)arg;
@@ -263,6 +273,7 @@ i64 sched_join_thread(Thread *target) {
     }
     i64 code = target->exit_code;
     spin_unlock_irqrestore(&g_sched_lock, flags);
+    (void)sched_reap_deferred();
     return code;
 }
 
@@ -298,29 +309,11 @@ bool sched_process_has_live_threads(Process *p, Thread *exclude) {
 
 void sched_reap_thread(Thread *target) {
     if (!target) return;
-    /* Ensure no CPU is still actively executing on target's kernel stack */
-    for (int spin = 0; spin < 200000; spin++) {
-        u64 flags = spin_lock_irqsave(&g_sched_lock);
-        if (target->state != THREAD_ZOMBIE) {
-            spin_unlock_irqrestore(&g_sched_lock, flags);
-            return;
-        }
-        bool active = false;
-        u32 ncpus = smp_cpu_count();
-        for (u32 i = 0; i < ncpus; i++) {
-            CpuLocal *c = smp_cpu(i);
-            if (c && c->current == target) {
-                active = true;
-                break;
-            }
-        }
-        if (active) {
-            spin_unlock_irqrestore(&g_sched_lock, flags);
-            cpu_pause();
-            continue;
-        }
+    u64 flags = spin_lock_irqsave(&g_sched_lock);
+    target->reap_pending = true;
+    bool removed = false;
+    if (target->state == THREAD_ZOMBIE && !is_running_on_any_cpu_locked(target)) {
         Thread **pp = &g_all_head;
-        bool removed = false;
         while (*pp) {
             if (*pp == target) {
                 *pp = target->all_next;
@@ -330,14 +323,138 @@ void sched_reap_thread(Thread *target) {
             }
             pp = &(*pp)->all_next;
         }
-        spin_unlock_irqrestore(&g_sched_lock, flags);
-        if (removed) {
-            if (target->proc) cap_obj_unref(&target->proc->header);
-            kfree(target->kstack_base);
-            kfree(target);
-        }
-        return;
     }
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+    if (removed) {
+        __atomic_fetch_add(&g_reaped_threads, 1, __ATOMIC_RELAXED);
+        if (target->proc) cap_obj_unref(&target->proc->header);
+        kfree(target->kstack_base);
+        kfree(target);
+    }
+}
+
+u32 sched_reap_deferred(void) {
+    Thread *dead = NULL;
+    u64 flags = spin_lock_irqsave(&g_sched_lock);
+    Thread **pp = &g_all_head;
+    while (*pp) {
+        Thread *t = *pp;
+        if (t->state == THREAD_ZOMBIE && t->reap_pending && !is_running_on_any_cpu_locked(t)) {
+            *pp = t->all_next;
+            t->all_next = NULL;
+            t->reap_next = dead;
+            dead = t;
+        } else {
+            pp = &t->all_next;
+        }
+    }
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+
+    u32 count = 0;
+    while (dead) {
+        Thread *next = dead->reap_next;
+        dead->reap_next = NULL;
+        if (dead->proc) cap_obj_unref(&dead->proc->header);
+        kfree(dead->kstack_base);
+        kfree(dead);
+        __atomic_fetch_add(&g_reaped_threads, 1, __ATOMIC_RELAXED);
+        count++;
+        dead = next;
+    }
+    return count;
+}
+
+u32 sched_collect_children(u32 parent_pid, Process **out, u32 max_out) {
+    if (!out || max_out == 0 || parent_pid == 0) return 0;
+    u64 flags = spin_lock_irqsave(&g_sched_lock);
+    u32 cnt = 0;
+    for (Thread *t = g_all_head; t && cnt < max_out; t = t->all_next) {
+        Process *p = t->proc;
+        if (!p || p->parent_pid != parent_pid || p->killed) continue;
+        bool dup = false;
+        for (u32 i = 0; i < cnt; i++) {
+            if (out[i] == p) { dup = true; break; }
+        }
+        if (dup) continue;
+        cap_obj_ref(&p->header);
+        out[cnt++] = p;
+    }
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+    return cnt;
+}
+
+static u32 collect_live_user_procs(Process *exclude, bool skip_init, Process **out, u32 max_out) {
+    if (!out || max_out == 0) return 0;
+    u64 flags = spin_lock_irqsave(&g_sched_lock);
+    u32 cnt = 0;
+    for (Thread *t = g_all_head; t && cnt < max_out; t = t->all_next) {
+        Process *p = t->proc;
+        if (!p || p == exclude || t->state == THREAD_ZOMBIE) continue;
+        if (skip_init && p->pid <= 1) continue;
+        bool dup = false;
+        for (u32 i = 0; i < cnt; i++) {
+            if (out[i] == p) { dup = true; break; }
+        }
+        if (dup) continue;
+        cap_obj_ref(&p->header);
+        out[cnt++] = p;
+    }
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+    return cnt;
+}
+
+static u32 count_live_user_threads(Process *exclude, bool skip_init) {
+    u64 flags = spin_lock_irqsave(&g_sched_lock);
+    u32 cnt = 0;
+    for (Thread *t = g_all_head; t; t = t->all_next) {
+        Process *p = t->proc;
+        if (!p || p == exclude || t->state == THREAD_ZOMBIE) continue;
+        if (skip_init && p->pid <= 1) continue;
+        cnt++;
+    }
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+    return cnt;
+}
+
+u32 sched_shutdown_reap_all(const char *reason) {
+    Thread *cur = sched_current();
+    Process *cur_proc = cur ? cur->proc : NULL;
+    u64 reaped_before = __atomic_load_n(&g_reaped_threads, __ATOMIC_RELAXED);
+
+    /* Phase 1: Kill all non-caller user processes except init (pid > 1) */
+    Process *procs[32];
+    u32 np = collect_live_user_procs(cur_proc, true, procs, 32);
+    for (u32 i = 0; i < np; i++) {
+        process_kill(procs[i], -15);
+        cap_obj_unref(&procs[i]->header);
+    }
+    for (int i = 0; i < 30; i++) {
+        (void)sched_reap_deferred();
+        if (count_live_user_threads(cur_proc, true) == 0) break;
+        sched_sleep_ms(5);
+    }
+
+    /* Phase 2: Close caller caps so remaining peers/thread caps drop, then reap all including init */
+    if (cur_proc) {
+        cap_table_destroy(&cur_proc->caps);
+    }
+    np = collect_live_user_procs(cur_proc, false, procs, 32);
+    for (u32 i = 0; i < np; i++) {
+        process_kill(procs[i], -15);
+        cap_obj_unref(&procs[i]->header);
+    }
+    for (int i = 0; i < 30; i++) {
+        u32 r = sched_reap_deferred();
+        if (count_live_user_threads(cur_proc, false) == 0 && r == 0) break;
+        sched_sleep_ms(5);
+    }
+    (void)sched_reap_deferred();
+
+    u32 reaped = (u32)(__atomic_load_n(&g_reaped_threads, __ATOMIC_RELAXED) - reaped_before);
+    u32 rem = count_live_user_threads(cur_proc, false);
+    kprintf("[PWR] Reaped %u user thread(s) (%u remaining) before %s\n",
+            reaped, rem, reason ? reason : "poweroff");
+    return reaped;
 }
 
 NORETURN void sched_set_zombie_and_exit(i64 code) {

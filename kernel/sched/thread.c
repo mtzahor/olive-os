@@ -73,6 +73,9 @@ Thread *thread_create_user(const char *name, Process *proc, u64 entry_va, u64 us
 void thread_start_current(void) {
     sched_after_switch();
     Thread *cur = sched_current();
+    if (cur->kill_pending || (cur->proc && cur->proc->killed)) {
+        thread_exit_current(cur->exit_code);
+    }
     if (cur->is_user) {
         enter_usermode(cur->user_entry, cur->user_rsp, cur->user_arg);
     } else {

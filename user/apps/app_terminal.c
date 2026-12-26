@@ -480,12 +480,12 @@ static void cmd_acpi(const char *arg) {
 
     if (u_strcmp(sub, "poweroff") == 0) {
         term_println_c("ACPI S5 poweroff...", 4);
-        sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_POWEROFF, 0);
+        app_send_action(ACT_POWEROFF, 0, NULL);
         return;
     }
     if (u_strcmp(sub, "reboot") == 0) {
         term_println_c("ACPI reset...", 4);
-        sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_REBOOT, 0);
+        app_send_action(ACT_REBOOT, 0, NULL);
         return;
     }
 
@@ -1002,6 +1002,33 @@ static i64 term_sh_diag(void *ctx, u32 kind, char *buf, usize cap) {
 static u64  term_sh_time(void *ctx) { (void)ctx; return sys_get_time_ns(); }
 static void term_sh_sleep(void *ctx, u64 ms) { (void)ctx; sys_sleep_ms(ms); }
 static u32  term_sh_pid(void *ctx) { (void)ctx; return g_shm ? g_shm->app_pid : 0; }
+static u32 g_child_proc = 0;
+static u32 g_child_thr = 0;
+static u32 g_child_chan = 0;
+
+static void term_reap_active_child(void) {
+    if (g_child_proc) {
+        sys_proc_kill(g_child_proc, -15);
+    }
+    if (g_child_thr) {
+        sys_thread_join(g_child_thr);
+        sys_cap_close(g_child_thr);
+        g_child_thr = 0;
+    }
+    if (g_child_proc) {
+        sys_cap_close(g_child_proc);
+        g_child_proc = 0;
+    }
+    if (g_child_chan) {
+        sys_cap_close(g_child_chan);
+        g_child_chan = 0;
+    }
+}
+
+static void term_on_close(void) {
+    term_reap_active_child();
+}
+
 static i32 term_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_len,
                          PshBuf *out, PshBuf *err) {
     (void)ctx;
@@ -1039,8 +1066,22 @@ static i32 term_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_l
         return 1;
     }
 
+    g_child_proc = proc_cap;
+    g_child_thr = thr_cap;
+    g_child_chan = parent_ch;
+
     u64 t0 = sys_get_time_ns();
     for (;;) {
+        bool ctrl_c = false;
+        if (app_poll_wm_while_busy(&ctrl_c)) {
+            term_reap_active_child();
+            app_clean_exit(0);
+        }
+        if (ctrl_c) {
+            sys_proc_kill(proc_cap, -2);
+            psh_buf_puts(err, "^C\n");
+            break;
+        }
         OliveMsg m;
         i64 rc = sys_chan_try_recv(parent_ch, &m);
         if (rc == OLIVE_OK) {
@@ -1062,12 +1103,29 @@ static i32 term_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_l
         sys_sleep_ms(2);
     }
 
-    i64 exit_code = sys_thread_join(thr_cap);
     OliveProcStatus pst; a_memset(&pst, 0, sizeof(pst));
+    bool still_alive = false;
+    for (u32 ms = 0; ms < 200; ms += 4) {
+        if (sys_proc_status(proc_cap, &pst) == OLIVE_OK && !pst.alive) {
+            still_alive = false;
+            break;
+        }
+        still_alive = true;
+        sys_sleep_ms(4);
+    }
+    if (still_alive) {
+        sys_proc_kill(proc_cap, -15);
+    }
+
+    i64 exit_code = sys_thread_join(thr_cap);
+    a_memset(&pst, 0, sizeof(pst));
     i64 src = sys_proc_status(proc_cap, &pst);
     sys_cap_close(thr_cap);
     sys_cap_close(proc_cap);
     sys_cap_close(parent_ch);
+    g_child_proc = 0;
+    g_child_thr = 0;
+    g_child_chan = 0;
 
     if (src == OLIVE_OK && pst.crashed) {
         psh_buf_puts(err, "[FAULT] "); psh_buf_puts(err, pname);
@@ -1544,5 +1602,6 @@ static const AppCallbacks g_cb = {
     .on_key = term_key,
     .on_scroll = term_scroll,
     .on_tick = term_tick,
+    .on_close = term_on_close,
 };
 const AppCallbacks *app_terminal_cb(void) { return &g_cb; }

@@ -88,6 +88,8 @@ REQUIRED_MARKERS = [
     "hello POSIX world",
     "demo-script sum=15",
     "posix-if-ok",
+    "[DESKTOP] Reaped ",
+    "[PWR] Reaped ",
     "posix-arith=42",
     "b2xpdmU=",
     "VI(1)",
@@ -210,7 +212,7 @@ def main() -> int:
         "printf '10 a\\n2 b\\n' | sort -n | head -n 1",
         "printf 'hi\\nfoo\\n' | sed -n 's/foo/sed_ok/p' | tr a-z A-Z",
         "rm -f /tmp/hello /tmp/arr.c /tmp/fix.c /tmp/mvf",
-        "shutdown",
+        "open calc; open monitor; sleep 1; kill calc; shutdown",
     ]
     cmd_idx = 0
     last_send = 0.0
@@ -248,12 +250,12 @@ def main() -> int:
                     proc.stdin.flush()
                     if off + 24 < len(line):
                         time.sleep(0.05)
-                if cmd_str == "shutdown":
+                if "shutdown" in cmd_str:
                     shutdown_sent_at = time.monotonic()
                 cmd_idx += 1
                 last_send = time.monotonic()
 
-            if shutdown_sent_at is not None and (time.monotonic() - shutdown_sent_at) > 5.0:
+            if shutdown_sent_at is not None and (time.monotonic() - shutdown_sent_at) > 7.0:
                 break
 
         if shutdown_sent_at is not None:

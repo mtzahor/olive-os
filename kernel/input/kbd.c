@@ -74,7 +74,7 @@ char kbd_read_blocking(void) {
     while (!kbd_try_pop(&ch)) {
         if (g_kbd_notify) {
             u64 bits = 0;
-            notify_wait(g_kbd_notify, &bits);
+            if (notify_wait(g_kbd_notify, &bits) != OLIVE_OK) return 0;
         }
     }
     return ch;

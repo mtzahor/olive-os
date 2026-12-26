@@ -8,6 +8,32 @@ static u8 g_server_stack[16384] __attribute__((aligned(16)));
 static u32 g_notify_cap = 0;
 static u32 g_ep_cap = 0;
 
+static void reap_service(u32 *proc_cap, u32 *thr_cap, const char *name) {
+    if (!proc_cap || !thr_cap || *proc_cap == 0 || *thr_cap == 0) return;
+    bool still_alive = false;
+    for (u32 ms = 0; ms < 150; ms += 5) {
+        OliveProcStatus pst;
+        for (usize i = 0; i < sizeof(pst); i++) ((u8 *)&pst)[i] = 0;
+        if (sys_proc_status(*proc_cap, &pst) == OLIVE_OK && !pst.alive) {
+            still_alive = false;
+            break;
+        }
+        still_alive = true;
+        sys_sleep_ms(5);
+    }
+    if (still_alive) {
+        sys_proc_kill(*proc_cap, -15);
+    }
+    sys_thread_join(*thr_cap);
+    sys_cap_close(*thr_cap);
+    sys_cap_close(*proc_cap);
+    *thr_cap = 0;
+    *proc_cap = 0;
+    u_print("[INIT] Reaped ");
+    u_print(name);
+    u_print("\n");
+}
+
 static void check(bool cond, const char *label) {
     if (!cond) {
         u_print("[INIT] FAIL: ");
@@ -230,6 +256,7 @@ int main(void) {
 
     /* 7b. Create isolated IPC Channel pair connecting netd (PID 4) <-> desktop/shell */
     u32 net_srv_ch = 0, net_cli_ch = 0;
+    u32 netd_proc = 0, netd_thr = 0;
     bool has_netd = false;
     check(sys_chan_create(&net_srv_ch, &net_cli_ch) == OLIVE_OK, "chan_create netd");
     u64 netd_sz = 0;
@@ -241,19 +268,18 @@ int main(void) {
               "vmo_map netd");
         check(sys_boot_mod_read(INIT_CAP_SYSINFO, OLIVE_MOD_NETD, (void *)n_va, (usize)netd_sz)
                   == (i64)netd_sz, "boot_mod_read netd");
-        u32 n_proc = 0, n_thr = 0;
-        i64 npid = sys_proc_create("netd", &n_proc);
-        check(npid > 1 && n_proc > 0, "proc_create netd");
+        i64 npid = sys_proc_create("netd", &netd_proc);
+        check(npid > 1 && netd_proc > 0, "proc_create netd");
         u64 n_entry = 0;
-        check(sys_proc_load_elf(n_proc, (const void *)n_va, (usize)netd_sz, &n_entry) == OLIVE_OK,
+        check(sys_proc_load_elf(netd_proc, (const void *)n_va, (usize)netd_sz, &n_entry) == OLIVE_OK,
               "proc_load_elf netd");
-        check(sys_proc_grant_cap(n_proc, INIT_CAP_CONSOLE, INIT_CAP_CONSOLE,
+        check(sys_proc_grant_cap(netd_proc, INIT_CAP_CONSOLE, INIT_CAP_CONSOLE,
                                  RIGHT_WRITE) == OLIVE_OK, "grant console to netd");
-        check(sys_proc_grant_cap(n_proc, INIT_CAP_SYSINFO, INIT_CAP_SYSINFO,
+        check(sys_proc_grant_cap(netd_proc, INIT_CAP_SYSINFO, INIT_CAP_SYSINFO,
                                  RIGHT_READ | RIGHT_DUPLICATE) == OLIVE_OK, "grant sysinfo to netd");
-        check(sys_proc_grant_cap(n_proc, net_srv_ch, INIT_CAP_NETD,
+        check(sys_proc_grant_cap(netd_proc, net_srv_ch, INIT_CAP_NETD,
                                  RIGHT_SEND | RIGHT_RECV) == OLIVE_OK, "grant net channel to netd");
-        check(sys_proc_start(n_proc, n_entry, 0, &n_thr) == OLIVE_OK, "proc_start netd");
+        check(sys_proc_start(netd_proc, n_entry, 0, &netd_thr) == OLIVE_OK, "proc_start netd");
         sys_vmo_unmap(n_va, (usize)netd_sz);
         sys_cap_close((u32)n_vmo);
         sys_cap_close(net_srv_ch);
@@ -354,6 +380,9 @@ int main(void) {
         sys_cap_close(sh_thr);
         sys_cap_close(sh_proc);
     }
+
+    reap_service(&netd_proc, &netd_thr, "netd");
+    reap_service(&ramfs_proc, &ramfs_thr, "ramfs");
 
     for (;;) {
         sys_sleep_ms(1000);

@@ -28,6 +28,7 @@ typedef struct {
     void (*on_tick)(u64 now_ns);
     void (*on_open_file)(const char *name, const char *content, u32 len);
     void (*on_theme)(ThemeId tid);
+    void (*on_close)(void);
 } AppCallbacks;
 
 /* Global app runtime context */
@@ -92,6 +93,8 @@ void app_set_tick(u32 interval_ms);
 void app_toast(const char *msg);
 void app_open_app(AppId id, const char *open_name);
 void app_send_action(u32 action, i32 val, const char *text);
+NORETURN void app_clean_exit(i32 code);
+bool app_poll_wm_while_busy(bool *out_ctrl_c);
 
 /* Synchronous RPC helpers brokered via compositor */
 i32  rpc_fs_list(char names[][24], u32 sizes[], i32 max_files);

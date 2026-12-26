@@ -140,25 +140,54 @@ void process_release_all_vmas(Process *proc) {
     }
 }
 
+void process_kill_descendants(u32 parent_pid, i64 exit_code) {
+    if (parent_pid == 0) return;
+    u32 pid_q[32];
+    u32 qh = 0, qt = 0;
+    pid_q[qt++] = parent_pid;
+
+    while (qh < qt) {
+        u32 ppid = pid_q[qh++];
+        Process *children[16];
+        u32 cnt = sched_collect_children(ppid, children, 16);
+        for (u32 i = 0; i < cnt; i++) {
+            Process *child = children[i];
+            if (!__atomic_exchange_n(&child->killed, true, __ATOMIC_ACQ_REL)) {
+                child->exit_code = exit_code;
+                sched_kill_process_others(child, exit_code);
+                cap_table_destroy(&child->caps);
+                if (qt < 32) {
+                    pid_q[qt++] = child->pid;
+                }
+            }
+            cap_obj_unref(&child->header);
+        }
+    }
+}
+
 void process_kill(Process *p, i64 exit_code) {
     if (!p) return;
-    p->killed = true;
-    p->exit_code = exit_code;
+    bool first = !__atomic_exchange_n(&p->killed, true, __ATOMIC_ACQ_REL);
+    if (first) {
+        p->exit_code = exit_code;
+    }
     sched_kill_process_others(p, exit_code);
     cap_table_destroy(&p->caps);
+    process_kill_descendants(p->pid, exit_code);
 }
 
 NORETURN void process_fault_current(Process *p, u32 vec, u64 rip, u64 cr2) {
     i64 code = -(i64)(128U + vec);
     if (p) {
         p->crashed = true;
-        p->killed = true;
+        __atomic_store_n(&p->killed, true, __ATOMIC_RELEASE);
         p->fault_vec = vec;
         p->fault_rip = rip;
         p->fault_cr2 = cr2;
         p->exit_code = code;
         sched_kill_process_others(p, code);
         cap_table_destroy(&p->caps);
+        process_kill_descendants(p->pid, code);
     }
     sched_set_zombie_and_exit(code);
 }

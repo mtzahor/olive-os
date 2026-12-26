@@ -40,9 +40,11 @@ typedef struct Thread {
     u64 wake_time_ns;
     volatile i64 exit_code;
     volatile bool kill_pending;
+    volatile bool reap_pending;
     struct Thread *all_next;
     struct Thread *ready_next;
     struct Thread *wait_next;
+    struct Thread *reap_next;
     struct Thread *join_waiters;
 
     /* Synchronous Endpoint IPC buffers */

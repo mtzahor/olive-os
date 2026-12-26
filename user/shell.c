@@ -320,6 +320,29 @@ static void serial_vi_render(const ViEditor *ed) {
     u_print("\x1b["); u_print_u64((u64)sr); u_print(";"); u_print_u64((u64)sc); u_print("H");
 }
 
+static u32 g_child_proc = 0;
+static u32 g_child_thr = 0;
+static u32 g_child_chan = 0;
+
+static void shell_reap_active_child(void) {
+    if (g_child_proc) {
+        sys_proc_kill(g_child_proc, -15);
+    }
+    if (g_child_thr) {
+        sys_thread_join(g_child_thr);
+        sys_cap_close(g_child_thr);
+        g_child_thr = 0;
+    }
+    if (g_child_proc) {
+        sys_cap_close(g_child_proc);
+        g_child_proc = 0;
+    }
+    if (g_child_chan) {
+        sys_cap_close(g_child_chan);
+        g_child_chan = 0;
+    }
+}
+
 static i32 shell_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_len,
                           PshBuf *out, PshBuf *err) {
     (void)ctx;
@@ -351,6 +374,10 @@ static i32 shell_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_
         sys_cap_close(proc_cap); sys_cap_close(parent_ch);
         return 1;
     }
+    g_child_proc = proc_cap;
+    g_child_thr = thr_cap;
+    g_child_chan = parent_ch;
+
     u64 t0 = sys_get_time_ns();
     for (;;) {
         OliveMsg m;
@@ -373,12 +400,28 @@ static i32 shell_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_
         }
         sys_sleep_ms(2);
     }
-    i64 exit_code = sys_thread_join(thr_cap);
     OliveProcStatus pst; sh_zero(&pst, sizeof(pst));
+    bool still_alive = false;
+    for (u32 ms = 0; ms < 200; ms += 4) {
+        if (sys_proc_status(proc_cap, &pst) == OLIVE_OK && !pst.alive) {
+            still_alive = false;
+            break;
+        }
+        still_alive = true;
+        sys_sleep_ms(4);
+    }
+    if (still_alive) {
+        sys_proc_kill(proc_cap, -15);
+    }
+    i64 exit_code = sys_thread_join(thr_cap);
+    sh_zero(&pst, sizeof(pst));
     i64 src = sys_proc_status(proc_cap, &pst);
     sys_cap_close(thr_cap);
     sys_cap_close(proc_cap);
     sys_cap_close(parent_ch);
+    g_child_proc = 0;
+    g_child_thr = 0;
+    g_child_chan = 0;
     if (src == OLIVE_OK && pst.crashed) {
         psh_buf_puts(err, "[FAULT] crashed (vec=");
         psh_buf_put_u64(err, pst.fault_vec);
@@ -429,8 +472,13 @@ static i32 shell_launch_vi(void *ctx, const char *path, bool readonly) {
 
 static void sh_power(void *ctx, u32 act) {
     (void)ctx;
+    shell_reap_active_child();
+    if (act == PSH_PWR_REBOOT) u_print("[SHELL] Rebooting...\n");
+    else if (act == PSH_PWR_POWEROFF) u_print("[SHELL] Shutting down...\n");
+    else return;
+    sys_cap_close(INIT_CAP_RAMFS);
     if (act == PSH_PWR_REBOOT) sys_reboot(INIT_CAP_SYSINFO);
-    else if (act == PSH_PWR_POWEROFF) sys_poweroff(INIT_CAP_SYSINFO);
+    else sys_poweroff(INIT_CAP_SYSINFO);
 }
 
 static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **argv,

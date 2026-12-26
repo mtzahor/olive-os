@@ -166,6 +166,7 @@ static bool copy_to_user(Process *p, u64 user_va, const void *src, usize len) {
 }
 
 static NORETURN void do_acpi_poweroff(void) {
+    sched_shutdown_reap_all("poweroff");
     cli();
     apic_broadcast_halt();
 
@@ -222,6 +223,7 @@ static NORETURN void do_acpi_poweroff(void) {
 }
 
 static NORETURN void do_acpi_reboot(void) {
+    sched_shutdown_reap_all("reboot");
     cli();
     apic_broadcast_halt();
     const AcpiInfo *ac = acpi_info();
@@ -285,6 +287,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         if (!sched_process_has_live_threads(proc, cur)) {
             proc->exit_code = (i64)a0;
             cap_table_destroy(&proc->caps);
+            process_kill_descendants(proc->pid, -15);
         }
         thread_exit_current((i64)a0);
 
@@ -542,8 +545,13 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         Thread *t = thread_create_user("user-worker", proc, a0, a1, a2);
         if (!t) return OLIVE_ERR_NOMEM;
         u32 h = cap_table_insert(&proc->caps, &t->header, RIGHT_WAIT | RIGHT_READ | RIGHT_DUPLICATE);
-        if (!h) return OLIVE_ERR_FULL;
+        if (!h) {
+            t->kill_pending = true;
+            cap_obj_unref(&t->header);
+            return OLIVE_ERR_FULL;
+        }
         if (!copy_to_user(proc, a3, &h, sizeof(h))) {
+            t->kill_pending = true;
             cap_table_close(&proc->caps, h);
             return OLIVE_ERR_FAULT;
         }
@@ -608,6 +616,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         }
         Process *child = process_create(name);
         if (!child) return OLIVE_ERR_NOMEM;
+        child->parent_pid = proc->pid;
         u32 h = cap_table_insert(&proc->caps, &child->header,
                                  RIGHT_READ | RIGHT_WRITE | RIGHT_GRANT | RIGHT_DUPLICATE);
         if (!h) {
@@ -696,8 +705,13 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         cap_obj_unref(ps.obj);
         if (!t) return OLIVE_ERR_NOMEM;
         u32 th = cap_table_insert(&proc->caps, &t->header, RIGHT_WAIT | RIGHT_READ | RIGHT_DUPLICATE);
-        if (!th) return OLIVE_ERR_FULL;
+        if (!th) {
+            t->kill_pending = true;
+            cap_obj_unref(&t->header);
+            return OLIVE_ERR_FULL;
+        }
         if (!copy_to_user(proc, a3, &th, sizeof(th))) {
+            t->kill_pending = true;
             cap_table_close(&proc->caps, th);
             return OLIVE_ERR_FAULT;
         }
@@ -754,6 +768,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         }
         char tmp[256];
         tmp[0] = kbd_read_blocking();
+        if (cur->kill_pending || proc->killed) thread_exit_current(cur->exit_code);
         usize n = 1;
         while (n < (usize)a2 && kbd_try_pop(&tmp[n])) n++;
         if (!copy_to_user(proc, a1, tmp, n)) return OLIVE_ERR_FAULT;
@@ -961,6 +976,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         if (max_ev > 64) max_ev = 64;
         OliveInputEvent evs[64];
         u32 n = input_poll(evs, max_ev, a3);
+        if (cur->kill_pending || proc->killed) thread_exit_current(cur->exit_code);
         if (n > 0 && !copy_to_user(proc, a1, evs, (usize)n * sizeof(OliveInputEvent))) {
             return OLIVE_ERR_FAULT;
         }
@@ -996,6 +1012,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         if (a2 > OLIVE_NET_MAX_FRAME) a2 = OLIVE_NET_MAX_FRAME;
         u8 kframe[OLIVE_NET_MAX_FRAME];
         i64 got = net_hw_rx(kframe, (usize)a2, a3);
+        if (cur->kill_pending || proc->killed) thread_exit_current(cur->exit_code);
         if (got > 0 && !copy_to_user(proc, a1, kframe, (usize)got)) return OLIVE_ERR_FAULT;
         return got;
     }
@@ -1309,6 +1326,10 @@ i64 syscall_dispatch(SyscallFrame *f) {
     Thread *cur = sched_current();
     Process *proc = cur ? cur->proc : NULL;
     if (!proc) return OLIVE_ERR_FAULT;
+
+    if (f->rax != SYS_EXIT && (cur->kill_pending || proc->killed)) {
+        thread_exit_current(cur->exit_code);
+    }
 
     i64 ret = syscall_dispatch_inner(f, cur, proc);
 

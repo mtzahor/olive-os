@@ -229,19 +229,26 @@ u32 input_poll(OliveInputEvent *out, u32 max_events, u64 timeout_ms) {
     if (timeout_ms > 200) timeout_ms = 200;
 
     u64 deadline = timer_now_ns() + timeout_ms * 1000000ULL;
+    Thread *cur = sched_current();
     for (;;) {
+        if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
+            u64 flags = spin_lock_irqsave(&g_in_lock);
+            if (g_input_waiter == cur) g_input_waiter = NULL;
+            spin_unlock_irqrestore(&g_in_lock, flags);
+            break;
+        }
         u64 flags = spin_lock_irqsave(&g_in_lock);
         if (g_count > 0) {
             spin_unlock_irqrestore(&g_in_lock, flags);
             return pop_batch(out, max_events);
         }
-        g_input_waiter = sched_current();
+        g_input_waiter = cur;
         spin_unlock_irqrestore(&g_in_lock, flags);
 
         u64 now = timer_now_ns();
         if (now >= deadline) {
             flags = spin_lock_irqsave(&g_in_lock);
-            if (g_input_waiter == sched_current()) g_input_waiter = NULL;
+            if (g_input_waiter == cur) g_input_waiter = NULL;
             spin_unlock_irqrestore(&g_in_lock, flags);
             break;
         }
