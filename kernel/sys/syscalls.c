@@ -4,6 +4,7 @@
 #include <olive/gpu.h>
 #include <olive/audio.h>
 #include <olive/storage.h>
+#include <olive/acpi.h>
 #include "cap/cap.h"
 #include "cap/ipc.h"
 #include "cap/irq.h"
@@ -160,6 +161,95 @@ static bool copy_to_user(Process *p, u64 user_va, const void *src, usize len) {
     memcpy((void *)user_va, src, len);
     user_access_end();
     return true;
+}
+
+static NORETURN void do_acpi_poweroff(void) {
+    cli();
+    apic_broadcast_halt();
+
+    const AcpiInfo *ac = acpi_info();
+    /* 1. ACPI 5.0+ Hardware-Reduced Sleep Control Register */
+    if (ac->hw_reduced && ac->has_sleep_ctrl) {
+        u8 slp_typ = (u8)((ac->has_s5 ? ac->s5_typa : 5) & 0x07U);
+        u8 val = (u8)((slp_typ << 2) | (1U << 5)); /* SLP_TYP | SLP_EN */
+        if (ac->sleep_ctrl_space == 1) {
+            outb((u16)ac->sleep_ctrl_addr, val);
+        } else if (ac->sleep_ctrl_mmio) {
+            *(volatile u8 *)ac->sleep_ctrl_mmio = val;
+        }
+        timer_busy_wait_us(50000);
+    }
+
+    /* 2. Enable ACPI mode via SMI_CMD if not yet enabled (SCI_EN == 0) */
+    (void)acpi_enable_sci();
+
+    /* 3. Standard ACPI S5 poweroff via DSDT _S5_ SLP_TYPa / SLP_TYPb */
+    if (ac->has_s5 && ac->pm1a_cnt_addr != 0) {
+        u16 val_a = (u16)(((u16)ac->s5_typa << 10) | (1U << 13));
+        if (ac->pm1a_cnt_mmio && ac->pm1a_mmio) {
+            *(volatile u16 *)ac->pm1a_mmio = val_a;
+        } else if (!ac->pm1a_cnt_mmio) {
+            outw((u16)ac->pm1a_cnt_addr, val_a);
+        }
+        if (ac->pm1b_cnt_addr != 0) {
+            u16 val_b = (u16)(((u16)ac->s5_typb << 10) | (1U << 13));
+            if (ac->pm1b_cnt_mmio && ac->pm1b_mmio) {
+                *(volatile u16 *)ac->pm1b_mmio = val_b;
+            } else if (!ac->pm1b_cnt_mmio) {
+                outw((u16)ac->pm1b_cnt_addr, val_b);
+            }
+        }
+        timer_busy_wait_us(50000);
+    }
+
+    /* 4. Hypervisor / fallback ACPI S5 ports */
+    outw(0x604, 0x2000);  /* QEMU q35/PIIX4 */
+    outw(0xB004, 0x2000); /* Bochs / older QEMU */
+    outw(0x4004, 0x3400); /* VirtualBox */
+    if (ac->pm1a_cnt_addr != 0 && !ac->pm1a_cnt_mmio) {
+        outw((u16)ac->pm1a_cnt_addr, 0x3C00);
+        outw((u16)ac->pm1a_cnt_addr, 0x3400);
+        outw((u16)ac->pm1a_cnt_addr, 0x2000);
+    }
+
+    kprintf("[PWR] System halted (safe to power off).\n");
+    for (;;) {
+        cli();
+        hlt();
+    }
+}
+
+static NORETURN void do_acpi_reboot(void) {
+    cli();
+    apic_broadcast_halt();
+    const AcpiInfo *ac = acpi_info();
+    if (ac->has_reset_reg) {
+        if (ac->reset_addr_space == 1 && ac->reset_addr != 0) {
+            outb((u16)ac->reset_addr, ac->reset_value);
+            io_wait();
+        } else if (ac->reset_addr_space == 0 && ac->reset_mmio != NULL) {
+            *(volatile u8 *)ac->reset_mmio = ac->reset_value;
+        }
+        timer_busy_wait_us(50000);
+    }
+    /* PCI Reset Control Register (Intel N150 & QEMU q35) */
+    outb(0xCF9, 0x02);
+    io_wait();
+    outb(0xCF9, 0x06);
+    io_wait();
+    timer_busy_wait_us(20000);
+    outb(0xCF9, 0x0E);
+    timer_busy_wait_us(20000);
+    /* Fallback: i8042 keyboard reset pulse */
+    outb(0x64, 0xFE);
+    timer_busy_wait_us(20000);
+    /* Final fallback: triple fault via null IDT */
+    struct { u16 limit; u64 base; } PACKED null_idtr = { 0, 0 };
+    __asm__ volatile("lidt %0; int3" :: "m"(null_idtr));
+    for (;;) {
+        cli();
+        hlt();
+    }
 }
 
 static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
@@ -681,6 +771,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         case OLIVE_DIAG_GPU:       n = intel_xe_status_text(tmp, (usize)a3); break;
         case OLIVE_DIAG_AUDIO:     n = intel_hda_status_text(tmp, (usize)a3); break;
         case OLIVE_DIAG_STORAGE:   n = blk_status_text(tmp, (usize)a3); break;
+        case OLIVE_DIAG_ACPI:      n = acpi_status_text(tmp, (usize)a3); break;
         default:
             kfree(tmp);
             return OLIVE_ERR_INVAL;
@@ -1102,108 +1193,77 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         return OLIVE_ERR_INVAL;
     }
 
+    case SYS_ACPI_INFO: {
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        if (rc != OLIVE_OK) return rc;
+        OliveAcpiInfo *ai = (OliveAcpiInfo *)kzalloc(sizeof(OliveAcpiInfo));
+        if (!ai) return OLIVE_ERR_NOMEM;
+        acpi_get_user_info(ai);
+        bool ok = copy_to_user(proc, a1, ai, sizeof(*ai));
+        kfree(ai);
+        return ok ? OLIVE_OK : OLIVE_ERR_FAULT;
+    }
+
+    case SYS_ACPI_CTL: {
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        if (rc != OLIVE_OK) return rc;
+        u32 op = (u32)a1;
+        switch (op) {
+        case OLIVE_ACPI_OP_READ_TABLE: {
+            OliveAcpiReadReq req;
+            if (!copy_from_user(proc, &req, a3, sizeof(req))) return OLIVE_ERR_FAULT;
+            if (req.max_len == 0) return 0;
+            u32 want = req.max_len;
+            if (want > OLIVE_ACPI_MAX_TABLE_READ) want = OLIVE_ACPI_MAX_TABLE_READ;
+            u8 *tmp = (u8 *)kmalloc(want);
+            if (!tmp) return OLIVE_ERR_NOMEM;
+            i64 got = acpi_read_table_bytes((u32)a2, req.offset, tmp, want);
+            if (got > 0 && !copy_to_user(proc, req.buf_ptr, tmp, (usize)got)) {
+                kfree(tmp);
+                return OLIVE_ERR_FAULT;
+            }
+            kfree(tmp);
+            return got;
+        }
+        case OLIVE_ACPI_OP_TELEMETRY: {
+            OliveAcpiTelemetry tel;
+            acpi_get_telemetry(&tel);
+            if (!copy_to_user(proc, a2, &tel, sizeof(tel))) return OLIVE_ERR_FAULT;
+            return OLIVE_OK;
+        }
+        case OLIVE_ACPI_OP_CLEAR_PM1_STS:
+            return acpi_clear_pm1_sts((u16)a2);
+        case OLIVE_ACPI_OP_EC_READ: {
+            u8 val = 0;
+            i64 r = acpi_ec_read_byte((u8)(a2 & 0xFFU), &val);
+            if (r != OLIVE_OK) return r;
+            if (!copy_to_user(proc, a3, &val, sizeof(val))) return OLIVE_ERR_FAULT;
+            return OLIVE_OK;
+        }
+        case OLIVE_ACPI_OP_POWER_ACTION:
+            if (a2 == OLIVE_ACPI_ACT_POWEROFF) do_acpi_poweroff();
+            if (a2 == OLIVE_ACPI_ACT_REBOOT) do_acpi_reboot();
+            if (a2 == OLIVE_ACPI_ACT_ENABLE_SCI) return acpi_enable_sci();
+            return OLIVE_ERR_INVAL;
+        default:
+            return OLIVE_ERR_INVAL;
+        }
+    }
+
     case SYS_POWEROFF: {
         CapSlot s;
         i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
         if (rc != OLIVE_OK) return rc;
-        cli();
-        apic_broadcast_halt();
-
-        const AcpiInfo *ac = acpi_info();
-        /* 1. ACPI 5.0+ Hardware-Reduced Sleep Control Register */
-        if (ac->hw_reduced && ac->has_sleep_ctrl) {
-            u8 slp_typ = (u8)((ac->has_s5 ? ac->s5_typa : 5) & 0x07U);
-            u8 val = (u8)((slp_typ << 2) | (1U << 5)); /* SLP_TYP | SLP_EN */
-            if (ac->sleep_ctrl_space == 1) {
-                outb((u16)ac->sleep_ctrl_addr, val);
-            } else if (ac->sleep_ctrl_mmio) {
-                *(volatile u8 *)ac->sleep_ctrl_mmio = val;
-            }
-            timer_busy_wait_us(50000);
-        }
-
-        /* 2. Enable ACPI mode via SMI_CMD if not yet enabled (SCI_EN == 0) */
-        if (!ac->hw_reduced && ac->smi_cmd != 0 && ac->acpi_enable != 0 &&
-            ac->pm1a_cnt_addr != 0 && !ac->pm1a_cnt_mmio) {
-            if ((inw((u16)ac->pm1a_cnt_addr) & 1U) == 0) {
-                outb((u16)ac->smi_cmd, ac->acpi_enable);
-                for (int i = 0; i < 300; i++) {
-                    if (inw((u16)ac->pm1a_cnt_addr) & 1U) break;
-                    timer_busy_wait_us(1000);
-                }
-            }
-        }
-
-        /* 3. Standard ACPI S5 poweroff via DSDT _S5_ SLP_TYPa / SLP_TYPb */
-        if (ac->has_s5 && ac->pm1a_cnt_addr != 0) {
-            u16 val_a = (u16)(((u16)ac->s5_typa << 10) | (1U << 13));
-            if (ac->pm1a_cnt_mmio && ac->pm1a_mmio) {
-                *(volatile u16 *)ac->pm1a_mmio = val_a;
-            } else if (!ac->pm1a_cnt_mmio) {
-                outw((u16)ac->pm1a_cnt_addr, val_a);
-            }
-            if (ac->pm1b_cnt_addr != 0) {
-                u16 val_b = (u16)(((u16)ac->s5_typb << 10) | (1U << 13));
-                if (ac->pm1b_cnt_mmio && ac->pm1b_mmio) {
-                    *(volatile u16 *)ac->pm1b_mmio = val_b;
-                } else if (!ac->pm1b_cnt_mmio) {
-                    outw((u16)ac->pm1b_cnt_addr, val_b);
-                }
-            }
-            timer_busy_wait_us(50000);
-        }
-
-        /* 4. Hypervisor / fallback ACPI S5 ports */
-        outw(0x604, 0x2000);  /* QEMU q35/PIIX4 */
-        outw(0xB004, 0x2000); /* Bochs / older QEMU */
-        outw(0x4004, 0x3400); /* VirtualBox */
-        if (ac->pm1a_cnt_addr != 0 && !ac->pm1a_cnt_mmio) {
-            outw((u16)ac->pm1a_cnt_addr, 0x3C00);
-            outw((u16)ac->pm1a_cnt_addr, 0x3400);
-            outw((u16)ac->pm1a_cnt_addr, 0x2000);
-        }
-
-        kprintf("[PWR] System halted (safe to power off).\n");
-        for (;;) {
-            cli();
-            hlt();
-        }
+        do_acpi_poweroff();
     }
 
     case SYS_REBOOT: {
         CapSlot s;
         i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
         if (rc != OLIVE_OK) return rc;
-        cli();
-        apic_broadcast_halt();
-        const AcpiInfo *ac = acpi_info();
-        if (ac->has_reset_reg) {
-            if (ac->reset_addr_space == 1 && ac->reset_addr != 0) {
-                outb((u16)ac->reset_addr, ac->reset_value);
-                io_wait();
-            } else if (ac->reset_addr_space == 0 && ac->reset_mmio != NULL) {
-                *(volatile u8 *)ac->reset_mmio = ac->reset_value;
-            }
-            timer_busy_wait_us(50000);
-        }
-        /* PCI Reset Control Register (Intel N150 & QEMU q35) */
-        outb(0xCF9, 0x02);
-        io_wait();
-        outb(0xCF9, 0x06);
-        io_wait();
-        timer_busy_wait_us(20000);
-        outb(0xCF9, 0x0E);
-        timer_busy_wait_us(20000);
-        /* Fallback: i8042 keyboard reset pulse */
-        outb(0x64, 0xFE);
-        timer_busy_wait_us(20000);
-        /* Final fallback: triple fault via null IDT */
-        struct { u16 limit; u64 base; } PACKED null_idtr = { 0, 0 };
-        __asm__ volatile("lidt %0; int3" :: "m"(null_idtr));
-        for (;;) {
-            cli();
-            hlt();
-        }
+        do_acpi_reboot();
     }
 
     default:

@@ -1,6 +1,10 @@
 #include "acpi.h"
+#include <olive/syscall.h>
+#include "arch/x86_64/cpu.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
+#include "time/timer.h"
+#include "sync/spinlock.h"
 #include "lib/string.h"
 #include "console/kprintf.h"
 
@@ -165,12 +169,60 @@ STATIC_ASSERT(__builtin_offsetof(FadtTable, x_pm1a_cnt_blk) == 172, "FADT x_pm1a
 STATIC_ASSERT(__builtin_offsetof(FadtTable, sleep_control_reg) == 244, "FADT sleep_control_reg offset");
 
 static AcpiInfo g_acpi;
+static Spinlock g_ec_lock = SPINLOCK_INIT;
+
+typedef struct {
+    SdtHeader hdr;
+    AcpiGas   ec_control;
+    AcpiGas   ec_data;
+    u32       uid;
+    u8        gpe_bit;
+} PACKED EcdtTable;
 
 static bool checksum_ok(const void *ptr, usize len) {
     const u8 *b = (const u8 *)ptr;
     u8 sum = 0;
     for (usize i = 0; i < len; i++) sum += b[i];
     return sum == 0;
+}
+
+static void copy_fixed_str(char *dst, usize cap, const char *src, usize n) {
+    usize p = 0;
+    for (usize i = 0; i < n && p + 1 < cap; i++) {
+        char c = src[i];
+        dst[p++] = (c >= 0x20 && c < 0x7F) ? c : ' ';
+    }
+    while (p > 0 && dst[p - 1] == ' ') p--;
+    dst[p] = 0;
+}
+
+static const u8 *acpi_map_table_ro(u64 phys, usize len) {
+    if (phys == 0 || len == 0) return NULL;
+    if (phys < 0x100000000ULL && len <= 0x100000000ULL - phys) {
+        return (const u8 *)phys_to_virt(phys);
+    }
+    return (const u8 *)vmm_map_mmio(phys, len);
+}
+
+static void record_table(const SdtHeader *hdr, u64 phys, bool csum_ok, bool is_dsdt) {
+    if (!hdr || g_acpi.table_count >= OLIVE_ACPI_MAX_TABLES) return;
+    /* Deduplicate identical physical addresses */
+    for (u32 i = 0; i < g_acpi.table_count; i++) {
+        if (g_acpi.tables[i].phys_addr == phys) return;
+    }
+    AcpiTableEntry *e = &g_acpi.tables[g_acpi.table_count++];
+    memset(e, 0, sizeof(*e));
+    memcpy(e->signature, hdr->signature, 4);
+    e->signature[4] = 0;
+    copy_fixed_str(e->oem_id, sizeof(e->oem_id), hdr->oem_id, 6);
+    copy_fixed_str(e->oem_table_id, sizeof(e->oem_table_id), hdr->oem_table_id, 8);
+    e->revision = hdr->revision;
+    e->checksum_ok = csum_ok ? 1 : 0;
+    e->is_dsdt = is_dsdt ? 1 : 0;
+    e->oem_revision = hdr->oem_revision;
+    e->length = hdr->length;
+    e->phys_addr = phys;
+    e->virt = (const u8 *)hdr;
 }
 
 static void parse_madt(const SdtHeader *hdr) {
@@ -306,17 +358,15 @@ static bool skip_aml_pkg_length(const u8 *b, u32 len, u32 *pos) {
 
 static void parse_dsdt_s5(u64 dsdt_phys) {
     if (dsdt_phys == 0) return;
-    const SdtHeader *dsdt = NULL;
-    if (dsdt_phys < 0x100000000ULL) {
-        dsdt = (const SdtHeader *)phys_to_virt(dsdt_phys);
-    } else {
-        const SdtHeader *hdr_tmp = (const SdtHeader *)vmm_map_mmio(dsdt_phys, sizeof(SdtHeader));
-        if (memcmp(hdr_tmp->signature, "DSDT", 4) != 0 || hdr_tmp->length < sizeof(SdtHeader)) return;
-        dsdt = (const SdtHeader *)vmm_map_mmio(dsdt_phys, hdr_tmp->length);
-    }
-    if (memcmp(dsdt->signature, "DSDT", 4) != 0 || dsdt->length <= sizeof(SdtHeader) || dsdt->length > 0x100000) {
+    const SdtHeader *hdr_tmp = (const SdtHeader *)acpi_map_table_ro(dsdt_phys, sizeof(SdtHeader));
+    if (!hdr_tmp || memcmp(hdr_tmp->signature, "DSDT", 4) != 0 ||
+        hdr_tmp->length < sizeof(SdtHeader) || hdr_tmp->length > 0x100000) {
         return;
     }
+    const SdtHeader *dsdt = (const SdtHeader *)acpi_map_table_ro(dsdt_phys, hdr_tmp->length);
+    if (!dsdt) return;
+    g_acpi.has_dsdt = true;
+    record_table(dsdt, dsdt_phys, checksum_ok(dsdt, dsdt->length), true);
 
     const u8 *aml = (const u8 *)dsdt + sizeof(SdtHeader);
     u32 aml_len = dsdt->length - (u32)sizeof(SdtHeader);
@@ -342,16 +392,55 @@ static void parse_dsdt_s5(u64 dsdt_phys) {
     }
 }
 
+static void parse_ecdt(const SdtHeader *hdr) {
+    if (hdr->length < sizeof(EcdtTable)) return;
+    const EcdtTable *ec = (const EcdtTable *)hdr;
+    if (ec->ec_control.address_space_id == 1 && ec->ec_data.address_space_id == 1 &&
+        ec->ec_control.address != 0 && ec->ec_data.address != 0 &&
+        ec->ec_control.address <= 0xFFFFULL && ec->ec_data.address <= 0xFFFFULL) {
+        g_acpi.has_ecdt = true;
+        g_acpi.ec_present = true;
+        g_acpi.ec_cmd_port = (u16)ec->ec_control.address;
+        g_acpi.ec_data_port = (u16)ec->ec_data.address;
+    }
+}
+
 static void parse_fadt(const SdtHeader *hdr) {
     if (hdr->length < 116) return;
     const FadtTable *f = (const FadtTable *)hdr;
     g_acpi.has_fadt = true;
+    g_acpi.preferred_pm_profile = f->preferred_pm_profile;
+    g_acpi.sci_int = f->sci_int;
     g_acpi.smi_cmd = f->smi_cmd;
     g_acpi.acpi_enable = f->acpi_enable;
+    g_acpi.pm1_evt_len = f->pm1_evt_len ? f->pm1_evt_len : 4;
     g_acpi.hw_reduced = (f->flags & (1U << 20)) != 0;
+    g_acpi.pm_tmr_32 = (f->flags & (1U << 8)) != 0;
     g_acpi.pm1a_cnt_blk = f->pm1a_cnt_blk;
     /* IAPC_BOOT_ARCH bit 1 = 8042 present (valid on ACPI rev >= 2) */
     g_acpi.has_8042 = (hdr->revision >= 2) ? ((f->iapc_boot_arch & (1U << 1)) != 0) : true;
+
+    if (hdr->length >= 160 && f->x_pm1a_evt_blk.address != 0) {
+        g_acpi.pm1a_evt_addr = f->x_pm1a_evt_blk.address;
+        g_acpi.pm1a_evt_mmio = (f->x_pm1a_evt_blk.address_space_id == 0);
+    } else if (f->pm1a_evt_blk != 0) {
+        g_acpi.pm1a_evt_addr = f->pm1a_evt_blk;
+        g_acpi.pm1a_evt_mmio = false;
+    }
+    if (g_acpi.pm1a_evt_mmio && g_acpi.pm1a_evt_addr != 0) {
+        g_acpi.pm1a_evt_ptr = (volatile u8 *)vmm_map_mmio(g_acpi.pm1a_evt_addr, 8);
+    }
+
+    if (hdr->length >= 220 && f->x_pm_tmr_blk.address != 0) {
+        g_acpi.pm_tmr_addr = f->x_pm_tmr_blk.address;
+        g_acpi.pm_tmr_mmio = (f->x_pm_tmr_blk.address_space_id == 0);
+    } else if (f->pm_tmr_blk != 0) {
+        g_acpi.pm_tmr_addr = f->pm_tmr_blk;
+        g_acpi.pm_tmr_mmio = false;
+    }
+    if (g_acpi.pm_tmr_mmio && g_acpi.pm_tmr_addr != 0) {
+        g_acpi.pm_tmr_ptr = (volatile u8 *)vmm_map_mmio(g_acpi.pm_tmr_addr, 4);
+    }
 
     if (hdr->length >= 196 && f->x_pm1a_cnt_blk.address != 0) {
         g_acpi.pm1a_cnt_addr = f->x_pm1a_cnt_blk.address;
@@ -400,9 +489,13 @@ static void parse_fadt(const SdtHeader *hdr) {
 
 static void inspect_table(u64 phys) {
     if (phys == 0) return;
-    const SdtHeader *hdr = (const SdtHeader *)phys_to_virt(phys);
-    if (hdr->length < sizeof(SdtHeader) || hdr->length > 0x100000) return;
-    if (!checksum_ok(hdr, hdr->length)) {
+    const SdtHeader *hdr_tmp = (const SdtHeader *)acpi_map_table_ro(phys, sizeof(SdtHeader));
+    if (!hdr_tmp || hdr_tmp->length < sizeof(SdtHeader) || hdr_tmp->length > 0x100000) return;
+    const SdtHeader *hdr = (const SdtHeader *)acpi_map_table_ro(phys, hdr_tmp->length);
+    if (!hdr) return;
+    bool ok = checksum_ok(hdr, hdr->length);
+    record_table(hdr, phys, ok, false);
+    if (!ok) {
         kprintf("[ACPI] warning: bad checksum on %.4s\n", hdr->signature);
         return;
     }
@@ -414,6 +507,24 @@ static void inspect_table(u64 phys) {
         parse_mcfg(hdr);
     } else if (memcmp(hdr->signature, "FACP", 4) == 0) {
         parse_fadt(hdr);
+    } else if (memcmp(hdr->signature, "ECDT", 4) == 0) {
+        parse_ecdt(hdr);
+    }
+}
+
+static void acpi_finalize_hw(void) {
+    /* Probe standard ACPI EC ports (0x62/0x66) safely if no ECDT table was published */
+    if (!g_acpi.ec_present && !g_acpi.hw_reduced) {
+        u8 st = inb(0x66);
+        if (st != 0xFF && st != 0x00 && st != 0xFE) {
+            g_acpi.ec_present = true;
+            g_acpi.ec_cmd_port = 0x66;
+            g_acpi.ec_data_port = 0x62;
+        }
+    }
+    /* Clear stale latched power-button status bit once at boot */
+    if (g_acpi.pm1a_evt_addr != 0) {
+        (void)acpi_clear_pm1_sts((u16)OLIVE_ACPI_PM1_PWRBTN_STS);
     }
 }
 
@@ -435,28 +546,338 @@ void acpi_init(u64 rsdp_phys) {
     }
 
     g_acpi.valid = true;
+    g_acpi.rsdp_revision = rsdp->revision;
+    copy_fixed_str(g_acpi.rsdp_oem_id, sizeof(g_acpi.rsdp_oem_id), rsdp->oem_id, 6);
     g_acpi.lapic_phys = 0xFEE00000ULL;
 
     if (rsdp->revision >= 2 && rsdp->xsdt_addr != 0 && checksum_ok(rsdp, rsdp->length)) {
-        const SdtHeader *xsdt = (const SdtHeader *)phys_to_virt(rsdp->xsdt_addr);
-        if (memcmp(xsdt->signature, "XSDT", 4) == 0 && checksum_ok(xsdt, xsdt->length)) {
-            u32 count = (xsdt->length - sizeof(SdtHeader)) / 8;
-            const u64 *ptrs = (const u64 *)((const u8 *)xsdt + sizeof(SdtHeader));
-            for (u32 i = 0; i < count; i++) inspect_table(ptrs[i]);
-            return;
+        const SdtHeader *xsdt_tmp = (const SdtHeader *)acpi_map_table_ro(rsdp->xsdt_addr, sizeof(SdtHeader));
+        if (xsdt_tmp && memcmp(xsdt_tmp->signature, "XSDT", 4) == 0 &&
+            xsdt_tmp->length >= sizeof(SdtHeader) && xsdt_tmp->length <= 0x100000) {
+            const SdtHeader *xsdt = (const SdtHeader *)acpi_map_table_ro(rsdp->xsdt_addr, xsdt_tmp->length);
+            if (xsdt && checksum_ok(xsdt, xsdt->length)) {
+                g_acpi.used_xsdt = true;
+                u32 count = (xsdt->length - (u32)sizeof(SdtHeader)) / 8;
+                const u64 *ptrs = (const u64 *)((const u8 *)xsdt + sizeof(SdtHeader));
+                for (u32 i = 0; i < count; i++) inspect_table(ptrs[i]);
+                acpi_finalize_hw();
+                return;
+            }
         }
     }
 
     if (rsdp->rsdt_addr != 0) {
-        const SdtHeader *rsdt = (const SdtHeader *)phys_to_virt(rsdp->rsdt_addr);
-        if (memcmp(rsdt->signature, "RSDT", 4) == 0 && checksum_ok(rsdt, rsdt->length)) {
-            u32 count = (rsdt->length - sizeof(SdtHeader)) / 4;
-            const u32 *ptrs = (const u32 *)((const u8 *)rsdt + sizeof(SdtHeader));
-            for (u32 i = 0; i < count; i++) inspect_table(ptrs[i]);
+        const SdtHeader *rsdt_tmp = (const SdtHeader *)acpi_map_table_ro(rsdp->rsdt_addr, sizeof(SdtHeader));
+        if (rsdt_tmp && memcmp(rsdt_tmp->signature, "RSDT", 4) == 0 &&
+            rsdt_tmp->length >= sizeof(SdtHeader) && rsdt_tmp->length <= 0x100000) {
+            const SdtHeader *rsdt = (const SdtHeader *)acpi_map_table_ro(rsdp->rsdt_addr, rsdt_tmp->length);
+            if (rsdt && checksum_ok(rsdt, rsdt->length)) {
+                u32 count = (rsdt->length - (u32)sizeof(SdtHeader)) / 4;
+                const u32 *ptrs = (const u32 *)((const u8 *)rsdt + sizeof(SdtHeader));
+                for (u32 i = 0; i < count; i++) inspect_table(ptrs[i]);
+            }
         }
     }
+    acpi_finalize_hw();
 }
 
 const AcpiInfo *acpi_info(void) {
     return &g_acpi;
+}
+
+void acpi_get_user_info(OliveAcpiInfo *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->valid = g_acpi.valid ? 1U : 0U;
+    out->rsdp_revision = g_acpi.rsdp_revision;
+    memcpy(out->rsdp_oem_id, g_acpi.rsdp_oem_id, sizeof(out->rsdp_oem_id));
+    out->preferred_pm_profile = g_acpi.preferred_pm_profile;
+
+    u32 flags = 0;
+    if (g_acpi.used_xsdt)      flags |= OLIVE_ACPI_FLAG_XSDT;
+    if (g_acpi.has_fadt)       flags |= OLIVE_ACPI_FLAG_FADT;
+    if (g_acpi.has_hpet)       flags |= OLIVE_ACPI_FLAG_HPET;
+    if (g_acpi.mcfg_count > 0) flags |= OLIVE_ACPI_FLAG_MCFG;
+    if (g_acpi.has_dsdt)       flags |= OLIVE_ACPI_FLAG_DSDT;
+    if (g_acpi.has_ecdt)       flags |= OLIVE_ACPI_FLAG_ECDT;
+    if (g_acpi.has_s5)         flags |= OLIVE_ACPI_FLAG_S5;
+    if (g_acpi.has_reset_reg)  flags |= OLIVE_ACPI_FLAG_RESET;
+    if (g_acpi.hw_reduced)     flags |= OLIVE_ACPI_FLAG_HW_RED;
+    if (g_acpi.has_legacy_pic) flags |= OLIVE_ACPI_FLAG_LEGACY_PIC;
+    out->flags = flags;
+
+    out->table_count = g_acpi.table_count;
+    out->cpu_count = g_acpi.cpu_count;
+    out->ioapic_count = g_acpi.ioapic_count;
+    out->iso_count = g_acpi.iso_count;
+    out->mcfg_count = g_acpi.mcfg_count;
+    out->sci_int = g_acpi.sci_int;
+    out->pm_tmr_32 = g_acpi.pm_tmr_32 ? 1U : 0U;
+    out->pm1a_evt_addr = g_acpi.pm1a_evt_addr;
+    out->pm1a_cnt_addr = g_acpi.pm1a_cnt_addr;
+    out->pm_tmr_addr = g_acpi.pm_tmr_addr;
+    out->reset_addr = g_acpi.reset_addr;
+    out->has_s5 = g_acpi.has_s5 ? 1U : 0U;
+    out->s5_typa = g_acpi.s5_typa;
+    out->s5_typb = g_acpi.s5_typb;
+    out->has_reset_reg = g_acpi.has_reset_reg ? 1U : 0U;
+    out->hw_reduced = g_acpi.hw_reduced ? 1U : 0U;
+    out->has_8042 = g_acpi.has_8042 ? 1U : 0U;
+    out->ec_present = g_acpi.ec_present ? 1U : 0U;
+    out->ec_cmd_port = g_acpi.ec_cmd_port;
+    out->ec_data_port = g_acpi.ec_data_port;
+
+    for (u32 i = 0; i < g_acpi.table_count && i < OLIVE_ACPI_MAX_TABLES; i++) {
+        const AcpiTableEntry *src = &g_acpi.tables[i];
+        OliveAcpiTableDesc *dst = &out->tables[i];
+        memcpy(dst->signature, src->signature, 5);
+        dst->revision = src->revision;
+        dst->checksum_ok = src->checksum_ok;
+        dst->is_dsdt = src->is_dsdt;
+        dst->length = src->length;
+        memcpy(dst->oem_id, src->oem_id, 7);
+        memcpy(dst->oem_table_id, src->oem_table_id, 9);
+        dst->oem_revision = src->oem_revision;
+        dst->phys_addr = src->phys_addr;
+    }
+}
+
+i64 acpi_read_table_bytes(u32 idx, u32 offset, u8 *dst, u32 max_len) {
+    if (idx >= g_acpi.table_count) return OLIVE_ERR_NOTFOUND;
+    const AcpiTableEntry *e = &g_acpi.tables[idx];
+    if (!e->virt || !dst) return OLIVE_ERR_INVAL;
+    if (offset >= e->length) return 0;
+    u32 avail = e->length - offset;
+    u32 take = (avail < max_len) ? avail : max_len;
+    if (take > OLIVE_ACPI_MAX_TABLE_READ) take = OLIVE_ACPI_MAX_TABLE_READ;
+    memcpy(dst, e->virt + offset, take);
+    return (i64)take;
+}
+
+void acpi_get_telemetry(OliveAcpiTelemetry *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->pm_timer_hz = 3579545U;
+
+    if (g_acpi.pm_tmr_addr != 0) {
+        u32 ticks = 0;
+        if (g_acpi.pm_tmr_mmio && g_acpi.pm_tmr_ptr) {
+            ticks = *(volatile u32 *)g_acpi.pm_tmr_ptr;
+        } else if (!g_acpi.pm_tmr_mmio && g_acpi.pm_tmr_addr <= 0xFFFFULL) {
+            ticks = inl((u16)g_acpi.pm_tmr_addr);
+        }
+        if (!g_acpi.pm_tmr_32) ticks &= 0x00FFFFFFU;
+        out->pm_timer_valid = 1U;
+        out->pm_timer_32 = g_acpi.pm_tmr_32 ? 1U : 0U;
+        out->pm_timer_ticks = ticks;
+    }
+
+    if (g_acpi.pm1a_evt_addr != 0) {
+        u16 sts = 0, en = 0, cnt = 0;
+        u16 en_off = (u16)(g_acpi.pm1_evt_len >= 4 ? (g_acpi.pm1_evt_len / 2) : 2);
+        if (g_acpi.pm1a_evt_mmio && g_acpi.pm1a_evt_ptr) {
+            sts = *(volatile u16 *)g_acpi.pm1a_evt_ptr;
+            en = *(volatile u16 *)(g_acpi.pm1a_evt_ptr + en_off);
+        } else if (!g_acpi.pm1a_evt_mmio && g_acpi.pm1a_evt_addr + en_off <= 0xFFFFULL) {
+            sts = inw((u16)g_acpi.pm1a_evt_addr);
+            en = inw((u16)(g_acpi.pm1a_evt_addr + en_off));
+        }
+        if (g_acpi.pm1a_cnt_mmio && g_acpi.pm1a_mmio) {
+            cnt = *(volatile u16 *)g_acpi.pm1a_mmio;
+        } else if (!g_acpi.pm1a_cnt_mmio && g_acpi.pm1a_cnt_addr != 0 && g_acpi.pm1a_cnt_addr <= 0xFFFFULL) {
+            cnt = inw((u16)g_acpi.pm1a_cnt_addr);
+        }
+        out->pm1_valid = 1U;
+        out->pm1_sts = sts;
+        out->pm1_en = en;
+        out->pm1_cnt = cnt;
+    }
+
+    /* Intel thermal & power MSRs (strictly gated by CPUID leaf 6 feature bits) */
+    const CpuFeatures *cf = cpu_features();
+    if (cf->max_leaf >= 6 && memcmp(cf->vendor, "GenuineIntel", 12) == 0) {
+        u32 a = 0, b = 0, c = 0, d = 0;
+        cpuid(6, 0, &a, &b, &c, &d);
+        if (a & (1U << 1)) out->turbo_supported = 1U;
+        if (a & (1U << 7)) out->hwp_supported = 1U;
+        if (a & ((1U << 0) | (1U << 6))) {
+            u64 tt = rdmsr(0x1A2U); /* IA32_TEMPERATURE_TARGET */
+            i32 tj = (i32)((tt >> 16) & 0xFFU);
+            if (tj <= 0 || tj > 150) tj = 100;
+            out->tj_max_c = tj;
+            if (a & (1U << 0)) {
+                u64 ts = rdmsr(0x19CU); /* IA32_THERM_STATUS */
+                if (ts & (1ULL << 31)) {
+                    i32 delta = (i32)((ts >> 16) & 0x7FU);
+                    out->cpu_temp_valid = 1U;
+                    out->cpu_temp_c = tj - delta;
+                }
+            }
+            if (a & (1U << 6)) {
+                u64 ps = rdmsr(0x1B1U); /* IA32_PACKAGE_THERM_STATUS */
+                if (ps & (1ULL << 31)) {
+                    i32 delta = (i32)((ps >> 16) & 0x7FU);
+                    out->pkg_temp_valid = 1U;
+                    out->pkg_temp_c = tj - delta;
+                }
+            }
+        }
+        if (c & (1U << 0)) {
+            out->mperf = rdmsr(0xE7U); /* IA32_MPERF */
+            out->aperf = rdmsr(0xE8U); /* IA32_APERF */
+        }
+    }
+
+    if (g_acpi.ec_present && g_acpi.ec_cmd_port != 0) {
+        u8 st = inb(g_acpi.ec_cmd_port);
+        if (st != 0xFF) {
+            out->ec_present = 1U;
+            out->ec_status = st;
+        }
+    }
+}
+
+i64 acpi_clear_pm1_sts(u16 mask) {
+    u16 safe = (u16)(mask & (u16)OLIVE_ACPI_PM1_SAFE_W1C);
+    if (safe == 0) return OLIVE_OK;
+    if (g_acpi.pm1a_evt_addr == 0) return OLIVE_ERR_NOTFOUND;
+    if (g_acpi.pm1a_evt_mmio && g_acpi.pm1a_evt_ptr) {
+        *(volatile u16 *)g_acpi.pm1a_evt_ptr = safe;
+    } else if (!g_acpi.pm1a_evt_mmio && g_acpi.pm1a_evt_addr <= 0xFFFFULL) {
+        outw((u16)g_acpi.pm1a_evt_addr, safe);
+    } else {
+        return OLIVE_ERR_NOTFOUND;
+    }
+    return OLIVE_OK;
+}
+
+static bool ec_wait_ibf_clear(u16 cmd_port) {
+    u64 dl = timer_now_ns() + 5000000ULL; /* 5 ms */
+    while (timer_now_ns() < dl) {
+        if ((inb(cmd_port) & 0x02U) == 0) return true;
+        timer_busy_wait_us(20);
+    }
+    return false;
+}
+
+static bool ec_wait_obf_set(u16 cmd_port) {
+    u64 dl = timer_now_ns() + 5000000ULL; /* 5 ms */
+    while (timer_now_ns() < dl) {
+        if ((inb(cmd_port) & 0x01U) != 0) return true;
+        timer_busy_wait_us(20);
+    }
+    return false;
+}
+
+i64 acpi_ec_read_byte(u8 reg, u8 *out_val) {
+    if (!out_val) return OLIVE_ERR_INVAL;
+    if (!g_acpi.ec_present || g_acpi.ec_cmd_port == 0 || g_acpi.ec_data_port == 0) {
+        return OLIVE_ERR_NOTFOUND;
+    }
+    u64 flags = spin_lock_irqsave(&g_ec_lock);
+    bool ok = false;
+    u8 val = 0;
+    if (ec_wait_ibf_clear(g_acpi.ec_cmd_port)) {
+        outb(g_acpi.ec_cmd_port, 0x80U); /* RD_EC (read-only) */
+        if (ec_wait_ibf_clear(g_acpi.ec_cmd_port)) {
+            outb(g_acpi.ec_data_port, reg);
+            if (ec_wait_obf_set(g_acpi.ec_cmd_port)) {
+                val = inb(g_acpi.ec_data_port);
+                ok = true;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&g_ec_lock, flags);
+    if (!ok) return OLIVE_ERR_AGAIN;
+    *out_val = val;
+    return OLIVE_OK;
+}
+
+i64 acpi_enable_sci(void) {
+    if (g_acpi.hw_reduced) return OLIVE_OK;
+    if (g_acpi.pm1a_cnt_addr == 0 || g_acpi.pm1a_cnt_mmio) return OLIVE_ERR_NOTFOUND;
+    if (inw((u16)g_acpi.pm1a_cnt_addr) & 1U) return OLIVE_OK;
+    if (g_acpi.smi_cmd == 0 || g_acpi.acpi_enable == 0) return OLIVE_ERR_NOTFOUND;
+    outb((u16)g_acpi.smi_cmd, g_acpi.acpi_enable);
+    for (int i = 0; i < 300; i++) {
+        if (inw((u16)g_acpi.pm1a_cnt_addr) & 1U) return OLIVE_OK;
+        timer_busy_wait_us(1000);
+    }
+    return OLIVE_ERR_AGAIN;
+}
+
+static usize ac_str(char *dst, usize pos, usize cap, const char *s) {
+    while (*s && pos + 1 < cap) dst[pos++] = *s++;
+    return pos;
+}
+
+static usize ac_u64(char *dst, usize pos, usize cap, u64 v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    else while (v > 0) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+    return pos;
+}
+
+u32 acpi_status_text(char *buf, usize max_len) {
+    if (!buf || max_len == 0) return 0;
+    OliveAcpiTelemetry tel;
+    acpi_get_telemetry(&tel);
+
+    usize p = 0;
+    p = ac_str(buf, p, max_len, "  RSDP rev=");
+    p = ac_u64(buf, p, max_len, g_acpi.rsdp_revision);
+    p = ac_str(buf, p, max_len, g_acpi.used_xsdt ? " (XSDT)" : " (RSDT)");
+    p = ac_str(buf, p, max_len, "  OEM=");
+    p = ac_str(buf, p, max_len, g_acpi.rsdp_oem_id);
+    p = ac_str(buf, p, max_len, "  tables=");
+    p = ac_u64(buf, p, max_len, g_acpi.table_count);
+    p = ac_str(buf, p, max_len, "  SCI=");
+    p = ac_u64(buf, p, max_len, g_acpi.sci_int);
+    p = ac_str(buf, p, max_len, "\n  S5=");
+    p = ac_str(buf, p, max_len, g_acpi.has_s5 ? "yes" : "no");
+    p = ac_str(buf, p, max_len, "  HWRed=");
+    p = ac_str(buf, p, max_len, g_acpi.hw_reduced ? "yes" : "no");
+    p = ac_str(buf, p, max_len, "  EC=");
+    p = ac_str(buf, p, max_len, g_acpi.ec_present ? "present" : "none");
+    if (tel.pm_timer_valid) {
+        p = ac_str(buf, p, max_len, "  PM_TMR=");
+        p = ac_u64(buf, p, max_len, tel.pm_timer_ticks);
+    }
+    if (tel.pkg_temp_valid || tel.cpu_temp_valid) {
+        p = ac_str(buf, p, max_len, "\n  Thermal: ");
+        if (tel.cpu_temp_valid) {
+            p = ac_str(buf, p, max_len, "core=");
+            p = ac_u64(buf, p, max_len, (u64)(tel.cpu_temp_c > 0 ? tel.cpu_temp_c : 0));
+            p = ac_str(buf, p, max_len, "C ");
+        }
+        if (tel.pkg_temp_valid) {
+            p = ac_str(buf, p, max_len, "pkg=");
+            p = ac_u64(buf, p, max_len, (u64)(tel.pkg_temp_c > 0 ? tel.pkg_temp_c : 0));
+            p = ac_str(buf, p, max_len, "C ");
+        }
+        p = ac_str(buf, p, max_len, "TjMax=");
+        p = ac_u64(buf, p, max_len, (u64)(tel.tj_max_c > 0 ? tel.tj_max_c : 0));
+        p = ac_str(buf, p, max_len, "C");
+    }
+    p = ac_str(buf, p, max_len, "\n  Tables: ");
+    for (u32 i = 0; i < g_acpi.table_count && p + 8 < max_len; i++) {
+        if (i > 0) p = ac_str(buf, p, max_len, " ");
+        p = ac_str(buf, p, max_len, g_acpi.tables[i].signature);
+    }
+    p = ac_str(buf, p, max_len, "\n");
+    buf[p] = 0;
+    return (u32)p;
+}
+
+bool acpi_selftest(void) {
+    if (sizeof(SdtHeader) != 36 || sizeof(AcpiGas) != 12) return false;
+    u8 test_ok[4] = { 0x10, 0x20, 0x30, 0xA0 };
+    u8 test_bad[4] = { 0x10, 0x20, 0x30, 0x01 };
+    if (!checksum_ok(test_ok, 4)) return false;
+    if (checksum_ok(test_bad, 4)) return false;
+    OliveAcpiTelemetry tel;
+    acpi_get_telemetry(&tel);
+    return tel.pm_timer_hz == 3579545U;
 }

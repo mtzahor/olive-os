@@ -9,6 +9,7 @@ static u32 g_sample_idx = 0;
 static u32 g_tick_phase = 0;
 static OliveSysInfo g_si;
 static OliveGpuInfo g_gpu;
+static OliveAcpiTelemetry g_acpi_tel;
 static OliveGpuBenchResult g_bench;
 static bool g_has_bench = false;
 static char g_diag_buf[6144];
@@ -41,6 +42,11 @@ static void refresh_diag(u64 now_ns) {
             a_append(g_diag_buf, &len, sizeof(g_diag_buf), "\nNetwork & WiFi (RTL8851BE):\n");
             sys_diag_text(APP_CAP_SYSINFO, OLIVE_DIAG_NET, g_diag_buf + len, sizeof(g_diag_buf) - len);
         }
+        len = u_strlen(g_diag_buf);
+        if (len + 64 < sizeof(g_diag_buf)) {
+            a_append(g_diag_buf, &len, sizeof(g_diag_buf), "\nACPI, Power & Thermal:\n");
+            sys_diag_text(APP_CAP_SYSINFO, OLIVE_DIAG_ACPI, g_diag_buf + len, sizeof(g_diag_buf) - len);
+        }
     }
     g_diag_tab = g_tab;
     g_diag_ts = now_ns;
@@ -53,6 +59,7 @@ static void mon_init(void) {
     if (g_shm->has_sysinfo) {
         sys_sysinfo(APP_CAP_SYSINFO, &g_si);
         sys_gpu_info(APP_CAP_SYSINFO, &g_gpu);
+        sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_TELEMETRY, (u64)&g_acpi_tel, 0);
     }
     app_set_tick(500);
 }
@@ -62,6 +69,7 @@ static void mon_tick(u64 now_ns) {
     if (g_shm->has_sysinfo) {
         sys_sysinfo(APP_CAP_SYSINFO, &g_si);
         sys_gpu_info(APP_CAP_SYSINFO, &g_gpu);
+        sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_TELEMETRY, (u64)&g_acpi_tel, 0);
     }
     u64 tot = g_si.total_mem_bytes ? g_si.total_mem_bytes : 1;
     u64 used = g_si.total_mem_bytes > g_si.free_mem_bytes ? g_si.total_mem_bytes - g_si.free_mem_bytes : 0;
@@ -131,6 +139,12 @@ static void mon_draw(i32 w, i32 h) {
         char cstr[32]; usize cp = 0;
         cp += a_fmt_u64(cstr + cp, sizeof(cstr) - cp, g_si.cpu_count);
         a_append(cstr, &cp, sizeof(cstr), " online");
+        if (g_acpi_tel.pkg_temp_valid || g_acpi_tel.cpu_temp_valid) {
+            i32 tc = g_acpi_tel.pkg_temp_valid ? g_acpi_tel.pkg_temp_c : g_acpi_tel.cpu_temp_c;
+            a_append(cstr, &cp, sizeof(cstr), "  ");
+            cp += a_fmt_u64(cstr + cp, sizeof(cstr) - cp, (u64)(tc > 0 ? tc : 0));
+            a_append(cstr, &cp, sizeof(cstr), "C");
+        }
         agfx_draw_text(&g_font_ui15b, 28, 80, cstr, g_th->text_primary);
         draw_spark((ARect){ 26, 108, cw - 20, 52 }, g_core_hist[0], g_th->accent);
 

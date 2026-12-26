@@ -1,5 +1,6 @@
 #include "gui.h"
 #include "../olive.h"
+#include "../lib/acpi_user.h"
 
 static inline i32 wm_menubar_h(void)   { return (g_fb_w >= 1600U) ? 34 : 30; }
 static inline i32 wm_dock_h(void)      { return (g_fb_w >= 1600U) ? 74 : 68; }
@@ -97,6 +98,7 @@ static u64    g_last_tick_ns = 0;
 
 static WmPerfStats g_perf;
 static OliveAudioInfo g_audio_info;
+static OliveAcpiTelemetry g_acpi_tel;
 static u64    g_perf_win_ns = 0;
 static u32    g_perf_frames_sec = 0;
 
@@ -1154,6 +1156,11 @@ void wm_tick(u64 now_ns) {
     if (sec != g_last_sec) {
         g_last_sec = sec;
         sys_sysinfo(INIT_CAP_SYSINFO, &g_sysinfo);
+        if (uacpi_poll_power_button(INIT_CAP_SYSINFO, &g_acpi_tel)) {
+            wm_show_toast("ACPI Power Button pressed — shutting down...");
+            wm_render();
+            sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_POWEROFF, 0);
+        }
         if (g_has_netd && (sec % 2 == 0)) netd_get_status(&g_net_status);
         wm_request_redraw_rect((Rect){ 0, 0, (i32)g_fb_w, MENUBAR_H + 2 });
     }
@@ -1266,6 +1273,12 @@ static void draw_menubar(void) {
         g_append(info, &p, sizeof(info), " MiB  ");
         p += g_fmt_u64(info + p, sizeof(info) - p, (u64)running);
         g_append(info, &p, sizeof(info), " apps");
+        if (g_acpi_tel.pkg_temp_valid || g_acpi_tel.cpu_temp_valid) {
+            i32 tc = g_acpi_tel.pkg_temp_valid ? g_acpi_tel.pkg_temp_c : g_acpi_tel.cpu_temp_c;
+            g_append(info, &p, sizeof(info), "  ");
+            p += g_fmt_u64(info + p, sizeof(info) - p, (u64)(tc > 0 ? tc : 0));
+            g_append(info, &p, sizeof(info), "C");
+        }
         gfx_draw_text(&g_font_ui12, x, (MENUBAR_H - g_font_ui12.line_height) / 2, info, g_th->text_muted);
     }
 

@@ -6,6 +6,7 @@
 #include <olive/gpu.h>
 #include <olive/audio.h>
 #include <olive/storage.h>
+#include <olive/acpi.h>
 
 static inline i64 syscall4(u64 num, u64 a0, u64 a1, u64 a2, u64 a3) {
     i64 ret;
@@ -202,6 +203,12 @@ static inline i64 sys_storage_info(u32 sysinfo_cap, OliveStorageInfo *out) {
 }
 static inline i64 sys_storage_ctl(u32 sysinfo_cap, u32 op, u64 req_ptr) {
     return syscall4(SYS_STORAGE_CTL, sysinfo_cap, op, req_ptr, 0);
+}
+static inline i64 sys_acpi_info(u32 sysinfo_cap, OliveAcpiInfo *out) {
+    return syscall4(SYS_ACPI_INFO, sysinfo_cap, (u64)out, 0, 0);
+}
+static inline i64 sys_acpi_ctl(u32 sysinfo_cap, u32 op, u64 arg1, u64 arg2) {
+    return syscall4(SYS_ACPI_CTL, sysinfo_cap, op, arg1, arg2);
 }
 
 static inline int u_strcmp(const char *a, const char *b) {

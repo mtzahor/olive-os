@@ -103,7 +103,11 @@ static void kernel_selftest(void) {
     kassert(blk_selftest());
     kprintf("[TEST] Storage/FAT32/UFS self-tests: PASS\n");
 
-    kprintf("[TEST] Kernel self-tests passed (PMM, VMM, Heap, HID, WiFiCrypto, RTW89, IntelXe, HDA, Storage)\n");
+    /* ACPI table descriptor/checksum/telemetry self-test */
+    kassert(acpi_selftest());
+    kprintf("[TEST] ACPI self-tests: PASS\n");
+
+    kprintf("[TEST] Kernel self-tests passed (PMM, VMM, Heap, HID, WiFiCrypto, RTW89, IntelXe, HDA, Storage, ACPI)\n");
 }
 
 static void format_uptime(u64 secs, char *buf, usize cap) {

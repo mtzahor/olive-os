@@ -29,7 +29,9 @@ ANALYZER_TARGETS = [
     ("kernel/cap/cap.c", ["-Iinclude", "-Ikernel"]),
     ("kernel/storage/fat32.c", ["-Iinclude", "-Ikernel"]),
     ("kernel/input/hid_parse.c", ["-Iinclude", "-Ikernel"]),
+    ("kernel/acpi/acpi.c", ["-Iinclude", "-Ikernel"]),
     ("user/netd/http.c", ["-Iinclude", "-Iuser", "-Iuser/netd"]),
+    ("user/lib/acpi_user.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
 ]
 
 PT_LOAD = 1

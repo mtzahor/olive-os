@@ -14,12 +14,6 @@ static inline void outl(u16 port, u32 val) {
     __asm__ volatile("outl %0, %1" :: "a"(val), "Nd"(port));
 }
 
-static inline u32 inl(u16 port) {
-    u32 val;
-    __asm__ volatile("inl %1, %0" : "=a"(val) : "Nd"(port));
-    return val;
-}
-
 static PciDevice g_devs[PCI_MAX_DEVICES];
 static u32 g_dev_count = 0;
 static u64 g_fb_phys = 0;

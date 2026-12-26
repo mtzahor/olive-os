@@ -51,6 +51,11 @@ TARGETS = {
         "sources": ["user/gui/wp_codec.c"],
         "includes": ["include", "tests/fuzz/mocks"],
     },
+    "aml": {
+        "harness": "tests/fuzz/fuzz_aml.c",
+        "sources": ["user/lib/acpi_user.c"],
+        "includes": ["include", "user/lib", "tests/fuzz/mocks"],
+    },
 }
 
 
@@ -153,6 +158,18 @@ def make_seed_wp() -> bytes:
     return hdr + bytes(ent) + b"\x00" * 16
 
 
+def make_seed_aml() -> bytes:
+    # Realistic AML snippet:
+    # Device(BAT0) { Name(_HID, EisaId("PNP0C0A")) }
+    # Name(_S5_, Package() { 5, 0 })
+    # ThermalZone(TZ00) {}
+    bat_body = b"BAT0" + b"\x08_HID" + b"\x0C\x41\xD0\x0C\x0A"
+    bat = b"\x5B\x82" + bytes([1 + len(bat_body)]) + bat_body
+    s5 = b"\x08_S5_\x12\x06\x02\x0A\x05\x00"
+    tz = b"\x5B\x85\x05TZ00"
+    return bat + s5 + tz
+
+
 def ensure_seeds(name: str) -> Path:
     sdir = SEED_DIR / name
     sdir.mkdir(parents=True, exist_ok=True)
@@ -173,6 +190,8 @@ def ensure_seeds(name: str) -> Path:
         (sdir / "cert.der").write_bytes(b"\x30\x20\x06\x03\x55\x04\x03\x0c\x0bexample.com\x00")
     elif name == "wp_codec":
         (sdir / "tiny.olvw").write_bytes(make_seed_wp())
+    elif name == "aml":
+        (sdir / "dsdt_sample.aml").write_bytes(make_seed_aml())
     return sdir
 
 

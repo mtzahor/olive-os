@@ -1,0 +1,63 @@
+#pragma once
+
+#include <olive/types.h>
+#include <olive/acpi.h>
+
+#define UACPI_MAX_DEVS 48U
+
+#define UACPI_DEV_OTHER     0U
+#define UACPI_DEV_BATTERY   1U
+#define UACPI_DEV_AC        2U
+#define UACPI_DEV_EC        3U
+#define UACPI_DEV_PWRBTN    4U
+#define UACPI_DEV_SLPBTN    5U
+#define UACPI_DEV_LID       6U
+#define UACPI_DEV_PCI_ROOT  7U
+#define UACPI_DEV_THERMAL   8U
+#define UACPI_DEV_INPUT_I2C 9U
+
+typedef struct {
+    char name[16];
+    char hid[16];
+    u32  kind;
+    u8   is_thermal_zone;
+    u8   is_power_res;
+    u8   pad[2];
+} UAcpiDevice;
+
+typedef struct {
+    u8 present;
+    u8 typa;
+    u8 typb;
+    u8 pad;
+} UAcpiSleepState;
+
+typedef struct {
+    UAcpiDevice     devs[UACPI_MAX_DEVS];
+    u32             dev_count;
+    u32             thermal_zones;
+    u32             power_resources;
+    u32             processors;
+    UAcpiSleepState sleep[6]; /* S0..S5 */
+    u32             aml_bytes_parsed;
+    u32             tables_parsed;
+} UAcpiAmlSummary;
+
+typedef struct {
+    OliveAcpiInfo      info;
+    OliveAcpiTelemetry tel;
+    UAcpiAmlSummary    aml;
+} UAcpiState;
+
+void        uacpi_decode_eisa_id(u32 eisa, char out[8]);
+void        uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out);
+bool        uacpi_query(u32 sysinfo_cap, UAcpiState *out);
+bool        uacpi_poll_power_button(u32 sysinfo_cap, OliveAcpiTelemetry *out_tel);
+const char *uacpi_profile_name(u8 profile);
+const char *uacpi_dev_kind_name(u32 kind);
+
+usize uacpi_fmt_summary(const UAcpiState *st, char *buf, usize cap);
+usize uacpi_fmt_tables(const OliveAcpiInfo *info, char *buf, usize cap);
+usize uacpi_fmt_devices(const UAcpiAmlSummary *aml, char *buf, usize cap);
+usize uacpi_fmt_thermal(const UAcpiState *st, char *buf, usize cap);
+usize uacpi_fmt_hex_dump(const u8 *data, usize len, u32 base_off, char *buf, usize cap);

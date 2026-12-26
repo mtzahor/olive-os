@@ -116,6 +116,8 @@ typedef enum {
 #define SYS_AUDIO_CTL      91  /* (cap_sysinfo, op, arg1, arg2) -> 0 or err */
 #define SYS_STORAGE_INFO   92  /* (cap_sysinfo, OliveStorageInfo *out) -> 0 */
 #define SYS_STORAGE_CTL    93  /* (cap_sysinfo, op, req_ptr) -> count/bytes or err */
+#define SYS_ACPI_INFO      94  /* (cap_sysinfo, OliveAcpiInfo *out) -> 0 */
+#define SYS_ACPI_CTL       95  /* (cap_sysinfo, op, arg1, arg2) -> bytes/0 or err */
 
 #define SYS_MAX            96
 
@@ -132,6 +134,7 @@ typedef enum {
 #define OLIVE_DIAG_GPU       9
 #define OLIVE_DIAG_AUDIO     10
 #define OLIVE_DIAG_STORAGE   11
+#define OLIVE_DIAG_ACPI      12
 
 /* Boot module indices */
 #define OLIVE_MOD_SHELL      0

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <olive/types.h>
+#include <olive/acpi.h>
 
 #define MAX_CPUS    64
 #define MAX_IOAPICS 8
@@ -35,9 +36,30 @@ typedef struct {
 } AcpiMcfgEntry;
 
 typedef struct {
+    char signature[5];
+    char oem_id[7];
+    char oem_table_id[9];
+    u8   revision;
+    u8   checksum_ok;
+    u8   is_dsdt;
+    u32  oem_revision;
+    u32  length;
+    u64  phys_addr;
+    const u8 *virt;
+} AcpiTableEntry;
+
+typedef struct {
     bool valid;
     bool has_legacy_pic;
+    bool used_xsdt;
+    u8   rsdp_revision;
+    char rsdp_oem_id[7];
+    u8   preferred_pm_profile;
+    u16  sci_int;
     u64  lapic_phys;
+
+    AcpiTableEntry tables[OLIVE_ACPI_MAX_TABLES];
+    u32            table_count;
 
     AcpiCpu    cpus[MAX_CPUS];
     u32        cpu_count;
@@ -57,16 +79,23 @@ typedef struct {
     u32           mcfg_count;
 
     bool has_fadt;
+    bool has_dsdt;
+    bool has_ecdt;
     bool has_8042;
     bool hw_reduced;
     u32  smi_cmd;
     u8   acpi_enable;
+    u8   pm1_evt_len;
 
     bool has_reset_reg;
     u8   reset_addr_space; /* 0 = MMIO, 1 = System I/O */
     u64  reset_addr;
     u8   reset_value;
     volatile u8 *reset_mmio;
+
+    u64  pm1a_evt_addr;
+    bool pm1a_evt_mmio;
+    volatile u8 *pm1a_evt_ptr;
 
     u32  pm1a_cnt_blk;
     u64  pm1a_cnt_addr;
@@ -77,6 +106,11 @@ typedef struct {
     bool pm1b_cnt_mmio;
     volatile u8 *pm1b_mmio;
 
+    u64  pm_tmr_addr;
+    bool pm_tmr_mmio;
+    bool pm_tmr_32;
+    volatile u8 *pm_tmr_ptr;
+
     bool has_sleep_ctrl;
     u8   sleep_ctrl_space;
     u64  sleep_ctrl_addr;
@@ -85,7 +119,19 @@ typedef struct {
     bool has_s5;
     u8   s5_typa;
     u8   s5_typb;
+
+    bool ec_present;
+    u16  ec_cmd_port;
+    u16  ec_data_port;
 } AcpiInfo;
 
 void acpi_init(u64 rsdp_phys);
 const AcpiInfo *acpi_info(void);
+void acpi_get_user_info(OliveAcpiInfo *out);
+i64  acpi_read_table_bytes(u32 idx, u32 offset, u8 *dst, u32 max_len);
+void acpi_get_telemetry(OliveAcpiTelemetry *out);
+i64  acpi_clear_pm1_sts(u16 mask);
+i64  acpi_ec_read_byte(u8 reg, u8 *out_val);
+i64  acpi_enable_sci(void);
+u32  acpi_status_text(char *buf, usize max_len);
+bool acpi_selftest(void);

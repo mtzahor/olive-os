@@ -1,4 +1,5 @@
 #include "app_sdk.h"
+#include "../lib/acpi_user.h"
 
 #define TERM_MAX_LINES 220
 #define TERM_MAX_COLS  120
@@ -452,6 +453,129 @@ static void cmd_diskcat(const char *arg) {
     term_println_c(buf, 0);
 }
 
+static bool parse_u32_hex_or_dec(const char *s, u32 *out) {
+    s = skip_ws(s);
+    if (!*s) return false;
+    u32 base = 10;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
+    u32 val = 0;
+    bool any = false;
+    while (*s && *s != ' ') {
+        u32 d = 0;
+        if (*s >= '0' && *s <= '9') d = (u32)(*s - '0');
+        else if (base == 16 && *s >= 'a' && *s <= 'f') d = (u32)(*s - 'a' + 10);
+        else if (base == 16 && *s >= 'A' && *s <= 'F') d = (u32)(*s - 'A' + 10);
+        else return false;
+        val = val * base + d;
+        any = true;
+        s++;
+    }
+    if (!any) return false;
+    *out = val;
+    return true;
+}
+
+static void cmd_acpi(const char *arg) {
+    if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
+    const char *sub = skip_ws(arg);
+
+    if (u_strcmp(sub, "poweroff") == 0) {
+        term_println_c("ACPI S5 poweroff...", 4);
+        sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_POWEROFF, 0);
+        return;
+    }
+    if (u_strcmp(sub, "reboot") == 0) {
+        term_println_c("ACPI reset...", 4);
+        sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_REBOOT, 0);
+        return;
+    }
+
+    static UAcpiState s_acpi;
+    static char s_out[4096];
+    if (!uacpi_query(APP_CAP_SYSINFO, &s_acpi)) {
+        term_println_c("  ACPI unavailable", 5);
+        return;
+    }
+
+    if (!*sub || u_strcmp(sub, "info") == 0) {
+        uacpi_fmt_summary(&s_acpi, s_out, sizeof(s_out));
+        term_println_c(s_out, 0);
+    } else if (u_strcmp(sub, "tables") == 0) {
+        uacpi_fmt_tables(&s_acpi.info, s_out, sizeof(s_out));
+        term_println_c(s_out, 0);
+    } else if (u_strcmp(sub, "devices") == 0) {
+        uacpi_fmt_devices(&s_acpi.aml, s_out, sizeof(s_out));
+        term_println_c(s_out, 0);
+    } else if (u_strcmp(sub, "thermal") == 0) {
+        uacpi_fmt_thermal(&s_acpi, s_out, sizeof(s_out));
+        term_println_c(s_out, 0);
+    } else if (starts_with(sub, "ec")) {
+        const char *rest = skip_ws(sub + 2);
+        if (!*rest) {
+            char line[96]; usize p = 0;
+            if (!s_acpi.info.ec_present) {
+                term_println_c("  ACPI EC not present on this platform", 4);
+            } else {
+                a_append(line, &p, sizeof(line), "  EC cmd=0x");
+                p += a_fmt_hex(line + p, sizeof(line) - p, s_acpi.info.ec_cmd_port, 2);
+                a_append(line, &p, sizeof(line), "  data=0x");
+                p += a_fmt_hex(line + p, sizeof(line) - p, s_acpi.info.ec_data_port, 2);
+                if (s_acpi.tel.ec_present) {
+                    a_append(line, &p, sizeof(line), "  status=0x");
+                    p += a_fmt_hex(line + p, sizeof(line) - p, s_acpi.tel.ec_status, 2);
+                }
+                term_println_c(line, 1);
+            }
+        } else {
+            u32 reg = 0;
+            if (!parse_u32_hex_or_dec(rest, &reg) || reg > 255U) {
+                term_println_c("  usage: acpi ec [0..255|0x00..0xff]", 4);
+                return;
+            }
+            u8 val = 0;
+            i64 rc = sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_READ, reg, (u64)&val);
+            if (rc != OLIVE_OK) {
+                term_println_c("  EC read unavailable or timed out", 5);
+                return;
+            }
+            char line[64]; usize p = 0;
+            a_append(line, &p, sizeof(line), "  EC[0x");
+            p += a_fmt_hex(line + p, sizeof(line) - p, reg, 2);
+            a_append(line, &p, sizeof(line), "] = 0x");
+            p += a_fmt_hex(line + p, sizeof(line) - p, val, 2);
+            a_append(line, &p, sizeof(line), " (");
+            p += a_fmt_u64(line + p, sizeof(line) - p, val);
+            a_append(line, &p, sizeof(line), ")");
+            term_println_c(line, 1);
+        }
+    } else if (starts_with(sub, "dump")) {
+        char sig[8];
+        parse_tok(sub + 4, sig, sizeof(sig));
+        if (!sig[0]) { term_println_c("  usage: acpi dump <SIG>", 4); return; }
+        i32 idx = -1;
+        for (u32 i = 0; i < s_acpi.info.table_count; i++) {
+            const char *ts = s_acpi.info.tables[i].signature;
+            bool match = true;
+            for (int k = 0; k < 4; k++) {
+                char a = ts[k], b = sig[k];
+                if (a >= 'a' && a <= 'z') a = (char)(a - 32);
+                if (b >= 'a' && b <= 'z') b = (char)(b - 32);
+                if (a != b) { match = false; break; }
+            }
+            if (match && sig[4] == 0) { idx = (i32)i; break; }
+        }
+        if (idx < 0) { term_println_c("  ACPI table not found", 5); return; }
+        u8 raw[128]; a_memset(raw, 0, sizeof(raw));
+        OliveAcpiReadReq req = { .offset = 0, .max_len = sizeof(raw), .buf_ptr = (u64)raw };
+        i64 got = sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_READ_TABLE, (u64)idx, (u64)&req);
+        if (got <= 0) { term_println_c("  failed to read ACPI table", 5); return; }
+        uacpi_fmt_hex_dump(raw, (usize)got, 0, s_out, sizeof(s_out));
+        term_println_c(s_out, 0);
+    } else {
+        term_println_c("  usage: acpi [info|tables|devices|thermal|ec [reg]|dump <SIG>|poweroff|reboot]", 4);
+    }
+}
+
 typedef struct {
     u8  e_ident[16];
     u16 e_type;
@@ -621,6 +745,20 @@ static void cmd_sectest(void) {
                    "audio_ctl rejects unknown op", &fails);
         sec_expect(sys_storage_ctl(APP_CAP_SYSINFO, 999, 0) == OLIVE_ERR_INVAL,
                    "storage_ctl rejects unknown op", &fails);
+        sec_expect(sys_acpi_info(APP_CAP_SYSINFO, (OliveAcpiInfo *)0xFFFFFFFF80000000ULL) == OLIVE_ERR_FAULT,
+                   "acpi_info rejects kernel pointer", &fails);
+        static OliveAcpiInfo s_sec_ai;
+        sec_expect(sys_acpi_info(APP_CAP_CONSOLE, &s_sec_ai) == OLIVE_ERR_BADCAP,
+                   "acpi_info rejects wrong-type capability", &fails);
+        u8 tmp_b[16];
+        OliveAcpiReadReq ok_req = { .offset = 0, .max_len = 16, .buf_ptr = (u64)tmp_b };
+        OliveAcpiReadReq bad_req = { .offset = 0, .max_len = 16, .buf_ptr = 0xFFFFFFFF80000000ULL };
+        sec_expect(sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_READ_TABLE, 999, (u64)&ok_req) == OLIVE_ERR_NOTFOUND,
+                   "acpi_ctl rejects out-of-range table index", &fails);
+        sec_expect(sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_READ_TABLE, 0, (u64)&bad_req) == OLIVE_ERR_FAULT,
+                   "acpi_ctl rejects kernel destination buffer", &fails);
+        sec_expect(sys_acpi_ctl(APP_CAP_SYSINFO, 999, 0, 0) == OLIVE_ERR_INVAL,
+                   "acpi_ctl rejects unknown op", &fails);
     }
 
     /* 5. VMO UAF survival, hint_va clobber, W^X, arbitrary unmap, SMP TLB shootdown */
@@ -799,7 +937,7 @@ static void exec_cmd(const char *raw) {
 
     if (u_strcmp(cmd, "help") == 0) {
         term_println_c("Core:     help  uname  sysinfo  uptime  mem  cpus  ps  caps  apps", 0);
-        term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  audio  volume  beep  chime", 0);
+        term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  audio  volume  beep  chime  acpi", 0);
         term_println_c("Storage:  lsblk  diskls [vol] [path]  diskcat <vol> <path>  (read-only FAT32)", 0);
         term_println_c("Diag:     input  klog  ipcbench  fputest  sectest  faultstorm", 0);
         term_println_c("RAMFS:    ls  cat <f>  write <f> <txt>  rm <f>", 0);
@@ -852,6 +990,7 @@ static void exec_cmd(const char *raw) {
         term_println_c(rc == OLIVE_OK ? "  playing Olive chime" : "  audio unavailable", rc == OLIVE_OK ? 1 : 4);
     }
     else if (u_strcmp(cmd, "lsblk") == 0) print_diag(OLIVE_DIAG_STORAGE, "Storage (UFS / NVMe / USB):");
+    else if (starts_with(cmd, "acpi")) cmd_acpi(cmd + 4);
     else if (starts_with(cmd, "diskls")) cmd_diskls(cmd + 6);
     else if (starts_with(cmd, "diskcat")) cmd_diskcat(cmd + 7);
     else if (u_strcmp(cmd, "lsusb") == 0 || u_strcmp(cmd, "usb") == 0) print_diag(OLIVE_DIAG_USB, "USB xHCI:");

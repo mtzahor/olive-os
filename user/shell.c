@@ -1,4 +1,5 @@
 #include "olive.h"
+#include "lib/acpi_user.h"
 #include <olive/ramfs.h>
 
 static char g_diag[4096];
@@ -225,7 +226,15 @@ static void run_command(const char *line) {
     if (*line == 0) return;
 
     if (u_strcmp(line, "help") == 0) {
-        u_print("  Commands: help sysinfo mem cpus lspci usb caps ps klog ls cat write rm ipcbench fputest history uptime echo clear reboot shutdown\n");
+        u_print("  Commands: help sysinfo mem cpus lspci usb acpi caps ps klog ls cat write rm ipcbench fputest history uptime echo clear reboot shutdown\n");
+    } else if (u_strcmp(line, "acpi") == 0) {
+        static UAcpiState s_ac;
+        if (uacpi_query(INIT_CAP_SYSINFO, &s_ac)) {
+            uacpi_fmt_summary(&s_ac, g_diag, sizeof(g_diag) - 1);
+            u_print(g_diag);
+        } else {
+            u_print("  ACPI unavailable\n");
+        }
     } else if (u_strcmp(line, "sysinfo") == 0) {
         cmd_sysinfo();
     } else if (u_strcmp(line, "mem") == 0) {

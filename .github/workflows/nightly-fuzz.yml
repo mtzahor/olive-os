@@ -29,6 +29,7 @@ jobs:
           - net_crypto
           - http_tls
           - wp_codec
+          - aml
     steps:
       - name: Checkout
         uses: actions/checkout@v4
