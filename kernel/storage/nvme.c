@@ -121,10 +121,13 @@ static bool nvme_submit_locked(NvmeCtrl *c, u16 qid, NvmeSqe *sq, NvmeCqe *cq,
         volatile NvmeCqe *ce = &cq[*cq_head];
         u16 st = ce->status;
         if ((st & 1U) == *cq_phase) {
+            __asm__ volatile("lfence" ::: "memory");
             u16 sc = (u16)((st >> 1) & 0x7FFFU);
+            u16 ce_cid = ce->cid;
             *cq_head = (u16)((*cq_head + 1U) % NVME_Q_DEPTH);
             if (*cq_head == 0) *cq_phase ^= 1U;
             nvme_ring_cq_db(c, qid, *cq_head);
+            if (ce_cid != cid) continue; /* discard stale late completion */
             return sc == 0;
         }
         timer_busy_wait_us(20);
@@ -219,6 +222,10 @@ static void nvme_init_one(const PciDevice *dev) {
     while (timer_now_ns() < dl) {
         if (!(nr32(c->mmio, NVME_REG_CSTS) & 1U)) break;
         timer_busy_wait_us(100);
+    }
+    if (nr32(c->mmio, NVME_REG_CSTS) & 1U) {
+        kprintf("[NVMe] %02x:%02x.%u controller failed to disable (RDY=1)\n", dev->bus, dev->dev, dev->func);
+        return;
     }
 
     c->asq_phys  = pmm_alloc_zero_below(0x100000000ULL);

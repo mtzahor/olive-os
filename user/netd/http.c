@@ -17,7 +17,8 @@ bool http_parse_url(const char *url, bool *is_https, char *host, usize hcap,
         *is_https = false; *port = 80; p += 7;
     }
     usize hi = 0;
-    while (*p && *p != '/' && *p != ':' && *p != '?' && hi + 1 < hcap) {
+    while (*p && *p != '/' && *p != ':' && *p != '?' && *p != '#') {
+        if (hi + 1 >= hcap) return false;
         host[hi++] = *p++;
     }
     host[hi] = 0;
@@ -31,8 +32,14 @@ bool http_parse_url(const char *url, bool *is_https, char *host, usize hcap,
         }
         if (prt > 0 && prt <= 65535) *port = (u16)prt;
     }
-    if (*p == 0) n_strcpy_lim(path, "/", pcap);
-    else n_strcpy_lim(path, p, pcap);
+    usize pi = 0;
+    if (*p == 0 || *p == '#') {
+        path[pi++] = '/';
+    } else {
+        if (*p == '?' && pi + 1 < pcap) path[pi++] = '/';
+        while (*p && *p != '#' && pi + 1 < pcap) path[pi++] = *p++;
+    }
+    path[pi] = 0;
     return true;
 }
 
@@ -272,11 +279,25 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
             http_find_header_val(hdrs, hdr_end, "Location", loc, sizeof(loc))) {
             if (n_strcasecmp_n(loc, "http://", 7) == 0 || n_strcasecmp_n(loc, "https://", 8) == 0) {
                 n_strcpy_lim(cur_url, loc, sizeof(cur_url));
+            } else if (loc[0] == '/' && loc[1] == '/') {
+                usize lp = 0;
+                const char *sch = is_https ? "https:" : "http:";
+                while (*sch && lp < sizeof(cur_url) - 1) cur_url[lp++] = *sch++;
+                for (usize i = 0; loc[i] && lp < sizeof(cur_url) - 1; i++) cur_url[lp++] = loc[i];
+                cur_url[lp] = 0;
             } else {
                 usize lp = 0;
                 const char *sch = is_https ? "https://" : "http://";
                 while (*sch && lp < sizeof(cur_url) - 1) cur_url[lp++] = *sch++;
                 for (usize i = 0; host[i] && lp < sizeof(cur_url) - 1; i++) cur_url[lp++] = host[i];
+                u16 def_port = is_https ? 443 : 80;
+                if (port != def_port && lp + 6 < sizeof(cur_url)) {
+                    cur_url[lp++] = ':';
+                    char pb[8]; int pn = 0; u32 pv = port;
+                    if (pv == 0) pb[pn++] = '0';
+                    else while (pv > 0) { pb[pn++] = (char)('0' + (pv % 10U)); pv /= 10U; }
+                    while (pn > 0 && lp < sizeof(cur_url) - 1) cur_url[lp++] = pb[--pn];
+                }
                 if (loc[0] != '/' && lp < sizeof(cur_url) - 1) cur_url[lp++] = '/';
                 for (usize i = 0; loc[i] && lp < sizeof(cur_url) - 1; i++) cur_url[lp++] = loc[i];
                 cur_url[lp] = 0;

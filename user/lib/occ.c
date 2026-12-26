@@ -78,6 +78,7 @@ typedef struct {
 
 typedef struct {
     char name[OCC_NAME_MAX];
+    OccType ret_ty;
     u32  text_off;
     bool defined;
     bool is_variadic;
@@ -119,7 +120,7 @@ typedef struct {
     /* Source & preprocessor buffer */
     char pp_buf[PSH_IO_CAP];
     usize pp_len;
-    char inc_buf[PSH_IO_CAP];
+    char inc_buf[4][PSH_IO_CAP];
 
     OccMacro   macros[OCC_MAX_MACROS];
     u32        macro_cnt;
@@ -385,6 +386,7 @@ static u32 add_or_get_func(const char *name) {
     u32 id = g_occ.func_cnt++;
     psh_memset(&g_occ.funcs[id], 0, sizeof(OccFunc));
     psh_copy_lim(g_occ.funcs[id].name, name, OCC_NAME_MAX);
+    g_occ.funcs[id].ret_ty = ty_long();
     return id;
 }
 
@@ -478,13 +480,18 @@ static void preprocess_src(const char *src, usize len, u32 inc_depth) {
                 }
                 while (vp > 0 && psh_isspace(mv[vp - 1])) vp--;
                 mv[vp] = 0;
-                if (mn[0] && g_occ.macro_cnt < OCC_MAX_MACROS) {
-                    psh_copy_lim(g_occ.macros[g_occ.macro_cnt].name, mn, OCC_NAME_MAX);
-                    psh_copy_lim(g_occ.macros[g_occ.macro_cnt].val, mv, 64);
-                    g_occ.macro_cnt++;
+                if (mn[0]) {
+                    i32 mi = find_macro(mn);
+                    if (mi >= 0) {
+                        psh_copy_lim(g_occ.macros[mi].val, mv, 64);
+                    } else if (g_occ.macro_cnt < OCC_MAX_MACROS) {
+                        psh_copy_lim(g_occ.macros[g_occ.macro_cnt].name, mn, OCC_NAME_MAX);
+                        psh_copy_lim(g_occ.macros[g_occ.macro_cnt].val, mv, 64);
+                        g_occ.macro_cnt++;
+                    }
                 }
             } else if (psh_strcmp(dir, "include") == 0) {
-                if (i < len && src[i] == '"') {
+                if (i < len && src[i] == '"' && inc_depth < 3) {
                     i++;
                     char fn[PSH_MAX_PATH]; usize fp = 0;
                     while (i < len && src[i] != '"' && src[i] != '\n' && fp + 1 < sizeof(fn)) fn[fp++] = src[i++];
@@ -492,8 +499,8 @@ static void preprocess_src(const char *src, usize len, u32 inc_depth) {
                     if (g_occ.sh && fn[0]) {
                         char abs_p[PSH_MAX_PATH];
                         psh_resolve_path(g_occ.sh, fn, abs_p, sizeof(abs_p));
-                        i64 got = psh_vfs_read(g_occ.sh, abs_p, g_occ.inc_buf, sizeof(g_occ.inc_buf));
-                        if (got > 0) preprocess_src(g_occ.inc_buf, (usize)got, inc_depth + 1);
+                        i64 got = psh_vfs_read(g_occ.sh, abs_p, g_occ.inc_buf[inc_depth], sizeof(g_occ.inc_buf[0]));
+                        if (got > 0) preprocess_src(g_occ.inc_buf[inc_depth], (usize)got, inc_depth + 1);
                     }
                 }
                 /* System headers <stdio.h>, <stdlib.h>, etc. are built into prelude */
@@ -565,15 +572,10 @@ static u8 kw_kind(const char *s) {
     if (psh_strcmp(s, "true") == 0)     return TK_TRUE;
     if (psh_strcmp(s, "false") == 0)    return TK_FALSE;
     if (psh_strcmp(s, "NULL") == 0)     return TK_NULL;
-    if (psh_strcmp(s, "size_t") == 0)   return TK_LONG;
     if (psh_strcmp(s, "int64_t") == 0)  return TK_LONG;
-    if (psh_strcmp(s, "uint64_t") == 0) return TK_LONG;
     if (psh_strcmp(s, "int32_t") == 0)  return TK_INT_KW;
-    if (psh_strcmp(s, "uint32_t") == 0) return TK_INT_KW;
     if (psh_strcmp(s, "int16_t") == 0)  return TK_SHORT;
-    if (psh_strcmp(s, "uint16_t") == 0) return TK_SHORT;
     if (psh_strcmp(s, "int8_t") == 0)   return TK_CHAR;
-    if (psh_strcmp(s, "uint8_t") == 0)  return TK_CHAR;
     return TK_IDENT;
 }
 
@@ -750,7 +752,7 @@ static bool is_type_start(u8 k) {
     return false;
 }
 
-static OccType parse_type(void) {
+static OccType parse_base_type(void) {
     OccType t; psh_memset(&t, 0, sizeof(t));
     t.base = TY_INT;
     bool got_base = false;
@@ -775,6 +777,11 @@ static OccType parse_type(void) {
         }
         break;
     }
+    return t;
+}
+
+static OccType parse_type(void) {
+    OccType t = parse_base_type();
     while (tok_match(TK_STAR)) t.ptr++;
     return t;
 }
@@ -897,7 +904,8 @@ static OccType parse_primary(void) {
                 }
             }
             emit_call_func(fname);
-            return ty_long();
+            i32 fid = find_func(fname);
+            return (fid >= 0) ? g_occ.funcs[fid].ret_ty : ty_long();
         }
         /* Local / global variable */
         i32 li = find_local(name);
@@ -987,7 +995,7 @@ static OccType parse_unary(void) {
         emit_u8(0x48); emit_u8(0x0F); emit_u8(0xB6); emit_u8(0xC0);
         r = ty_int();
     } else if (tok_match(TK_AMP)) {
-        OccType lt;
+        OccType lt = ty_int();
         if (!parse_lvalue(&lt)) {
             if (!g_occ.failed) occ_fail("cannot take address of rvalue", tok_cur()->line);
         }
@@ -1001,23 +1009,30 @@ static OccType parse_unary(void) {
         r = dt;
     } else if (tok_match(TK_SIZEOF)) {
         i32 sz = 8;
-        if (tok_match(TK_LPAREN)) {
-            if (is_type_start(tok_cur()->kind)) {
-                OccType st = parse_type();
-                sz = ty_size(st);
-            } else {
-                u32 sp_text = g_occ.text_len;
-                OccType et = parse_expr();
-                g_occ.text_len = sp_text;
+        bool parens = tok_match(TK_LPAREN);
+        if (parens && is_type_start(tok_cur()->kind)) {
+            OccType st = parse_type();
+            sz = ty_size(st);
+        } else if (tok_cur()->kind == TK_IDENT &&
+                   ((parens && tok_peek(1)->kind == TK_RPAREN) || (!parens))) {
+            const char *sname = tok_str(tok_cur());
+            i32 li = find_local(sname);
+            i32 gi = (li < 0) ? find_global(sname) : -1;
+            if (li >= 0) { sz = ty_size(g_occ.locals[li].ty); g_occ.tok_pos++; }
+            else if (gi >= 0) { sz = ty_size(g_occ.globals[gi].ty); g_occ.tok_pos++; }
+            else {
+                u32 sp_text = g_occ.text_len, sp_pat = g_occ.patch_cnt, sp_dat = g_occ.data_len;
+                OccType et = parens ? parse_expr() : parse_unary();
+                g_occ.text_len = sp_text; g_occ.patch_cnt = sp_pat; g_occ.data_len = sp_dat;
                 sz = ty_size(et);
             }
-            tok_expect(TK_RPAREN, "expected ')' after sizeof");
         } else {
-            u32 sp_text = g_occ.text_len;
-            OccType et = parse_unary();
-            g_occ.text_len = sp_text;
+            u32 sp_text = g_occ.text_len, sp_pat = g_occ.patch_cnt, sp_dat = g_occ.data_len;
+            OccType et = parens ? parse_expr() : parse_unary();
+            g_occ.text_len = sp_text; g_occ.patch_cnt = sp_pat; g_occ.data_len = sp_dat;
             sz = ty_size(et);
         }
+        if (parens) tok_expect(TK_RPAREN, "expected ')' after sizeof");
         emit_mov_rax_imm((u64)(sz > 0 ? sz : 1));
         r = ty_long();
     } else if (tok_cur()->kind == TK_PLUSPLUS || tok_cur()->kind == TK_MINUSMINUS) {
@@ -1043,6 +1058,20 @@ static OccType parse_unary(void) {
         OccType ct = parse_type();
         tok_expect(TK_RPAREN, "expected ')' in cast");
         (void)parse_unary();
+        if (ct.ptr == 0) {
+            if (ct.base == TY_BOOL) {
+                emit_u8(0x48); emit_u8(0x85); emit_u8(0xC0); /* test rax, rax */
+                emit_u8(0x0F); emit_u8(0x95); emit_u8(0xC0); /* setne al */
+                emit_u8(0x48); emit_u8(0x0F); emit_u8(0xB6); emit_u8(0xC0); /* movzx rax, al */
+            } else if (ct.base == TY_CHAR) {
+                emit_u8(0x48); emit_u8(0x0F); emit_u8(ct.is_unsigned ? 0xB6 : 0xBE); emit_u8(0xC0);
+            } else if (ct.base == TY_SHORT) {
+                emit_u8(0x48); emit_u8(0x0F); emit_u8(ct.is_unsigned ? 0xB7 : 0xBF); emit_u8(0xC0);
+            } else if (ct.base == TY_INT) {
+                if (ct.is_unsigned) { emit_u8(0x89); emit_u8(0xC0); } /* mov eax, eax */
+                else { emit_u8(0x48); emit_u8(0x63); emit_u8(0xC0); } /* movsxd rax, eax */
+            }
+        }
         r = ct;
     } else {
         r = parse_postfix();
@@ -1058,15 +1087,22 @@ static OccType parse_mul(void) {
         if (k != TK_STAR && k != TK_SLASH && k != TK_PERCENT) break;
         g_occ.tok_pos++;
         emit_push_rax();
-        (void)parse_unary();
+        OccType r = parse_unary();
         emit_u8(0x48); emit_u8(0x89); emit_u8(0xC1); /* mov rcx, rax (rhs) */
         emit_pop_rax(); /* lhs */
+        bool uns = l.is_unsigned || r.is_unsigned || l.ptr > 0 || r.ptr > 0;
         if (k == TK_STAR) { emit_u8(0x48); emit_u8(0x0F); emit_u8(0xAF); emit_u8(0xC1); }
         else {
-            emit_u8(0x48); emit_u8(0x99); /* cqo */
-            emit_u8(0x48); emit_u8(0xF7); emit_u8(0xF9); /* idiv rcx */
+            if (uns) {
+                emit_u8(0x48); emit_u8(0x31); emit_u8(0xD2); /* xor rdx, rdx */
+                emit_u8(0x48); emit_u8(0xF7); emit_u8(0xF1); /* div rcx */
+            } else {
+                emit_u8(0x48); emit_u8(0x99); /* cqo */
+                emit_u8(0x48); emit_u8(0xF7); emit_u8(0xF9); /* idiv rcx */
+            }
             if (k == TK_PERCENT) { emit_u8(0x48); emit_u8(0x89); emit_u8(0xD0); } /* mov rax, rdx */
         }
+        if (uns) l.is_unsigned = true;
     }
     return l;
 }
@@ -1084,9 +1120,26 @@ static OccType parse_add(void) {
         if (l.ptr > 0 && r.ptr == 0) {
             i32 es = ty_elem_size(ty_deref(l));
             if (es > 1) { emit_u8(0x48); emit_u8(0x69); emit_u8(0xC9); emit_i32(es); }
+            if (k == TK_PLUS) { emit_u8(0x48); emit_u8(0x01); emit_u8(0xC8); }
+            else { emit_u8(0x48); emit_u8(0x29); emit_u8(0xC8); }
+        } else if (k == TK_PLUS && l.ptr == 0 && r.ptr > 0) {
+            i32 es = ty_elem_size(ty_deref(r));
+            if (es > 1) { emit_u8(0x48); emit_u8(0x69); emit_u8(0xC0); emit_i32(es); }
+            emit_u8(0x48); emit_u8(0x01); emit_u8(0xC8);
+            l = r;
+        } else if (k == TK_MINUS && l.ptr > 0 && r.ptr > 0) {
+            emit_u8(0x48); emit_u8(0x29); emit_u8(0xC8); /* sub rax, rcx */
+            i32 es = ty_elem_size(ty_deref(l));
+            if (es > 1) {
+                emit_u8(0x48); emit_u8(0x99); /* cqo */
+                emit_u8(0x48); emit_u8(0xC7); emit_u8(0xC1); emit_i32(es); /* mov rcx, es */
+                emit_u8(0x48); emit_u8(0xF7); emit_u8(0xF9); /* idiv rcx */
+            }
+            l = ty_long();
+        } else {
+            if (k == TK_PLUS) { emit_u8(0x48); emit_u8(0x01); emit_u8(0xC8); }
+            else { emit_u8(0x48); emit_u8(0x29); emit_u8(0xC8); }
         }
-        if (k == TK_PLUS) { emit_u8(0x48); emit_u8(0x01); emit_u8(0xC8); }
-        else { emit_u8(0x48); emit_u8(0x29); emit_u8(0xC8); }
     }
     return l;
 }
@@ -1113,11 +1166,13 @@ static OccType parse_rel(void) {
         if (k != TK_LT && k != TK_LE && k != TK_GT && k != TK_GE) break;
         g_occ.tok_pos++;
         emit_push_rax();
-        (void)parse_shift();
+        OccType r = parse_shift();
         emit_u8(0x48); emit_u8(0x89); emit_u8(0xC1);
         emit_pop_rax();
         emit_u8(0x48); emit_u8(0x39); emit_u8(0xC8);
-        u8 cc = (k == TK_LT) ? 0x9C : (k == TK_LE ? 0x9E : (k == TK_GT ? 0x9F : 0x9D));
+        bool uns = l.is_unsigned || r.is_unsigned || l.ptr > 0 || r.ptr > 0;
+        u8 cc = uns ? ((k == TK_LT) ? 0x92 : (k == TK_LE ? 0x96 : (k == TK_GT ? 0x97 : 0x93)))
+                    : ((k == TK_LT) ? 0x9C : (k == TK_LE ? 0x9E : (k == TK_GT ? 0x9F : 0x9D)));
         emit_u8(0x0F); emit_u8(cc); emit_u8(0xC0);
         emit_u8(0x48); emit_u8(0x0F); emit_u8(0xB6); emit_u8(0xC0);
         l = ty_int();
@@ -1221,7 +1276,7 @@ static OccType parse_assign(void) {
     u32 save_dat = g_occ.data_len;
     bool save_fail = g_occ.failed;
     OccType lt;
-    if ((tok_cur()->kind == TK_IDENT || tok_cur()->kind == TK_STAR) && parse_lvalue(&lt)) {
+    if ((tok_cur()->kind == TK_IDENT || tok_cur()->kind == TK_STAR || tok_cur()->kind == TK_LPAREN) && parse_lvalue(&lt)) {
         u8 op = tok_cur()->kind;
         if (is_assign_op(op)) {
             g_occ.tok_pos++;
@@ -1231,19 +1286,31 @@ static OccType parse_assign(void) {
             } else {
                 emit_load(lt);
                 emit_push_rax(); /* lhs val */
-                (void)parse_assign();
+                OccType rt = parse_assign();
                 emit_u8(0x48); emit_u8(0x89); emit_u8(0xC1); /* rcx = rhs */
                 emit_pop_rax(); /* lhs */
+                bool uns = lt.is_unsigned || rt.is_unsigned || lt.ptr > 0 || rt.ptr > 0;
+                if ((op == TK_PLUSEQ || op == TK_MINUSEQ) && lt.ptr > 0 && rt.ptr == 0) {
+                    i32 es = ty_elem_size(ty_deref(lt));
+                    if (es > 1) { emit_u8(0x48); emit_u8(0x69); emit_u8(0xC9); emit_i32(es); }
+                }
                 if (op == TK_PLUSEQ)  { emit_u8(0x48); emit_u8(0x01); emit_u8(0xC8); }
                 else if (op == TK_MINUSEQ) { emit_u8(0x48); emit_u8(0x29); emit_u8(0xC8); }
                 else if (op == TK_STAREQ)  { emit_u8(0x48); emit_u8(0x0F); emit_u8(0xAF); emit_u8(0xC1); }
-                else if (op == TK_SLASHEQ) { emit_u8(0x48); emit_u8(0x99); emit_u8(0x48); emit_u8(0xF7); emit_u8(0xF9); }
-                else if (op == TK_MODEQ)   { emit_u8(0x48); emit_u8(0x99); emit_u8(0x48); emit_u8(0xF7); emit_u8(0xF9); emit_u8(0x48); emit_u8(0x89); emit_u8(0xD0); }
+                else if (op == TK_SLASHEQ) {
+                    if (uns) { emit_u8(0x48); emit_u8(0x31); emit_u8(0xD2); emit_u8(0x48); emit_u8(0xF7); emit_u8(0xF1); }
+                    else     { emit_u8(0x48); emit_u8(0x99); emit_u8(0x48); emit_u8(0xF7); emit_u8(0xF9); }
+                }
+                else if (op == TK_MODEQ) {
+                    if (uns) { emit_u8(0x48); emit_u8(0x31); emit_u8(0xD2); emit_u8(0x48); emit_u8(0xF7); emit_u8(0xF1); }
+                    else     { emit_u8(0x48); emit_u8(0x99); emit_u8(0x48); emit_u8(0xF7); emit_u8(0xF9); }
+                    emit_u8(0x48); emit_u8(0x89); emit_u8(0xD0);
+                }
                 else if (op == TK_ANDEQ)   { emit_u8(0x48); emit_u8(0x21); emit_u8(0xC8); }
                 else if (op == TK_OREQ)    { emit_u8(0x48); emit_u8(0x09); emit_u8(0xC8); }
                 else if (op == TK_XOREQ)   { emit_u8(0x48); emit_u8(0x31); emit_u8(0xC8); }
                 else if (op == TK_SHLEQ)   { emit_u8(0x48); emit_u8(0xD3); emit_u8(0xE0); }
-                else if (op == TK_SHREQ)   { emit_u8(0x48); emit_u8(0xD3); emit_u8(0xF8); }
+                else if (op == TK_SHREQ)   { emit_u8(0x48); emit_u8(0xD3); emit_u8(lt.is_unsigned ? 0xE8 : 0xF8); }
             }
             emit_u8(0x48); emit_u8(0x89); emit_u8(0xC1); /* rcx = new val */
             emit_pop_rax(); /* addr */
@@ -1283,7 +1350,7 @@ static void alloc_local(const char *name, OccType ty) {
 }
 
 static void parse_local_decl(void) {
-    OccType base = parse_type();
+    OccType base = parse_base_type();
     do {
         OccType ty = base;
         while (tok_match(TK_STAR)) ty.ptr++;
@@ -1338,6 +1405,8 @@ static void parse_stmt(void) {
         tok_expect(TK_SEMI, "expected ';' after return");
         if (g_occ.ret_patch_cnt < OCC_MAX_LOOP_JMP) {
             g_occ.ret_patches[g_occ.ret_patch_cnt++] = emit_jmp();
+        } else {
+            occ_fail("too many return statements in function", tok_cur()->line);
         }
     } else if (tok_match(TK_BREAK)) {
         tok_expect(TK_SEMI, "expected ';' after break");
@@ -1345,6 +1414,7 @@ static void parse_stmt(void) {
         else {
             OccLoop *lp = &g_occ.loops[g_occ.loop_depth - 1];
             if (lp->break_cnt < OCC_MAX_LOOP_JMP) lp->break_offs[lp->break_cnt++] = emit_jmp();
+            else occ_fail("too many break statements in loop", tok_cur()->line);
         }
     } else if (tok_match(TK_CONTINUE)) {
         tok_expect(TK_SEMI, "expected ';' after continue");
@@ -1352,6 +1422,7 @@ static void parse_stmt(void) {
         else {
             OccLoop *lp = &g_occ.loops[g_occ.loop_depth - 1];
             if (lp->cont_cnt < OCC_MAX_LOOP_JMP) lp->cont_offs[lp->cont_cnt++] = emit_jmp();
+            else occ_fail("too many continue statements in loop", tok_cur()->line);
         }
     } else if (tok_match(TK_IF)) {
         tok_expect(TK_LPAREN, "expected '(' after if");
@@ -1466,16 +1537,17 @@ static void parse_top(void) {
         while (tok_cur()->kind == TK_IDENT && !g_occ.failed) {
             char en[OCC_NAME_MAX]; psh_copy_lim(en, tok_str(tok_cur()), sizeof(en));
             g_occ.tok_pos++;
-            if (tok_match(TK_EQ)) { val = tok_cur()->ival; tok_expect(TK_INT, "expected int"); }
-            if (g_occ.macro_cnt < OCC_MAX_MACROS) {
-                /* Store enum constant as global initialized literal */
-                if (g_occ.global_cnt < OCC_MAX_GLOBALS) {
-                    OccGlobal *gv = &g_occ.globals[g_occ.global_cnt++];
-                    psh_copy_lim(gv->name, en, OCC_NAME_MAX);
-                    gv->ty = ty_long();
-                    gv->va = data_add_bytes(&val, 8, 8);
-                    gv->is_bss = false;
-                }
+            if (tok_match(TK_EQ)) {
+                bool neg = tok_match(TK_MINUS);
+                val = neg ? -tok_cur()->ival : tok_cur()->ival;
+                tok_expect(TK_INT, "expected int");
+            }
+            if (g_occ.global_cnt < OCC_MAX_GLOBALS) {
+                OccGlobal *gv = &g_occ.globals[g_occ.global_cnt++];
+                psh_copy_lim(gv->name, en, OCC_NAME_MAX);
+                gv->ty = ty_long();
+                gv->va = data_add_bytes(&val, 8, 8);
+                gv->is_bss = false;
             }
             val++;
             if (!tok_match(TK_COMMA)) break;
@@ -1495,6 +1567,7 @@ static void parse_top(void) {
     if (tok_match(TK_LPAREN)) {
         u32 fid = add_or_get_func(name);
         OccFunc *fn = &g_occ.funcs[fid];
+        fn->ret_ty = ret_ty;
         char pnames[6][OCC_NAME_MAX];
         OccType ptys[6];
         u32 nparams = 0;
@@ -1735,9 +1808,10 @@ static const char g_occ_rt_c[] =
 "int strcmp(char *a,char *b){int i=0;while(a[i]&&a[i]==b[i])i++;return a[i]-b[i];}\n"
 "void putchar(int c){char b[2];b[0]=c;write_stdout(b,1);}\n"
 "void puts(char *s){write_stdout(s,strlen(s));putchar(10);}\n"
-"void print_int(long n){char b[24];int i=0;if(n<0){putchar(45);n=-n;}if(n==0){putchar(48);return;}while(n>0){b[i++]=48+(n%10);n/=10;}while(i>0)putchar(b[--i]);}\n"
+"void print_int(long n){char b[24];int i=0;unsigned long u=n;if(n<0){putchar(45);u=(unsigned long)(-(n+1))+1;}if(u==0){putchar(48);return;}while(u>0){b[i++]=48+(u%10);u/=10;}while(i>0)putchar(b[--i]);}\n"
+"void print_uint(unsigned long u){char b[24];int i=0;if(u==0){putchar(48);return;}while(u>0){b[i++]=48+(u%10);u/=10;}while(i>0)putchar(b[--i]);}\n"
 "void print_hex(unsigned long n){char b[20];char *d=\"0123456789abcdef\";int i=0;if(n==0){putchar(48);return;}while(n>0){b[i++]=d[n&15];n=n>>4;}while(i>0)putchar(b[--i]);}\n"
-"void __occ_vprintf(char *f,long *a){int i=0;int ai=0;while(f[i]){if(f[i]==37&&f[i+1]){i++;if(f[i]==108)i++;if(f[i]==100||f[i]==105||f[i]==117)print_int(a[ai++]);else if(f[i]==120||f[i]==88)print_hex(a[ai++]);else if(f[i]==115){char *s=a[ai++];write_stdout(s,strlen(s));}else if(f[i]==99)putchar(a[ai++]);else putchar(f[i]);i++;}else putchar(f[i++]);}}\n";
+"void __occ_vprintf(char *f,long *a){int i=0;int ai=0;while(f[i]){if(f[i]==37&&f[i+1]){i++;if(f[i]==108)i++;if(!f[i])break;if(f[i]==100||f[i]==105)print_int(a[ai++]);else if(f[i]==117)print_uint(a[ai++]);else if(f[i]==120||f[i]==88)print_hex(a[ai++]);else if(f[i]==115){char *s=a[ai++];write_stdout(s,strlen(s));}else if(f[i]==99)putchar(a[ai++]);else putchar(f[i]);i++;}else putchar(f[i++]);}}\n";
 
 /* ==================== ELF64 Emitter & Validator ==================== */
 
@@ -1855,6 +1929,24 @@ bool occ_compile(PosixShell *sh, const char *src, usize src_len,
     }
 
     emit_runtime_syscalls();
+
+    /* Register standard unsigned integer typedefs */
+    {
+        static const struct { const char *name; u8 base; } std_ut[] = {
+            { "uint8_t", TY_CHAR }, { "uint16_t", TY_SHORT },
+            { "uint32_t", TY_INT }, { "uint64_t", TY_LONG },
+            { "size_t", TY_LONG },
+        };
+        for (u32 ti = 0; ti < 5 && g_occ.typedef_cnt < OCC_MAX_TYPEDEFS; ti++) {
+            OccTypedef *td = &g_occ.typedefs[g_occ.typedef_cnt++];
+            psh_copy_lim(td->name, std_ut[ti].name, OCC_NAME_MAX);
+            td->ty.base = std_ut[ti].base;
+            td->ty.is_unsigned = true;
+            td->ty.ptr = 0;
+            td->ty.is_array = false;
+            td->ty.arr_len = 0;
+        }
+    }
 
     /* Compile built-in C runtime prelude first */
     g_occ.pp_len = 0; g_occ.pp_buf[0] = 0;

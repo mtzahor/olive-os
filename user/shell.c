@@ -326,7 +326,8 @@ static i32 shell_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_
     u32 parent_ch = 0, child_ch = 0;
     if (sys_chan_create(&parent_ch, &child_ch) != OLIVE_OK) return 1;
     u32 proc_cap = 0;
-    char pname[28]; psh_copy_lim(pname, name ? name : "a.out", sizeof(pname));
+    char pname[32]; sh_zero(pname, sizeof(pname));
+    psh_copy_lim(pname, name ? name : "a.out", sizeof(pname));
     i64 pid = sys_proc_create(pname, &proc_cap);
     if (pid <= 1 || proc_cap == 0) {
         sys_cap_close(parent_ch); sys_cap_close(child_ch);
@@ -339,7 +340,11 @@ static i32 shell_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_
         psh_buf_puts(err, "exec: ELF load failed\n");
         return 1;
     }
-    sys_proc_grant_cap(proc_cap, child_ch, 1, RIGHT_SEND);
+    if (sys_proc_grant_cap(proc_cap, child_ch, 1, RIGHT_SEND) != OLIVE_OK) {
+        sys_cap_close(proc_cap); sys_cap_close(parent_ch); sys_cap_close(child_ch);
+        psh_buf_puts(err, "exec: grant_cap failed\n");
+        return 1;
+    }
     sys_cap_close(child_ch);
     u32 thr_cap = 0;
     if (sys_proc_start(proc_cap, entry, 0, &thr_cap) != OLIVE_OK) {
@@ -354,6 +359,9 @@ static i32 shell_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_
             if (m.tag == 1 && m.data_len > 0) {
                 usize dl = m.data_len <= OLIVE_MSG_MAX_DATA ? m.data_len : OLIVE_MSG_MAX_DATA;
                 psh_buf_putn(out, (const char *)m.data, dl);
+            }
+            for (u32 ci = 0; ci < m.cap_count && ci < OLIVE_MSG_MAX_CAPS; ci++) {
+                if (m.caps[ci]) sys_cap_close(m.caps[ci]);
             }
             continue;
         }

@@ -56,6 +56,7 @@ typedef struct {
     struct Thread *callers;
     struct Thread *servers;
     struct Thread *active_caller;
+    struct Thread *active_server;
 } EndpointObj;
 
 EndpointObj *endpoint_create(void);

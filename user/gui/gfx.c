@@ -77,9 +77,11 @@ usize g_fmt_u64(char *buf, usize cap, u64 val) {
 
 usize g_fmt_i64(char *buf, usize cap, i64 val) {
     if (!cap) return 0;
+    if (cap == 1) { buf[0] = 0; return 0; }
     if (val < 0) {
         buf[0] = '-';
-        return 1 + g_fmt_u64(buf + 1, cap - 1, (u64)(-val));
+        u64 mag = (u64)(-(val + 1)) + 1ULL;
+        return 1 + g_fmt_u64(buf + 1, cap - 1, mag);
     }
     return g_fmt_u64(buf, cap, (u64)val);
 }

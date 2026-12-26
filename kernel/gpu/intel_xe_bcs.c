@@ -495,11 +495,26 @@ void xe_bcs_init(const OliveFramebuffer *fb, u32 surf0_ggtt,
     /* Allocate 1 MiB A/B benchmark surfaces */
     g_bcs.bencha_pages = (u64 *)kzalloc(BCS_BENCH_PAGES * sizeof(u64));
     g_bcs.benchb_pages = (u64 *)kzalloc(BCS_BENCH_PAGES * sizeof(u64));
+    bool bench_ok = false;
     if (g_bcs.bencha_pages && g_bcs.benchb_pages &&
         alloc_page_array(g_bcs.bencha_pages, BCS_BENCH_PAGES) &&
         alloc_page_array(g_bcs.benchb_pages, BCS_BENCH_PAGES)) {
-        (void)ppgtt_map_pages(XE_PPGTT_BENCHA_VA, g_bcs.bencha_pages, BCS_BENCH_PAGES);
-        (void)ppgtt_map_pages(XE_PPGTT_BENCHB_VA, g_bcs.benchb_pages, BCS_BENCH_PAGES);
+        if (ppgtt_map_pages(XE_PPGTT_BENCHA_VA, g_bcs.bencha_pages, BCS_BENCH_PAGES) &&
+            ppgtt_map_pages(XE_PPGTT_BENCHB_VA, g_bcs.benchb_pages, BCS_BENCH_PAGES)) {
+            bench_ok = true;
+        }
+    }
+    if (!bench_ok) {
+        if (g_bcs.bencha_pages) {
+            for (u32 i = 0; i < BCS_BENCH_PAGES; i++) if (g_bcs.bencha_pages[i]) pmm_free_frame(g_bcs.bencha_pages[i]);
+            kfree(g_bcs.bencha_pages);
+            g_bcs.bencha_pages = NULL;
+        }
+        if (g_bcs.benchb_pages) {
+            for (u32 i = 0; i < BCS_BENCH_PAGES; i++) if (g_bcs.benchb_pages[i]) pmm_free_frame(g_bcs.benchb_pages[i]);
+            kfree(g_bcs.benchb_pages);
+            g_bcs.benchb_pages = NULL;
+        }
     }
 
     /* Build Gen12 XCS LRC Page 1 and flush */
@@ -565,7 +580,7 @@ i64 xe_bcs_fill(const OliveGpuBlitReq *req) {
     u64 dst_va = 0; u32 dw = 0, dh = 0, dp = 0;
     if (!resolve_surf(req->dst_surf, &dst_va, &dw, &dh, &dp)) return OLIVE_ERR_INVAL;
     if (req->dst_x >= dw || req->dst_y >= dh ||
-        req->dst_x + req->width > dw || req->dst_y + req->height > dh) return OLIVE_ERR_INVAL;
+        req->width > dw - req->dst_x || req->height > dh - req->dst_y) return OLIVE_ERR_INVAL;
 
     u64 flags = spin_lock_irqsave(&g_bcs.lock);
     u32 cmds[7];
@@ -583,8 +598,10 @@ i64 xe_bcs_copy(const OliveGpuBlitReq *req) {
     u64 dst_va = 0, src_va = 0; u32 dw = 0, dh = 0, dp = 0, sw = 0, sh = 0, sp = 0;
     if (!resolve_surf(req->dst_surf, &dst_va, &dw, &dh, &dp)) return OLIVE_ERR_INVAL;
     if (!resolve_surf(req->src_surf, &src_va, &sw, &sh, &sp)) return OLIVE_ERR_INVAL;
-    if (req->dst_x + req->width > dw || req->dst_y + req->height > dh ||
-        req->src_x + req->width > sw || req->src_y + req->height > sh) return OLIVE_ERR_INVAL;
+    if (req->dst_x >= dw || req->dst_y >= dh ||
+        req->width > dw - req->dst_x || req->height > dh - req->dst_y ||
+        req->src_x >= sw || req->src_y >= sh ||
+        req->width > sw - req->src_x || req->height > sh - req->src_y) return OLIVE_ERR_INVAL;
 
     u64 flags = spin_lock_irqsave(&g_bcs.lock);
     u32 cmds[10];

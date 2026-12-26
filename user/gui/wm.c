@@ -479,6 +479,10 @@ void wm_close_app(AppId id) {
     g_wins[id].open = false;
     g_wins[id].minimized = false;
     g_wins[id].crashed = false;
+    if (g_wins[id].dragging) g_snap_zone = 0;
+    g_wins[id].dragging = false;
+    g_wins[id].resizing = false;
+    g_wins[id].animating_rect = false;
     if (g_focused == id) {
         for (int i = 0; i < APP_COUNT; i++) {
             if (g_wins[i].open && !g_wins[i].minimized) {
@@ -511,6 +515,10 @@ void wm_on_app_crashed(AppId id, const OliveProcStatus *pst) {
     w->open = true;
     w->minimized = false;
     w->crashed = true;
+    if (w->dragging) g_snap_zone = 0;
+    w->dragging = false;
+    w->resizing = false;
+    w->animating_rect = false;
     w->crash_pid = pst->pid;
     w->crash_vec = pst->fault_vec;
     w->crash_exit = pst->exit_code;
@@ -771,6 +779,7 @@ void wm_handle_event(const OliveInputEvent *ev) {
 
         for (int i = 0; i < APP_COUNT; i++) {
             Window *w = &g_wins[i];
+            if (!w->open) continue;
             if (w->dragging) {
                 w->animating_rect = false;
                 w->rect.x = ev->x - w->drag_ox;
@@ -2013,8 +2022,16 @@ void wm_render(void) {
         save_cursor_under(g_cur_x, g_cur_y);
         gfx_reset_clip();
         gfx_draw_cursor(g_cur_x, g_cur_y, g_th->accent);
-        gfx_present(old_r);
-        gfx_present(new_r);
+        if (gfx_hw_flip_active()) {
+            i32 ux0 = old_r.x < new_r.x ? old_r.x : new_r.x;
+            i32 uy0 = old_r.y < new_r.y ? old_r.y : new_r.y;
+            i32 ux1 = (old_r.x + old_r.w) > (new_r.x + new_r.w) ? (old_r.x + old_r.w) : (new_r.x + new_r.w);
+            i32 uy1 = (old_r.y + old_r.h) > (new_r.y + new_r.h) ? (old_r.y + old_r.h) : (new_r.y + new_r.h);
+            gfx_present_frame((Rect){ ux0, uy0, ux1 - ux0, uy1 - uy0 });
+        } else {
+            gfx_present(old_r);
+            gfx_present(new_r);
+        }
         g_dirty_cursor_only = false;
         g_perf.cursor_frames++;
         g_perf.frame_time_us = (u32)((sys_get_time_ns() - t0) / 1000ULL);

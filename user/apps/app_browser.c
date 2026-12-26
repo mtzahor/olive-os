@@ -170,6 +170,9 @@ static void navigate(const char *url) {
         if (v <= 0) { a_strcpy(g_err, "VMO alloc failed", sizeof(g_err)); add_ln(4, g_err, -1); return; }
         g_fetch_vmo = (u32)v;
         if (sys_vmo_map(g_fetch_vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &g_fetch_va) != OLIVE_OK) {
+            sys_cap_close(g_fetch_vmo);
+            g_fetch_vmo = 0;
+            g_fetch_va = 0;
             a_strcpy(g_err, "VMO map failed", sizeof(g_err)); add_ln(4, g_err, -1); return;
         }
     }

@@ -157,12 +157,18 @@ static void paint_draw(i32 w, i32 h) {
     if (g_cw < 64) g_cw = 64;
     if (g_ch < 64) g_ch = 64;
 
-    for (i32 py = 0; py < g_ch; py++) {
-        u32 *dst = g_px + (usize)(oy + py) * (usize)g_stride + ox;
-        u32 *src = g_canvas + (usize)py * PAINT_MAX_W;
-        a_memcpy(dst, src, (usize)g_cw * 4);
+    i32 bw = g_cw;
+    if (ox + bw > w) bw = w - ox;
+    i32 bh = g_ch;
+    if (oy + bh > h) bh = h - oy;
+    if (bw > 0 && bh > 0) {
+        for (i32 py = 0; py < bh; py++) {
+            u32 *dst = g_px + (usize)(oy + py) * (usize)g_stride + ox;
+            u32 *src = g_canvas + (usize)py * PAINT_MAX_W;
+            a_memcpy(dst, src, (usize)bw * 4);
+        }
+        agfx_stroke_rrect(ox - 1, oy - 1, bw + 2, bh + 2, 4, g_th->border_subtle);
     }
-    agfx_stroke_rrect(ox - 1, oy - 1, g_cw + 2, g_ch + 2, 4, g_th->border_subtle);
 
     /* Live preview for shape tools while dragging */
     if (g_drawing && g_tool >= 2) {

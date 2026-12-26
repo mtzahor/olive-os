@@ -129,8 +129,10 @@ static void mmio_cap_destroy(CapObject *obj) {
 
 static MmioCapObj *mmio_cap_create(u64 phys, usize size) {
     if (!IS_ALIGNED(phys, PAGE_SIZE) || size == 0) return NULL;
-    size = ALIGN_UP(size, PAGE_SIZE);
     if (size > (16 * 1024 * 1024)) return NULL;
+    size = ALIGN_UP(size, PAGE_SIZE);
+    if ((phys & ~PTE_ADDR_MASK) != 0) return NULL;
+    if (size > (PTE_ADDR_MASK + PAGE_SIZE) - phys) return NULL;
     MmioCapObj *m = (MmioCapObj *)kzalloc(sizeof(MmioCapObj));
     if (!m) return NULL;
     cap_obj_init(&m->header, CAP_MMIO, mmio_cap_destroy);
@@ -382,7 +384,12 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         cap_obj_unref(s.obj);
         if (cur->kill_pending) thread_exit_current(cur->exit_code);
         if (rc != OLIVE_OK) return rc;
-        if (!copy_to_user(proc, a1, &msg, sizeof(msg))) return OLIVE_ERR_FAULT;
+        if (!copy_to_user(proc, a1, &msg, sizeof(msg))) {
+            for (u32 i = 0; i < msg.cap_count && i < OLIVE_MSG_MAX_CAPS; i++) {
+                if (msg.caps[i]) cap_table_close(&proc->caps, msg.caps[i]);
+            }
+            return OLIVE_ERR_FAULT;
+        }
         return OLIVE_OK;
     }
 
@@ -394,7 +401,12 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         rc = channel_try_recv((ChannelObj *)s.obj, proc, &msg);
         cap_obj_unref(s.obj);
         if (rc != OLIVE_OK) return rc;
-        if (!copy_to_user(proc, a1, &msg, sizeof(msg))) return OLIVE_ERR_FAULT;
+        if (!copy_to_user(proc, a1, &msg, sizeof(msg))) {
+            for (u32 i = 0; i < msg.cap_count && i < OLIVE_MSG_MAX_CAPS; i++) {
+                if (msg.caps[i]) cap_table_close(&proc->caps, msg.caps[i]);
+            }
+            return OLIVE_ERR_FAULT;
+        }
         return OLIVE_OK;
     }
 
@@ -476,7 +488,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_EP_REPLY: {
         CapSlot s;
-        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_ENDPOINT, RIGHT_SEND, &s);
+        i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_ENDPOINT, RIGHT_RECV, &s);
         if (rc != OLIVE_OK) return rc;
         OliveIpcMsg resp;
         if (!copy_from_user(proc, &resp, a1, sizeof(resp))) {
@@ -509,10 +521,15 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_VMO, req_rights, &s);
         if (rc != OLIVE_OK) return rc;
         u64 out_va = 0;
-        rc = vmo_map((VmoObj *)s.obj, proc, a1, a2, &out_va);
+        VmoObj *vmo = (VmoObj *)s.obj;
+        usize vmo_sz = vmo->num_pages * PAGE_SIZE;
+        rc = vmo_map(vmo, proc, a1, a2, &out_va);
         cap_obj_unref(s.obj);
         if (rc != OLIVE_OK) return rc;
-        if (!copy_to_user(proc, a3, &out_va, sizeof(out_va))) return OLIVE_ERR_FAULT;
+        if (!copy_to_user(proc, a3, &out_va, sizeof(out_va))) {
+            (void)process_unmap_vma(proc, out_va, vmo_sz);
+            return OLIVE_ERR_FAULT;
+        }
         return OLIVE_OK;
     }
 
@@ -583,7 +600,12 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
     case SYS_PROC_CREATE: {
         char name[32];
         memset(name, 0, sizeof(name));
-        if (!copy_from_user(proc, name, a0, 31)) return OLIVE_ERR_FAULT;
+        for (usize i = 0; i < 31; i++) {
+            char ch = 0;
+            if (!copy_from_user(proc, &ch, a0 + i, 1)) return OLIVE_ERR_FAULT;
+            name[i] = ch;
+            if (ch == 0) break;
+        }
         Process *child = process_create(name);
         if (!child) return OLIVE_ERR_NOMEM;
         u32 h = cap_table_insert(&proc->caps, &child->header,
@@ -870,8 +892,12 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         }
         if (!a1) proc->next_mmap_va += m->size_bytes + PAGE_SIZE;
         spin_unlock_irqrestore(&proc->lock, flags);
+        usize map_sz = m->size_bytes;
         cap_obj_unref(s.obj);
-        if (!copy_to_user(proc, a2, &va, sizeof(va))) return OLIVE_ERR_FAULT;
+        if (!copy_to_user(proc, a2, &va, sizeof(va))) {
+            (void)process_unmap_vma(proc, va, map_sz);
+            return OLIVE_ERR_FAULT;
+        }
         return OLIVE_OK;
     }
 
@@ -888,11 +914,15 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         usize map_size = ALIGN_UP(fb_off + g_fb_snapshot.size_bytes, PAGE_SIZE);
         u64 flags = spin_lock_irqsave(&proc->lock);
         u64 va = proc->next_mmap_va;
-        if (va + map_size > 0x00007FFF00000000ULL) {
+        while (va < 0x00007FFF00000000ULL && map_size <= 0x00007FFF00000000ULL - va &&
+               process_vma_overlaps_locked(proc, va, map_size)) {
+            va += map_size + PAGE_SIZE;
+        }
+        if (va >= 0x00007FFF00000000ULL || map_size > 0x00007FFF00000000ULL - va) {
             spin_unlock_irqrestore(&proc->lock, flags);
             return OLIVE_ERR_NOMEM;
         }
-        proc->next_mmap_va += map_size + PAGE_SIZE;
+        proc->next_mmap_va = va + map_size + PAGE_SIZE;
         u64 pte_flags = PTE_USER | PTE_RW | PTE_PAT4K | PTE_NX;
         for (usize off = 0; off < map_size; off += PAGE_SIZE) {
             if (!vmm_map_page(proc->pml4_phys, va + off, fb_pstart + off, pte_flags)) {
@@ -1036,11 +1066,15 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
             usize map_size = page_count * PAGE_SIZE;
             u64 flags = spin_lock_irqsave(&proc->lock);
             u64 va = proc->next_mmap_va;
-            if (va + map_size > 0x00007FFF00000000ULL) {
+            while (va < 0x00007FFF00000000ULL && map_size <= 0x00007FFF00000000ULL - va &&
+                   process_vma_overlaps_locked(proc, va, map_size)) {
+                va += map_size + PAGE_SIZE;
+            }
+            if (va >= 0x00007FFF00000000ULL || map_size > 0x00007FFF00000000ULL - va) {
                 spin_unlock_irqrestore(&proc->lock, flags);
                 return OLIVE_ERR_NOMEM;
             }
-            proc->next_mmap_va += map_size + PAGE_SIZE;
+            proc->next_mmap_va = va + map_size + PAGE_SIZE;
             u64 pte_flags = PTE_USER | PTE_RW | PTE_PAT4K | PTE_NX; /* NOT PTE_OWNED */
             for (usize i = 0; i < page_count; i++) {
                 if (!vmm_map_page(proc->pml4_phys, va + i * PAGE_SIZE, pages[i], pte_flags)) {

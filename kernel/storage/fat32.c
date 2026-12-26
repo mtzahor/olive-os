@@ -94,8 +94,8 @@ static bool fat32_walk_dir(const Fat32Vol *vol, u32 dir_cluster, Fat32WalkCb cb,
     bool has_lfn = false;
     memset(lfn, 0, sizeof(lfn));
 
-    u32 cur = dir_cluster;
-    for (u32 hop = 0; hop < 256U && cur >= 2U && cur < 0x0FFFFFF8U; hop++) {
+    u32 cur = dir_cluster & 0x0FFFFFFFU;
+    for (u32 hop = 0; hop < 256U && cur >= 2U && cur < vol->total_clusters + 2U; hop++) {
         if (!blk_read_bytes(vol->dev, cluster_byte_off(vol, cur), cbuf, vol->cluster_bytes)) {
             kfree(cbuf);
             return false;
@@ -152,7 +152,7 @@ static bool fat32_walk_dir(const Fat32Vol *vol, u32 dir_cluster, Fat32WalkCb cb,
 
             we.attr = attr;
             we.is_dir = (attr & 0x10U) != 0;
-            we.first_cluster = ((u32)le16(e + 20) << 16) | (u32)le16(e + 26);
+            we.first_cluster = (((u32)le16(e + 20) << 16) | (u32)le16(e + 26)) & 0x0FFFFFFFU;
             we.size = le32(e + 28);
 
             if (!cb(&we, arg)) {
@@ -287,6 +287,7 @@ bool fat32_mount_ctx(BlkDevice *dev, u64 part_byte_off, u64 part_size_bytes, Fat
     if (cluster_bytes > 65536U) return false;
 
     u32 tot_sec = tot32 ? tot32 : tot16;
+    if ((u64)tot_sec * (u64)bps > part_size_bytes) return false;
     u64 fat_total_secs = (u64)nfats * (u64)fatsz32;
     u64 data_start_sec64 = (u64)resv + fat_total_secs;
     if (data_start_sec64 >= (u64)tot_sec) return false;
@@ -297,7 +298,7 @@ bool fat32_mount_ctx(BlkDevice *dev, u64 part_byte_off, u64 part_size_bytes, Fat
     if (fat_entries <= 2ULL) return false;
     u64 max_fat_clus = fat_entries - 2ULL;
     if ((u64)tot_clus > max_fat_clus) tot_clus = (u32)max_fat_clus;
-    if (tot_clus == 0) return false;
+    if (tot_clus == 0 || root_clus >= tot_clus + 2U) return false;
 
     memset(out, 0, sizeof(*out));
     out->dev = dev;
@@ -390,17 +391,19 @@ i64 fat32_read_file(const Fat32Vol *vol, const char *path, u32 offset, u8 *out, 
     u32 to_read = file_sz - offset;
     if (to_read > max_len) to_read = max_len;
 
-    u32 cur = cluster;
+    u32 cur = cluster & 0x0FFFFFFFU;
     u32 skip = offset;
-    u32 hops = 0;
-    while (skip >= vol->cluster_bytes && cur >= 2U && cur < 0x0FFFFFF8U && hops < 4096U) {
+    u32 max_clus = vol->total_clusters + 2U;
+    u32 seek_hops = 0;
+    while (skip >= vol->cluster_bytes && cur >= 2U && cur < max_clus && seek_hops < vol->total_clusters) {
         skip -= vol->cluster_bytes;
         cur = fat32_next_cluster(vol, cur);
-        hops++;
+        seek_hops++;
     }
 
     u32 done = 0;
-    while (done < to_read && cur >= 2U && cur < 0x0FFFFFF8U && hops < 4096U) {
+    u32 read_hops = 0;
+    while (done < to_read && cur >= 2U && cur < max_clus && read_hops < vol->total_clusters) {
         u32 chunk = vol->cluster_bytes - skip;
         if (chunk > to_read - done) chunk = to_read - done;
         if (!blk_read_bytes(vol->dev, cluster_byte_off(vol, cur) + skip, out + done, chunk)) {
@@ -409,7 +412,7 @@ i64 fat32_read_file(const Fat32Vol *vol, const char *path, u32 offset, u8 *out, 
         done += chunk;
         skip = 0;
         cur = fat32_next_cluster(vol, cur);
-        hops++;
+        read_hops++;
     }
     return (i64)done;
 }

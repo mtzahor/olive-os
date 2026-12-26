@@ -261,6 +261,7 @@ bool wp_decode_to(int idx, u32 *dst_argb, u32 dst_w, u32 dst_h) {
     u32 *target = dst_argb;
 
     if (!direct) {
+        static u32 g_dec_tmp_vmo = 0;
         usize need = (usize)sw * (usize)sh * 4;
         if (g_dec_tmp_cap < need) {
             i64 vmo = sys_vmo_create(need);
@@ -270,10 +271,14 @@ bool wp_decode_to(int idx, u32 *dst_argb, u32 dst_w, u32 dst_h) {
                 sys_cap_close((u32)vmo);
                 return false;
             }
+            if (g_dec_tmp) sys_vmo_unmap((u64)g_dec_tmp, g_dec_tmp_cap);
+            if (g_dec_tmp_vmo) sys_cap_close(g_dec_tmp_vmo);
+            g_dec_tmp_vmo = (u32)vmo;
             g_dec_tmp = (u32 *)va;
             g_dec_tmp_cap = need;
         }
         target = g_dec_tmp;
+        if (!target) return false;
     }
 
     BitReader br = {

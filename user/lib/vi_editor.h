@@ -31,6 +31,7 @@ typedef struct {
     i32  row;
     i32  cur_row;
     i32  cur_col;
+    bool was_last_line;
     char text[VI_MAX_LINE_LEN];
 } ViUndoRec;
 
@@ -76,6 +77,7 @@ typedef struct {
 
     ViUndoRec undo[VI_UNDO_MAX];
     i32       undo_cnt;
+    i32       saved_undo_cnt;
     u32       undo_group;
 } ViEditor;
 

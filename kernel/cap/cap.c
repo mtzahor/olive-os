@@ -83,13 +83,22 @@ i64 cap_table_lookup_any(CapTable *tbl, u32 handle, CapSlot *out) {
 }
 
 i64 cap_table_lookup(CapTable *tbl, u32 handle, OliveCapType type, u32 req_rights, CapSlot *out) {
-    CapSlot s;
-    i64 rc = cap_table_lookup_any(tbl, handle, &s);
-    if (rc != OLIVE_OK) return rc;
-    if (s.obj->type != type) return OLIVE_ERR_BADCAP;
-    if ((s.rights & req_rights) != req_rights) return OLIVE_ERR_ACCESS;
-    if (out) *out = s;
-    return OLIVE_OK;
+    if (handle == 0 || handle > CAP_TABLE_MAX) return OLIVE_ERR_BADCAP;
+    u64 flags = spin_lock_irqsave(&tbl->lock);
+    CapSlot *s = &tbl->slots[handle - 1];
+    i64 rc = OLIVE_ERR_BADCAP;
+    if (s->obj) {
+        if (s->obj->type != type) {
+            rc = OLIVE_ERR_BADCAP;
+        } else if ((s->rights & req_rights) != req_rights) {
+            rc = OLIVE_ERR_ACCESS;
+        } else {
+            if (out) *out = *s;
+            rc = OLIVE_OK;
+        }
+    }
+    spin_unlock_irqrestore(&tbl->lock, flags);
+    return rc;
 }
 
 i64 cap_table_lookup_any_ref(CapTable *tbl, u32 handle, CapSlot *out) {

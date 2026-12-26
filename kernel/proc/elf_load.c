@@ -111,10 +111,43 @@ bool elf_load_user(Process *proc, const u8 *data, usize size, u64 *out_entry) {
             eh->e_entry >= ph->p_vaddr && eh->e_entry < vaddr_end) {
             entry_exec = true;
         }
+        /* Reject overlapping PT_LOAD page ranges */
+        for (u16 j = 0; j < i; j++) {
+            u64 jph_off = eh->e_phoff + (u64)j * (u64)eh->e_phentsize;
+            const Elf64_Phdr *jph = (const Elf64_Phdr *)(data + jph_off);
+            if (jph->p_type != PT_LOAD || jph->p_memsz == 0) continue;
+            u64 jstart = ALIGN_DOWN(jph->p_vaddr, PAGE_SIZE);
+            u64 jend   = ALIGN_UP(jph->p_vaddr + jph->p_memsz, PAGE_SIZE);
+            if (seg_start < jend && jstart < seg_end) {
+                kprintf("[ELF] overlapping PT_LOAD segments\n");
+                return false;
+            }
+        }
     }
     if (!entry_exec) {
         kprintf("[ELF] entry point not in executable PT_LOAD segment\n");
         return false;
+    }
+
+    u64 lflags = spin_lock_irqsave(&proc->lock);
+    for (u16 i = 0; i < eh->e_phnum; i++) {
+        u64 ph_off = eh->e_phoff + (u64)i * (u64)eh->e_phentsize;
+        const Elf64_Phdr *ph = (const Elf64_Phdr *)(data + ph_off);
+        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
+        u64 seg_start = ALIGN_DOWN(ph->p_vaddr, PAGE_SIZE);
+        u64 seg_end   = ALIGN_UP(ph->p_vaddr + ph->p_memsz, PAGE_SIZE);
+        if (process_vma_overlaps_locked(proc, seg_start, (usize)(seg_end - seg_start))) {
+            spin_unlock_irqrestore(&proc->lock, lflags);
+            kprintf("[ELF] segment overlaps existing VMA\n");
+            return false;
+        }
+        for (u64 va = seg_start; va < seg_end; va += PAGE_SIZE) {
+            if (vmm_virt_to_phys(proc->pml4_phys, va) != 0) {
+                spin_unlock_irqrestore(&proc->lock, lflags);
+                kprintf("[ELF] segment overlaps existing mapping\n");
+                return false;
+            }
+        }
     }
 
     for (u16 i = 0; i < eh->e_phnum; i++) {
@@ -129,16 +162,15 @@ bool elf_load_user(Process *proc, const u8 *data, usize size, u64 *out_entry) {
         if (!(ph->p_flags & PF_X)) flags |= PTE_NX;
 
         for (u64 va = seg_start; va < seg_end; va += PAGE_SIZE) {
-            u64 frame = vmm_virt_to_phys(proc->pml4_phys, va);
-            if (frame == 0) {
-                frame = pmm_alloc_zero();
-                if (!frame) return false;
-                if (!vmm_map_page(proc->pml4_phys, va, frame, flags)) {
-                    pmm_free_frame(frame);
-                    return false;
-                }
-            } else {
-                frame &= PTE_ADDR_MASK;
+            u64 frame = pmm_alloc_zero();
+            if (!frame) {
+                spin_unlock_irqrestore(&proc->lock, lflags);
+                return false;
+            }
+            if (!vmm_map_page(proc->pml4_phys, va, frame, flags)) {
+                pmm_free_frame(frame);
+                spin_unlock_irqrestore(&proc->lock, lflags);
+                return false;
             }
 
             /* Compute overlap between [va, va+PAGE_SIZE) and [p_vaddr, p_vaddr+p_filesz) */
@@ -153,6 +185,7 @@ bool elf_load_user(Process *proc, const u8 *data, usize size, u64 *out_entry) {
             }
         }
     }
+    spin_unlock_irqrestore(&proc->lock, lflags);
 
     *out_entry = eh->e_entry;
     return true;

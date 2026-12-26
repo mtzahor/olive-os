@@ -66,6 +66,11 @@ bool vmm_map_page(u64 pml4_phys, u64 va, u64 phys, u64 flags) {
     return true;
 }
 
+bool process_vma_overlaps_locked(Process *proc, u64 va, usize size) {
+    (void)proc; (void)va; (void)size;
+    return false;
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     Process proc;
     memset(&proc, 0, sizeof(proc));

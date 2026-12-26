@@ -105,6 +105,7 @@ i32 rpc_fs_list(char names[][24], u32 sizes[], i32 max_files) {
     i32 cnt = (i32)rep.v0;
     if (cnt > max_files) cnt = max_files;
     usize pos = 0;
+    i32 decoded = 0;
     for (i32 i = 0; i < cnt && pos + 28 <= rep.len; i++) {
         a_memcpy(names[i], g_shm->rpc_buf + pos, 24);
         names[i][23] = 0;
@@ -113,8 +114,9 @@ i32 rpc_fs_list(char names[][24], u32 sizes[], i32 max_files) {
         a_memcpy(&sz, g_shm->rpc_buf + pos, 4);
         sizes[i] = sz;
         pos += 4;
+        decoded++;
     }
-    return cnt;
+    return decoded;
 }
 
 i32 rpc_fs_list_ex(RamfsEntry *out, i32 max_entries) {

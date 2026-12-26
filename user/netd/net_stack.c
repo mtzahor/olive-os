@@ -379,10 +379,12 @@ static void net_process_frame(const u8 *frame, usize n) {
     }
 
     if (etype == 0x0800 && plen >= 20) {
+        if ((pl[0] >> 4) != 4) return;
         u8 ihl = (u8)((pl[0] & 0x0F) * 4);
         if (ihl < 20 || ihl > plen) return;
         u16 total = be16(pl + 2);
         if (total > plen) total = (u16)plen;
+        if (total < ihl) return;
         u8 proto = pl[9];
         u32 sip = be32(pl + 12);
         const u8 *l4 = pl + ihl;
@@ -587,15 +589,21 @@ bool net_dns_resolve(const char *host, u32 *out_ip) {
         put_be16(q + 4, 1);      /* QDCOUNT=1 */
         usize p = 12;
         const char *s = host;
-        while (*s && p + 64 < sizeof(q)) {
+        bool name_ok = true;
+        while (*s) {
             const char *dot = s;
             while (*dot && *dot != '.') dot++;
             usize ll = (usize)(dot - s);
-            if (ll == 0 || ll > 63) break;
+            if (ll == 0) {
+                if (*dot == '.' && dot[1] == 0) break; /* allow trailing root dot */
+                name_ok = false; break;
+            }
+            if (ll > 63 || p + 1 + ll + 5 > sizeof(q)) { name_ok = false; break; }
             q[p++] = (u8)ll;
             n_memcpy(q + p, s, ll); p += ll;
             s = *dot ? dot + 1 : dot;
         }
+        if (!name_ok || p == 12) continue;
         q[p++] = 0;
         put_be16(q + p, 1); p += 2; /* A */
         put_be16(q + p, 1); p += 2; /* IN */
@@ -710,11 +718,16 @@ i64 tcp_recv(TcpConn *c, u8 *out, usize max_len, u32 timeout_ms) {
         tcp_maybe_retransmit(c);
         net_poll_once(10);
     }
+    bool was_full = (c->rx_count >= sizeof(c->rx_buf) - 1460);
     usize n = 0;
     while (n < max_len && c->rx_count > 0) {
         out[n++] = c->rx_buf[c->rx_head];
         c->rx_head = (c->rx_head + 1) % sizeof(c->rx_buf);
         c->rx_count--;
+    }
+    tcp_ooo_drain(c);
+    if (was_full && c->open && c->rx_count < sizeof(c->rx_buf) - 1460) {
+        tcp_emit(c, 0x10 /* ACK window update */, NULL, 0);
     }
     return (i64)n;
 }

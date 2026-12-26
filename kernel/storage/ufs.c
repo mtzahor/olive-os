@@ -241,11 +241,14 @@ static bool ufs_scsi_cmd_locked(UfsCtrl *c, u8 lun, const u8 *cdb, usize cdb_len
     d->prdt_len = data_len > 0 ? 1U : 0U;
 
     if (data_len > 0) {
+        u32 prdt_bytes = ALIGN_UP(data_len, 4U);
+        if (prdt_bytes > PAGE_SIZE) return false;
+        if (prdt_bytes > data_len) memset(c->dma + data_len, 0, prdt_bytes - data_len);
         UfsPrd *prd = (UfsPrd *)(c->ucd + UFS_UCD_PRDT_OFF);
         prd->base_lo = (u32)(c->dma_phys & 0xFFFFFFFFULL);
         prd->base_hi = (u32)(c->dma_phys >> 32);
         prd->reserved = 0;
-        prd->size_m1 = data_len - 1U;
+        prd->size_m1 = prdt_bytes - 1U;
     }
 
     u8 ocs = 0xFF;

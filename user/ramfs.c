@@ -79,7 +79,11 @@ static void send_simple(u64 tag, const void *data, u32 len) {
     if (len > OLIVE_MSG_MAX_DATA) len = OLIVE_MSG_MAX_DATA;
     resp.data_len = len;
     if (len > 0) copy_bytes(resp.data, data, len);
-    sys_chan_send(INIT_CAP_RAMFS, &resp);
+    for (u32 tries = 0; tries < 200000U; tries++) {
+        i64 rc = sys_chan_send(INIT_CAP_RAMFS, &resp);
+        if (rc != OLIVE_ERR_FULL) break;
+        sys_yield();
+    }
 }
 
 static void handle_list(void) {
@@ -90,7 +94,7 @@ static void handle_list(void) {
         const char *hdr = "  ";
         while (*hdr && p < OLIVE_MSG_MAX_DATA) line[p++] = *hdr++;
         for (usize j = 0; g_files[i].name[j] && p < 34; j++) line[p++] = g_files[i].name[j];
-        while (p < 28 && p < OLIVE_MSG_MAX_DATA) line[p++] = ' ';
+        do { line[p++] = ' '; } while (p < 28 && p < OLIVE_MSG_MAX_DATA);
         u32 sz = g_files[i].size;
         char tmp[16];
         int t = 0;
@@ -122,8 +126,12 @@ static void handle_list_ex(void) {
 }
 
 static void handle_read(const OliveMsg *req) {
+    if (req->data_len == 0 || req->data_len >= RAMFS_MAX_NAME) {
+        send_simple(RAMFS_TAG_ERR, "bad name", 8);
+        return;
+    }
     char name[RAMFS_MAX_NAME];
-    usize nlen = req->data_len < RAMFS_MAX_NAME - 1 ? req->data_len : RAMFS_MAX_NAME - 1;
+    usize nlen = req->data_len;
     copy_bytes(name, req->data, nlen);
     name[nlen] = 0;
 
@@ -177,7 +185,10 @@ static void handle_write(const OliveMsg *req) {
             return;
         }
     }
-    if (clen > RAMFS_MAX_FILE_SZ) clen = RAMFS_MAX_FILE_SZ;
+    if (clen > RAMFS_MAX_FILE_SZ) {
+        send_simple(RAMFS_TAG_ERR, "file too large", 14);
+        return;
+    }
     if (clen > 0) copy_bytes(f->data, content, clen);
     f->size = clen;
     f->mtime_s = now_sec();
@@ -211,7 +222,10 @@ static void handle_append(const OliveMsg *req) {
         return;
     }
     u32 space = RAMFS_MAX_FILE_SZ - f->size;
-    if (clen > space) clen = space;
+    if (clen > space) {
+        send_simple(RAMFS_TAG_ERR, "file too large", 14);
+        return;
+    }
     if (clen > 0) {
         copy_bytes(f->data + f->size, content, clen);
         f->size += clen;
@@ -221,8 +235,12 @@ static void handle_append(const OliveMsg *req) {
 }
 
 static void handle_remove(const OliveMsg *req) {
+    if (req->data_len == 0 || req->data_len >= RAMFS_MAX_NAME) {
+        send_simple(RAMFS_TAG_ERR, "bad name", 8);
+        return;
+    }
     char name[RAMFS_MAX_NAME];
-    usize nlen = req->data_len < RAMFS_MAX_NAME - 1 ? req->data_len : RAMFS_MAX_NAME - 1;
+    usize nlen = req->data_len;
     copy_bytes(name, req->data, nlen);
     name[nlen] = 0;
 
@@ -231,17 +249,31 @@ static void handle_remove(const OliveMsg *req) {
         send_simple(RAMFS_TAG_ERR, "not found", 9);
         return;
     }
+    if (f->flags & RAMFS_FLAG_DIR) {
+        for (u32 i = 0; i < RAMFS_MAX_FILES; i++) {
+            if (!g_files[i].used || &g_files[i] == f) continue;
+            const char *en = g_files[i].name;
+            bool pref = true;
+            for (usize k = 0; k < nlen; k++) {
+                if (en[k] != name[k]) { pref = false; break; }
+            }
+            if (pref && en[nlen] == '/') {
+                send_simple(RAMFS_TAG_ERR, "not empty", 9);
+                return;
+            }
+        }
+    }
     zero_bytes(f, sizeof(*f));
     send_simple(RAMFS_TAG_DONE, NULL, 0);
 }
 
 static void handle_mkdir(const OliveMsg *req) {
-    if (req->data_len == 0) {
+    if (req->data_len == 0 || req->data_len >= RAMFS_MAX_NAME) {
         send_simple(RAMFS_TAG_ERR, "bad name", 8);
         return;
     }
     char name[RAMFS_MAX_NAME];
-    usize nlen = req->data_len < RAMFS_MAX_NAME - 1 ? req->data_len : RAMFS_MAX_NAME - 1;
+    usize nlen = req->data_len;
     copy_bytes(name, req->data, nlen);
     name[nlen] = 0;
 
@@ -265,7 +297,10 @@ static void handle_chmod(const OliveMsg *req) {
     }
     u16 mode = (u16)((u16)req->data[0] | ((u16)req->data[1] << 8));
     usize nlen = req->data_len - 2;
-    if (nlen >= RAMFS_MAX_NAME) nlen = RAMFS_MAX_NAME - 1;
+    if (nlen >= RAMFS_MAX_NAME) {
+        send_simple(RAMFS_TAG_ERR, "bad name", 8);
+        return;
+    }
     char name[RAMFS_MAX_NAME];
     copy_bytes(name, req->data + 2, nlen);
     name[nlen] = 0;
@@ -281,12 +316,12 @@ static void handle_chmod(const OliveMsg *req) {
 }
 
 static void handle_touch(const OliveMsg *req) {
-    if (req->data_len == 0) {
+    if (req->data_len == 0 || req->data_len >= RAMFS_MAX_NAME) {
         send_simple(RAMFS_TAG_ERR, "bad name", 8);
         return;
     }
     char name[RAMFS_MAX_NAME];
-    usize nlen = req->data_len < RAMFS_MAX_NAME - 1 ? req->data_len : RAMFS_MAX_NAME - 1;
+    usize nlen = req->data_len;
     copy_bytes(name, req->data, nlen);
     name[nlen] = 0;
 

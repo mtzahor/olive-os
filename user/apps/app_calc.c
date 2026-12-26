@@ -35,10 +35,10 @@ static double parse_disp(void) {
 }
 
 static void fmt_double(double v, char *buf, usize cap) {
-    if (v != v) { a_strcpy(buf, "Error", cap); return; }
+    if (v != v) { g_err = true; a_strcpy(buf, "Error", cap); return; }
     usize p = 0;
     if (v < 0.0) { a_append(buf, &p, cap, "-"); v = -v; }
-    if (v > 1e14) { a_strcpy(buf, "Overflow", cap); return; }
+    if (v > 1e14) { g_err = true; a_strcpy(buf, "Overflow", cap); return; }
     u64 ip = (u64)v;
     double rem = v - (double)ip;
     u64 fp = (u64)(rem * 1000000.0 + 0.5);
@@ -125,6 +125,9 @@ static void press_key(const char *lbl) {
         else a_strcpy(g_disp, lbl, sizeof(g_disp));
         g_new_entry = false;
     } else {
+        if (lbl[0] == '.') {
+            for (usize k = 0; g_disp[k]; k++) if (g_disp[k] == '.') return;
+        }
         usize n = u_strlen(g_disp);
         if (n + 1 < 16) {
             if (u_strcmp(g_disp, "0") == 0 && lbl[0] != '.') g_disp[0] = lbl[0];

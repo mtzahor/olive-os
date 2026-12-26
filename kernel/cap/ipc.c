@@ -44,6 +44,9 @@ static void waitq_remove(Thread **head, Thread *target) {
 
 /* ---- Channel ---- */
 static void channel_destroy(CapObject *obj) {
+    CapObject *to_unref[CHAN_QUEUE_CAP * OLIVE_MSG_MAX_CAPS];
+    u32 unref_cnt = 0;
+
     u64 flags = spin_lock_irqsave(&g_chan_lock);
     ChannelObj *c = (ChannelObj *)obj;
     if (c->peer) {
@@ -64,12 +67,19 @@ static void channel_destroy(CapObject *obj) {
     while (c->count > 0) {
         KernelMsg *m = &c->queue[c->head];
         for (u32 i = 0; i < m->cap_count; i++) {
-            cap_obj_unref(m->caps[i]);
+            if (m->caps[i] && unref_cnt < (CHAN_QUEUE_CAP * OLIVE_MSG_MAX_CAPS)) {
+                to_unref[unref_cnt++] = m->caps[i];
+                m->caps[i] = NULL;
+            }
         }
         c->head = (c->head + 1) % CHAN_QUEUE_CAP;
         c->count--;
     }
     spin_unlock_irqrestore(&g_chan_lock, flags);
+
+    for (u32 i = 0; i < unref_cnt; i++) {
+        cap_obj_unref(to_unref[i]);
+    }
     kfree(c);
 }
 
@@ -273,6 +283,7 @@ static void endpoint_destroy(CapObject *obj) {
         sched_wake(w);
     }
     ep->active_caller = NULL;
+    ep->active_server = NULL;
     spin_unlock_irqrestore(&ep->lock, flags);
     kfree(ep);
 }
@@ -288,7 +299,7 @@ EndpointObj *endpoint_create(void) {
 i64 endpoint_call(EndpointObj *ep, const OliveIpcMsg *req, OliveIpcMsg *resp) {
     u64 flags = spin_lock_irqsave(&ep->lock);
     Thread *cur = sched_current();
-    if (ep->closed || (cur && (cur->kill_pending || (cur->proc && cur->proc->killed)))) {
+    if (!cur || ep->closed || cur->kill_pending || (cur->proc && cur->proc->killed)) {
         spin_unlock_irqrestore(&ep->lock, flags);
         return OLIVE_ERR_CLOSED;
     }
@@ -296,14 +307,21 @@ i64 endpoint_call(EndpointObj *ep, const OliveIpcMsg *req, OliveIpcMsg *resp) {
     memset(&cur->ipc_resp, 0, sizeof(cur->ipc_resp));
     waitq_push(&ep->callers, cur);
 
-    Thread *srv = waitq_pop(&ep->servers);
-    if (srv) sched_wake(srv);
+    if (!ep->active_caller) {
+        Thread *srv = waitq_pop(&ep->servers);
+        if (srv) sched_wake(srv);
+    }
 
     sched_block_release(&ep->lock);
-    if (ep->closed || (cur && (cur->kill_pending || (cur->proc && cur->proc->killed)))) {
+    if (ep->closed || cur->kill_pending || (cur->proc && cur->proc->killed)) {
         spin_lock(&ep->lock);
         waitq_remove(&ep->callers, cur);
-        if (ep->active_caller == cur) ep->active_caller = NULL;
+        if (ep->active_caller == cur) {
+            ep->active_caller = NULL;
+            ep->active_server = NULL;
+            Thread *srv = waitq_pop(&ep->servers);
+            if (srv) sched_wake(srv);
+        }
         spin_unlock_irqrestore(&ep->lock, flags);
         return OLIVE_ERR_CLOSED;
     }
@@ -315,21 +333,24 @@ i64 endpoint_call(EndpointObj *ep, const OliveIpcMsg *req, OliveIpcMsg *resp) {
 i64 endpoint_recv(EndpointObj *ep, OliveIpcMsg *out) {
     for (;;) {
         u64 flags = spin_lock_irqsave(&ep->lock);
-        Thread *caller = waitq_pop(&ep->callers);
-        if (caller) {
-            ep->active_caller = caller;
-            *out = caller->ipc_req;
-            spin_unlock_irqrestore(&ep->lock, flags);
-            return OLIVE_OK;
-        }
         Thread *cur = sched_current();
-        if (ep->closed || (cur && (cur->kill_pending || (cur->proc && cur->proc->killed)))) {
+        if (!cur || ep->closed || cur->kill_pending || (cur->proc && cur->proc->killed)) {
             spin_unlock_irqrestore(&ep->lock, flags);
             return OLIVE_ERR_CLOSED;
         }
+        if (!ep->active_caller) {
+            Thread *caller = waitq_pop(&ep->callers);
+            if (caller) {
+                ep->active_caller = caller;
+                ep->active_server = cur;
+                *out = caller->ipc_req;
+                spin_unlock_irqrestore(&ep->lock, flags);
+                return OLIVE_OK;
+            }
+        }
         waitq_push(&ep->servers, cur);
         sched_block_release(&ep->lock);
-        if (ep->closed || (cur && (cur->kill_pending || (cur->proc && cur->proc->killed)))) {
+        if (ep->closed || cur->kill_pending || (cur->proc && cur->proc->killed)) {
             spin_lock(&ep->lock);
             waitq_remove(&ep->servers, cur);
             spin_unlock_irqrestore(&ep->lock, flags);
@@ -341,14 +362,24 @@ i64 endpoint_recv(EndpointObj *ep, OliveIpcMsg *out) {
 
 i64 endpoint_reply(EndpointObj *ep, const OliveIpcMsg *resp) {
     u64 flags = spin_lock_irqsave(&ep->lock);
+    Thread *cur = sched_current();
     Thread *caller = ep->active_caller;
     if (!caller) {
         spin_unlock_irqrestore(&ep->lock, flags);
         return OLIVE_ERR_EMPTY;
     }
+    if (ep->active_server && cur != ep->active_server) {
+        spin_unlock_irqrestore(&ep->lock, flags);
+        return OLIVE_ERR_ACCESS;
+    }
     ep->active_caller = NULL;
+    ep->active_server = NULL;
     caller->ipc_resp = *resp;
     sched_wake(caller);
+    if (ep->callers) {
+        Thread *srv = waitq_pop(&ep->servers);
+        if (srv) sched_wake(srv);
+    }
     spin_unlock_irqrestore(&ep->lock, flags);
     return OLIVE_OK;
 }

@@ -103,6 +103,13 @@ REQUIRED_MARKERS = [
     "sum(1..10)=55 fib(10)=55",
     "SUM(1..10)=55 FIB(10)=55",
     "arr=50",
+    "occ-fix=16,200,1,3,9",
+    "case-ok",
+    "shr=-4",
+    "suf=a",
+    "keep-mv",
+    "2 b",
+    "SED_OK",
     "Shutting down...",
 ]
 
@@ -111,7 +118,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ovmf", required=True)
     parser.add_argument("--image", required=True)
-    parser.add_argument("--timeout", type=float, default=55.0)
+    parser.add_argument("--timeout", type=float, default=75.0)
     args = parser.parse_args()
 
     cmd = [
@@ -194,7 +201,15 @@ def main() -> int:
         "/tmp/hello | grep fib | tr a-z A-Z",
         "printf 'int main(){int a[4];int *p=a;int i=0;while(i<4){p[i]=(i+1)*10;i++;}printf(\"arr=%%d\\\\n\",a[0]+a[3]);return 0;}\\n' > /tmp/arr.c",
         "cc -run /tmp/arr.c",
-        "rm -f /tmp/hello /tmp/arr.c",
+        "printf 'int main(){int a[4];int *p=a,*q=a;uint8_t u=200;p+=3;unsigned long x=10;x/=2;printf(\"occ-fix=%%d,%%d,%%d,%%d,%%d\\\\n\",(int)sizeof(a),(int)u,u>100,(int)(p-q),(int)x+4);return 0;}\\n' > /tmp/fix.c",
+        "cc -run /tmp/fix.c",
+        "case foo in foo|bar) echo case-ok ;; esac",
+        "echo shr=$((-8 >> 1))",
+        "x=a/b/c; echo suf=${x%%/*}",
+        "echo keep-mv > /tmp/mvf && mv /tmp/mvf /tmp/mvf && cat /tmp/mvf",
+        "printf '10 a\\n2 b\\n' | sort -n | head -n 1",
+        "printf 'hi\\nfoo\\n' | sed -n 's/foo/sed_ok/p' | tr a-z A-Z",
+        "rm -f /tmp/hello /tmp/arr.c /tmp/fix.c /tmp/mvf",
         "shutdown",
     ]
     cmd_idx = 0

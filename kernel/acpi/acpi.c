@@ -239,6 +239,7 @@ static void parse_madt(const SdtHeader *hdr) {
 
         switch (e->type) {
         case 0: { /* Processor Local APIC */
+            if (e->length < sizeof(MadtLapic)) break;
             const MadtLapic *la = (const MadtLapic *)e;
             bool usable = (la->flags & 1U) || (la->flags & 2U);
             if (usable && g_acpi.cpu_count < MAX_CPUS) {
@@ -251,6 +252,7 @@ static void parse_madt(const SdtHeader *hdr) {
             break;
         }
         case 1: { /* I/O APIC */
+            if (e->length < sizeof(MadtIoApic)) break;
             const MadtIoApic *io = (const MadtIoApic *)e;
             if (g_acpi.ioapic_count < MAX_IOAPICS) {
                 AcpiIoApic *d = &g_acpi.ioapics[g_acpi.ioapic_count++];
@@ -261,6 +263,7 @@ static void parse_madt(const SdtHeader *hdr) {
             break;
         }
         case 2: { /* Interrupt Source Override */
+            if (e->length < sizeof(MadtIso)) break;
             const MadtIso *iso = (const MadtIso *)e;
             if (g_acpi.iso_count < MAX_ISOS) {
                 AcpiIso *d = &g_acpi.isos[g_acpi.iso_count++];
@@ -272,11 +275,13 @@ static void parse_madt(const SdtHeader *hdr) {
             break;
         }
         case 5: { /* 64-bit Local APIC address override */
+            if (e->length < sizeof(MadtLapicOverride)) break;
             const MadtLapicOverride *ov = (const MadtLapicOverride *)e;
             g_acpi.lapic_phys = ov->lapic_addr;
             break;
         }
         case 9: { /* Processor Local x2APIC */
+            if (e->length < sizeof(MadtX2Apic)) break;
             const MadtX2Apic *xa = (const MadtX2Apic *)e;
             bool usable = (xa->flags & 1U) || (xa->flags & 2U);
             if (usable && g_acpi.cpu_count < MAX_CPUS) {
@@ -442,7 +447,7 @@ static void parse_fadt(const SdtHeader *hdr) {
         g_acpi.pm_tmr_ptr = (volatile u8 *)vmm_map_mmio(g_acpi.pm_tmr_addr, 4);
     }
 
-    if (hdr->length >= 196 && f->x_pm1a_cnt_blk.address != 0) {
+    if (hdr->length >= 184 && f->x_pm1a_cnt_blk.address != 0) {
         g_acpi.pm1a_cnt_addr = f->x_pm1a_cnt_blk.address;
         g_acpi.pm1a_cnt_mmio = (f->x_pm1a_cnt_blk.address_space_id == 0);
     } else if (f->pm1a_cnt_blk != 0) {
@@ -550,7 +555,9 @@ void acpi_init(u64 rsdp_phys) {
     copy_fixed_str(g_acpi.rsdp_oem_id, sizeof(g_acpi.rsdp_oem_id), rsdp->oem_id, 6);
     g_acpi.lapic_phys = 0xFEE00000ULL;
 
-    if (rsdp->revision >= 2 && rsdp->xsdt_addr != 0 && checksum_ok(rsdp, rsdp->length)) {
+    if (rsdp->revision >= 2 && rsdp->xsdt_addr != 0 &&
+        rsdp->length >= sizeof(Rsdp) && rsdp->length <= 4096 &&
+        checksum_ok(rsdp, rsdp->length)) {
         const SdtHeader *xsdt_tmp = (const SdtHeader *)acpi_map_table_ro(rsdp->xsdt_addr, sizeof(SdtHeader));
         if (xsdt_tmp && memcmp(xsdt_tmp->signature, "XSDT", 4) == 0 &&
             xsdt_tmp->length >= sizeof(SdtHeader) && xsdt_tmp->length <= 0x100000) {
@@ -778,6 +785,9 @@ i64 acpi_ec_read_byte(u8 reg, u8 *out_val) {
     bool ok = false;
     u8 val = 0;
     if (ec_wait_ibf_clear(g_acpi.ec_cmd_port)) {
+        for (int d = 0; d < 16 && (inb(g_acpi.ec_cmd_port) & 0x01U); d++) {
+            (void)inb(g_acpi.ec_data_port);
+        }
         outb(g_acpi.ec_cmd_port, 0x80U); /* RD_EC (read-only) */
         if (ec_wait_ibf_clear(g_acpi.ec_cmd_port)) {
             outb(g_acpi.ec_data_port, reg);
@@ -795,12 +805,19 @@ i64 acpi_ec_read_byte(u8 reg, u8 *out_val) {
 
 i64 acpi_enable_sci(void) {
     if (g_acpi.hw_reduced) return OLIVE_OK;
-    if (g_acpi.pm1a_cnt_addr == 0 || g_acpi.pm1a_cnt_mmio) return OLIVE_ERR_NOTFOUND;
-    if (inw((u16)g_acpi.pm1a_cnt_addr) & 1U) return OLIVE_OK;
+    if (g_acpi.pm1a_cnt_addr == 0) return OLIVE_ERR_NOTFOUND;
+    if (g_acpi.pm1a_cnt_mmio) {
+        if (!g_acpi.pm1a_mmio) return OLIVE_ERR_NOTFOUND;
+        if (*(volatile u16 *)g_acpi.pm1a_mmio & 1U) return OLIVE_OK;
+    } else if (inw((u16)g_acpi.pm1a_cnt_addr) & 1U) {
+        return OLIVE_OK;
+    }
     if (g_acpi.smi_cmd == 0 || g_acpi.acpi_enable == 0) return OLIVE_ERR_NOTFOUND;
     outb((u16)g_acpi.smi_cmd, g_acpi.acpi_enable);
     for (int i = 0; i < 300; i++) {
-        if (inw((u16)g_acpi.pm1a_cnt_addr) & 1U) return OLIVE_OK;
+        u16 val = g_acpi.pm1a_cnt_mmio ? *(volatile u16 *)g_acpi.pm1a_mmio
+                                       : inw((u16)g_acpi.pm1a_cnt_addr);
+        if (val & 1U) return OLIVE_OK;
         timer_busy_wait_us(1000);
     }
     return OLIVE_ERR_AGAIN;

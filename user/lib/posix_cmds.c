@@ -172,11 +172,13 @@ static i32 cmd_printf(int argc, char **argv, PshBuf *out, PshBuf *err) {
                     p++;
                 }
                 int width = 0;
-                while (psh_isdigit(*p) && width < 128) { width = width * 10 + (*p - '0'); p++; }
+                while (psh_isdigit(*p)) { if (width < 128) width = width * 10 + (*p - '0'); p++; }
+                if (width > 128) width = 128;
                 int prec = -1;
                 if (*p == '.') {
                     p++; prec = 0;
-                    while (psh_isdigit(*p) && prec < 128) { prec = prec * 10 + (*p - '0'); p++; }
+                    while (psh_isdigit(*p)) { if (prec < 128) prec = prec * 10 + (*p - '0'); p++; }
+                    if (prec > 128) prec = 128;
                 }
                 if (*p == 'l' || *p == 'z' || *p == 'h') p++;
                 char sp = *p ? *p++ : 0;
@@ -205,11 +207,18 @@ static i32 cmd_printf(int argc, char **argv, PshBuf *out, PshBuf *err) {
                     tmp[0] = '%'; tmp[1] = sp; tmp[2] = 0;
                 }
                 int tl = (int)psh_strlen(tmp);
-                if (!left && width > tl) {
-                    char pad = (zpad && sp != 's' && sp != 'c') ? '0' : ' ';
-                    for (int k = tl; k < width; k++) psh_buf_putc(out, pad);
+                bool neg_zpad = (!left && zpad && (sp == 'd' || sp == 'i') && tmp[0] == '-' && width > tl);
+                if (neg_zpad) {
+                    psh_buf_putc(out, '-');
+                    for (int k = tl; k < width; k++) psh_buf_putc(out, '0');
+                    psh_buf_puts(out, tmp + 1);
+                } else {
+                    if (!left && width > tl) {
+                        char pad = (zpad && sp != 's' && sp != 'c') ? '0' : ' ';
+                        for (int k = tl; k < width; k++) psh_buf_putc(out, pad);
+                    }
+                    psh_buf_puts(out, tmp);
                 }
-                psh_buf_puts(out, tmp);
                 if (left && width > tl) {
                     for (int k = tl; k < width; k++) psh_buf_putc(out, ' ');
                 }
@@ -289,30 +298,62 @@ static i32 cmd_unset(PosixShell *sh, int argc, char **argv) {
 }
 
 static i32 cmd_env(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshBuf *out, PshBuf *err) {
+    bool ignore_env = false;
     int i = 1;
-    while (i < argc && psh_strcmp(argv[i], "-i") == 0) i++;
+    while (i < argc && psh_strcmp(argv[i], "-i") == 0) { ignore_env = true; i++; }
     int start_cmd = i;
+    char names[8][PSH_VAR_NAME_MAX];
+    char vals[8][PSH_VAR_VAL_MAX];
+    char old_vals[8][PSH_VAR_VAL_MAX];
+    bool had_old[8];
+    int nkv = 0;
     while (start_cmd < argc) {
         const char *eq = argv[start_cmd];
         while (*eq && *eq != '=') eq++;
-        if (*eq != '=' || start_cmd == i) {
-            if (*eq != '=') break;
+        if (*eq != '=') break;
+        if (nkv < 8) {
+            usize nl = (usize)(eq - argv[start_cmd]);
+            if (nl >= PSH_VAR_NAME_MAX) nl = PSH_VAR_NAME_MAX - 1;
+            psh_memcpy(names[nkv], argv[start_cmd], nl);
+            names[nkv][nl] = 0;
+            psh_copy_lim(vals[nkv], eq + 1, PSH_VAR_VAL_MAX);
+            had_old[nkv] = psh_var_is_set(sh, names[nkv]);
+            psh_copy_lim(old_vals[nkv], psh_var_get(sh, names[nkv]), PSH_VAR_VAL_MAX);
+            nkv++;
         }
         start_cmd++;
     }
     if (start_cmd >= argc) {
-        psh_buf_puts(out, "PWD="); psh_buf_puts(out, sh->cwd); psh_buf_putc(out, '\n');
-        for (u32 k = 0; k < PSH_MAX_VARS; k++) {
-            if (sh->vars[k].used && (sh->vars[k].flags & PSH_VAR_EXPORT)) {
-                psh_buf_puts(out, sh->vars[k].name);
-                psh_buf_putc(out, '=');
-                psh_buf_puts(out, sh->vars[k].val);
-                psh_buf_putc(out, '\n');
+        if (!ignore_env) {
+            psh_buf_puts(out, "PWD="); psh_buf_puts(out, sh->cwd); psh_buf_putc(out, '\n');
+            for (u32 k = 0; k < PSH_MAX_VARS; k++) {
+                if (sh->vars[k].used && (sh->vars[k].flags & PSH_VAR_EXPORT)) {
+                    bool overridden = false;
+                    for (int j = 0; j < nkv; j++) if (psh_strcmp(sh->vars[k].name, names[j]) == 0) { overridden = true; break; }
+                    if (!overridden) {
+                        psh_buf_puts(out, sh->vars[k].name);
+                        psh_buf_putc(out, '=');
+                        psh_buf_puts(out, sh->vars[k].val);
+                        psh_buf_putc(out, '\n');
+                    }
+                }
             }
+        }
+        for (int j = 0; j < nkv; j++) {
+            psh_buf_puts(out, names[j]);
+            psh_buf_putc(out, '=');
+            psh_buf_puts(out, vals[j]);
+            psh_buf_putc(out, '\n');
         }
         return 0;
     }
-    return psh_exec_simple_argv(sh, argc - start_cmd, argv + start_cmd, in, out, err);
+    for (int j = 0; j < nkv; j++) psh_var_set(sh, names[j], vals[j], PSH_VAR_EXPORT);
+    i32 rc = psh_exec_simple_argv(sh, argc - start_cmd, argv + start_cmd, in, out, err);
+    for (int j = 0; j < nkv; j++) {
+        if (had_old[j]) psh_var_set(sh, names[j], old_vals[j], PSH_VAR_EXPORT);
+        else psh_var_unset(sh, names[j]);
+    }
+    return rc;
 }
 
 static i32 cmd_set(PosixShell *sh, int argc, char **argv, PshBuf *out) {
@@ -543,8 +584,20 @@ static i32 cmd_source_or_sh(PosixShell *sh, int argc, char **argv, const PshBuf 
     char saved_arg0[PSH_VAR_NAME_MAX];
     psh_copy_lim(saved_arg0, sh->arg0, sizeof(saved_arg0));
     psh_copy_lim(sh->arg0, argv[1], sizeof(sh->arg0));
+    static PshPosParams s_saved_pos;
+    bool restore_pos = false;
+    if (is_sh && argc >= 2) {
+        psh_memcpy(&s_saved_pos, &sh->pos, sizeof(sh->pos));
+        psh_memset(&sh->pos, 0, sizeof(sh->pos));
+        u32 max_pos = (u32)(sizeof(sh->pos.args) / sizeof(sh->pos.args[0]));
+        for (int pi = 2; pi < argc && sh->pos.count < max_pos; pi++) {
+            psh_copy_lim(sh->pos.args[sh->pos.count++], argv[pi], PSH_VAR_VAL_MAX);
+        }
+        restore_pos = true;
+    }
     i32 rc = psh_exec_script(sh, script, in, out, err);
-    if (sh->flow == PSH_FLOW_RETURN) sh->flow = PSH_FLOW_NONE;
+    if (sh->flow == PSH_FLOW_RETURN || (is_sh && sh->flow == PSH_FLOW_EXIT)) sh->flow = PSH_FLOW_NONE;
+    if (restore_pos) psh_memcpy(&sh->pos, &s_saved_pos, sizeof(sh->pos));
     psh_copy_lim(sh->arg0, saved_arg0, sizeof(sh->arg0));
     return rc;
 }
@@ -812,8 +865,17 @@ static i32 cmd_mv(PosixShell *sh, int argc, char **argv, PshBuf *err) {
     int i = 1;
     while (i < argc && argv[i][0] == '-' && argv[i][1] != 0) i++;
     if (i + 1 >= argc) { psh_buf_puts(err, "usage: mv <src> <dst>\n"); return 1; }
+    char src[PSH_MAX_PATH], dst[PSH_MAX_PATH];
+    psh_resolve_path(sh, argv[i], src, sizeof(src));
+    psh_resolve_path(sh, argv[i + 1], dst, sizeof(dst));
+    PshVfsEntry dst_st;
+    if (psh_vfs_stat(sh, dst, &dst_st) && dst_st.is_dir) {
+        char base[RAMFS_MAX_NAME]; psh_basename(src, base, sizeof(base));
+        if (psh_strlen(dst) > 1) psh_cat_lim(dst, "/", sizeof(dst));
+        psh_cat_lim(dst, base, sizeof(dst));
+    }
+    if (psh_strcmp(src, dst) == 0) return 0;
     if (cmd_cp(sh, argc, argv, err) != 0) return 1;
-    char src[PSH_MAX_PATH]; psh_resolve_path(sh, argv[i], src, sizeof(src));
     return psh_vfs_remove(sh, src, false, false, err) == 0 ? 0 : 1;
 }
 
@@ -1108,7 +1170,7 @@ static i32 cmd_wc(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshBu
 
 static i32 cmd_grep(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshBuf *out, PshBuf *err) {
     bool icase = false, invert = false, lnum = false, count_only = false;
-    bool list_only = false, quiet = false, fixed = false, word = false;
+    bool list_only = false, quiet = false, fixed = (psh_strcmp(argv[0], "fgrep") == 0), word = false;
     bool whole_line = false, only_match = false;
     const char *pat = NULL;
     int i = 1;
@@ -1225,27 +1287,43 @@ static i32 cmd_sed(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshB
         if (cmd == 'd' && in_addr) continue;
         if (cmd == 'p' && in_addr) { psh_buf_putn(out, ls, ll); if (nl) psh_buf_putc(out, '\n'); }
         if (cmd == 's' && in_addr) {
+            char sline[1024]; usize slp = 0;
             usize cur = 0; bool any = false;
+            bool anchored_start = (pat[0] == '^');
             while (cur <= ll) {
                 usize ms = 0, ml = 0;
-                if (!psh_regex_search(pat, ls + cur, ll - cur, icase, false, false, false, &ms, &ml)) {
-                    psh_buf_putn(out, ls + cur, ll - cur);
+                if ((anchored_start && cur > 0) ||
+                    !psh_regex_search(pat, ls + cur, ll - cur, icase, false, false, false, &ms, &ml)) {
+                    for (usize k = cur; k < ll && slp + 1 < sizeof(sline); k++) sline[slp++] = ls[k];
                     break;
                 }
                 any = true;
-                psh_buf_putn(out, ls + cur, ms);
+                for (usize k = 0; k < ms && slp + 1 < sizeof(sline); k++) sline[slp++] = ls[cur + k];
                 for (const char *r = rep; *r; r++) {
-                    if (*r == '&') psh_buf_putn(out, ls + cur + ms, ml);
-                    else psh_buf_putc(out, *r);
+                    if (*r == '&') {
+                        for (usize k = 0; k < ml && slp + 1 < sizeof(sline); k++) sline[slp++] = ls[cur + ms + k];
+                    } else if (slp + 1 < sizeof(sline)) {
+                        sline[slp++] = *r;
+                    }
                 }
                 cur += ms + ml;
                 if (ml == 0) {
-                    if (cur < ll) psh_buf_putc(out, ls[cur++]);
+                    if (cur < ll) { if (slp + 1 < sizeof(sline)) sline[slp++] = ls[cur]; cur++; }
                     else break;
                 }
-                if (!global) { psh_buf_putn(out, ls + cur, ll - cur); break; }
+                if (!global) {
+                    for (usize k = cur; k < ll && slp + 1 < sizeof(sline); k++) sline[slp++] = ls[k];
+                    break;
+                }
             }
-            if (!suppress || (print_sub && any)) { if (nl) psh_buf_putc(out, '\n'); }
+            if (!suppress || (print_sub && any)) {
+                psh_buf_putn(out, sline, slp);
+                if (nl) psh_buf_putc(out, '\n');
+            }
+            if (!suppress && print_sub && any) {
+                psh_buf_putn(out, sline, slp);
+                if (nl) psh_buf_putc(out, '\n');
+            }
             continue;
         }
         if (!suppress) { psh_buf_putn(out, ls, ll); if (nl) psh_buf_putc(out, '\n'); }
@@ -1269,6 +1347,7 @@ static i32 cmd_cut(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshB
             cstart = 0;
             while (psh_isdigit(*cs)) { cstart = cstart * 10 + (*cs - '0'); cs++; }
             if (*cs == '-') {
+                if (cstart == 0) cstart = 1;
                 cs++;
                 cend = 0;
                 while (psh_isdigit(*cs)) { cend = cend * 10 + (*cs - '0'); cs++; }
@@ -1361,7 +1440,15 @@ static i32 cmd_tr(int argc, char **argv, const PshBuf *in, PshBuf *out, PshBuf *
         if (!del && idx >= 0 && n2 > 0) {
             c = s2[(usize)idx < n2 ? (usize)idx : n2 - 1];
         }
-        if (sq && have_prev && c == prev && idx >= 0) continue;
+        bool should_sq = false;
+        if (sq && have_prev && c == prev) {
+            if (n2 > 0) {
+                for (usize k = 0; k < n2; k++) if (s2[k] == c) { should_sq = true; break; }
+            } else {
+                should_sq = (idx >= 0);
+            }
+        }
+        if (should_sq) continue;
         psh_buf_putc(out, c);
         prev = c; have_prev = true;
     }
@@ -1396,12 +1483,27 @@ static i32 cmd_sort(PosixShell *sh, int argc, char **argv, const PshBuf *in, Psh
             const char *sb = sh->sort_arena.data + offs[b];
             i32 c = 0;
             if (num) {
-                char ta[32], tb[32];
-                usize la = lens[a] < 31 ? lens[a] : 31, lb = lens[b] < 31 ? lens[b] : 31;
-                psh_memcpy(ta, sa, la); ta[la] = 0;
-                psh_memcpy(tb, sb, lb); tb[lb] = 0;
-                i64 va = 0, vb = 0; psh_parse_i64(ta, &va); psh_parse_i64(tb, &vb);
+                i64 va = 0, vb = 0;
+                {
+                    usize k = 0; bool neg = false;
+                    while (k < lens[a] && psh_isspace(sa[k])) k++;
+                    if (k < lens[a] && (sa[k] == '-' || sa[k] == '+')) { neg = (sa[k] == '-'); k++; }
+                    while (k < lens[a] && psh_isdigit(sa[k])) { va = va * 10 + (sa[k] - '0'); k++; }
+                    if (neg) va = -va;
+                }
+                {
+                    usize k = 0; bool neg = false;
+                    while (k < lens[b] && psh_isspace(sb[k])) k++;
+                    if (k < lens[b] && (sb[k] == '-' || sb[k] == '+')) { neg = (sb[k] == '-'); k++; }
+                    while (k < lens[b] && psh_isdigit(sb[k])) { vb = vb * 10 + (sb[k] - '0'); k++; }
+                    if (neg) vb = -vb;
+                }
                 c = (va > vb) ? 1 : (va < vb ? -1 : 0);
+                if (c == 0) {
+                    usize ml = lens[a] < lens[b] ? lens[a] : lens[b];
+                    c = icase ? psh_strncasecmp(sa, sb, ml) : psh_strncmp(sa, sb, ml);
+                    if (c == 0) c = (lens[a] > lens[b]) ? 1 : (lens[a] < lens[b] ? -1 : 0);
+                }
             } else {
                 usize ml = lens[a] < lens[b] ? lens[a] : lens[b];
                 c = icase ? psh_strncasecmp(sa, sb, ml) : psh_strncmp(sa, sb, ml);
@@ -1465,10 +1567,12 @@ static i32 cmd_tee(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshB
     bool append = false;
     int i = 1;
     while (i < argc && psh_strcmp(argv[i], "-a") == 0) { append = true; i++; }
-    if (in) psh_buf_copy(out, in);
+    const char *src_d = in ? in->data : "";
+    usize src_l = in ? in->len : 0;
+    if (in) psh_buf_putn(out, src_d, src_l);
     for (; i < argc; i++) {
         char abs_p[PSH_MAX_PATH]; psh_resolve_path(sh, argv[i], abs_p, sizeof(abs_p));
-        (void)psh_vfs_write(sh, abs_p, out->data, out->len, append, err);
+        (void)psh_vfs_write(sh, abs_p, src_d, src_l, append, err);
     }
     return 0;
 }
@@ -1694,11 +1798,18 @@ static i32 cmd_awk(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshB
         do_sum = true;
         const char *d = p;
         while (*d && *d != '$') d++;
-        if (*d == '$') sum_col = psh_isdigit(d[1]) ? (d[1] - '0') : 1;
+        if (*d == '$') {
+            d++; sum_col = 0;
+            while (psh_isdigit(*d)) { sum_col = sum_col * 10 + (*d - '0'); d++; }
+            if (sum_col == 0) sum_col = 1;
+        }
         has_end_print = true;
     } else if (psh_strncmp(p, "{print $", 8) == 0 || psh_strncmp(p, "{ print $", 9) == 0) {
         const char *d = p; while (*d && *d != '$') d++;
-        if (*d == '$') print_col = psh_isdigit(d[1]) ? (d[1] - '0') : 0;
+        if (*d == '$') {
+            d++; print_col = 0;
+            while (psh_isdigit(*d)) { print_col = print_col * 10 + (*d - '0'); d++; }
+        }
     } else if (psh_strncmp(p, "{print NR", 9) == 0) {
         print_col = -2;
     } else if (psh_strncmp(p, "{print NF", 9) == 0) {
@@ -1714,20 +1825,24 @@ static i32 cmd_awk(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshB
         /* Split fields */
         const char *fp[16]; usize fl[16]; int nf = 0;
         usize k = 0;
-        while (k < ll && nf < 16) {
-            if (fs == 0) {
+        if (fs == 0) {
+            while (k < ll && nf < 16) {
                 while (k < ll && psh_isspace(ls[k])) k++;
                 if (k >= ll) break;
                 fp[nf] = ls + k;
                 while (k < ll && !psh_isspace(ls[k])) k++;
                 fl[nf] = (usize)((ls + k) - fp[nf]);
                 nf++;
-            } else {
+            }
+        } else if (ll > 0) {
+            for (;;) {
+                if (nf >= 16) break;
                 fp[nf] = ls + k;
                 while (k < ll && ls[k] != fs) k++;
                 fl[nf] = (usize)((ls + k) - fp[nf]);
                 nf++;
                 if (k < ll && ls[k] == fs) k++;
+                else break;
             }
         }
         if (do_sum) {
@@ -1743,8 +1858,9 @@ static i32 cmd_awk(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshB
             psh_buf_put_u64(out, nr); psh_buf_putc(out, '\n');
         } else if (print_col == -3) {
             psh_buf_put_u64(out, (u64)nf); psh_buf_putc(out, '\n');
-        } else if (print_col >= 1 && print_col <= nf) {
-            psh_buf_putn(out, fp[print_col - 1], fl[print_col - 1]); psh_buf_putc(out, '\n');
+        } else if (print_col >= 1) {
+            if (print_col <= nf) psh_buf_putn(out, fp[print_col - 1], fl[print_col - 1]);
+            psh_buf_putc(out, '\n');
         }
     }
     if (has_end_print) {

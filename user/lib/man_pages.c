@@ -1009,7 +1009,7 @@ void man_render_roff(const char *src, usize len, PshBuf *out) {
         usize llen = le - ls;
         if (llen > 0 && line[llen - 1] == '\r') llen--;
 
-        if (llen >= 2 && line[0] == '.' && line[1] == '\\' && line[2] == '"') continue;
+        if (llen >= 3 && line[0] == '.' && line[1] == '\\' && line[2] == '"') continue;
         if (llen >= 1 && line[0] == '.') {
             const char *p = line + 1;
             const char *end = line + llen;

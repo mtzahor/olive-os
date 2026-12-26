@@ -273,6 +273,10 @@ typedef struct {
     u32  surf_vmo;
     u64  surf_va;
     usize surf_bytes;
+    u32  surf_stride;
+    u32  surf_max_h;
+    u32  cur_w;
+    u32  cur_h;
     OliveAppShm *shm;
     u32 *pixels;
     u32  want_tick_ms;
@@ -474,6 +478,10 @@ bool host_spawn(AppId id, i32 cw, i32 ch, const char *open_arg) {
     a->surf_vmo = (u32)svmo;
     a->surf_va = sva;
     a->surf_bytes = surf_bytes;
+    a->surf_stride = stride;
+    a->surf_max_h = max_h;
+    a->cur_w = (u32)cw;
+    a->cur_h = (u32)ch;
     a->shm = shm;
     a->pixels = (u32 *)(sva + OLIVE_SHM_PIXEL_OFF);
     a->want_tick_ms = 0;
@@ -532,9 +540,9 @@ const u32 *host_get_pixels(AppId id, u32 *out_w, u32 *out_h, u32 *out_stride) {
     if (id >= APP_COUNT || !g_apps[id].running || !g_apps[id].shm || !g_apps[id].has_committed) {
         return NULL;
     }
-    if (out_w) *out_w = g_apps[id].shm->width;
-    if (out_h) *out_h = g_apps[id].shm->height;
-    if (out_stride) *out_stride = g_apps[id].shm->stride;
+    if (out_w) *out_w = g_apps[id].cur_w;
+    if (out_h) *out_h = g_apps[id].cur_h;
+    if (out_stride) *out_stride = g_apps[id].surf_stride;
     return g_apps[id].pixels;
 }
 
@@ -562,8 +570,10 @@ void host_send_resize(AppId id, i32 cw, i32 ch) {
     if (id >= APP_COUNT || !g_apps[id].running || !g_apps[id].shm) return;
     if (cw < 100) cw = 100;
     if (ch < 60) ch = 60;
-    if ((u32)cw > g_apps[id].shm->stride) cw = (i32)g_apps[id].shm->stride;
-    if ((u32)ch > g_apps[id].shm->fb_height) ch = (i32)g_apps[id].shm->fb_height;
+    if ((u32)cw > g_apps[id].surf_stride) cw = (i32)g_apps[id].surf_stride;
+    if ((u32)ch > g_apps[id].surf_max_h) ch = (i32)g_apps[id].surf_max_h;
+    g_apps[id].cur_w = (u32)cw;
+    g_apps[id].cur_h = (u32)ch;
     g_apps[id].shm->width = (u32)cw;
     g_apps[id].shm->height = (u32)ch;
     WmInitPayload p = { .w = (u32)cw, .h = (u32)ch, .theme_id = (u32)g_theme_id, .cur_wp = (u32)wm_get_wallpaper() };
@@ -620,16 +630,18 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
             if (cnt < 0) { rep.status = (i32)cnt; break; }
             /* Pack into shm->rpc_buf as NUL-separated records? Better: simple struct array */
             usize pos = 0;
+            u32 packed = 0;
             for (i64 i = 0; i < cnt && pos + 28 < OLIVE_RPC_BUF_SZ; i++) {
                 g_memcpy(a->shm->rpc_buf + pos, names[i], 24);
                 pos += 24;
                 u32 sz = sizes[i];
                 g_memcpy(a->shm->rpc_buf + pos, &sz, 4);
                 pos += 4;
+                packed++;
             }
             a->shm->rpc_len = (u32)pos;
             rep.status = OLIVE_OK;
-            rep.v0 = (u32)cnt;
+            rep.v0 = packed;
             rep.len = (u32)pos;
         }
         break;
@@ -872,6 +884,9 @@ void host_poll_all(u64 now_ns) {
                 OliveProcStatus pst;
                 g_memset(&pst, 0, sizeof(pst));
                 sys_proc_status(a->proc_cap, &pst);
+                if (pst.alive) {
+                    sys_proc_kill(a->proc_cap, -1);
+                }
                 i64 code = sys_thread_join(a->thr_cap);
                 sys_proc_status(a->proc_cap, &pst);
                 if (pst.exit_code == 0) pst.exit_code = code;
@@ -886,6 +901,7 @@ void host_poll_all(u64 now_ns) {
                 break;
             }
 
+            u32 consumed_caps = 0;
             switch (msg.tag) {
             case APP_MSG_COMMIT:
                 if (msg.data_len >= sizeof(AppCommitPayload)) {
@@ -927,10 +943,20 @@ void host_poll_all(u64 now_ns) {
                 }
                 break;
             case APP_MSG_RPC_REQ:
+                if (msg.data_len >= sizeof(AppRpcReqPayload)) {
+                    AppRpcReqPayload rq;
+                    g_memcpy(&rq, msg.data, sizeof(rq));
+                    if (rq.op == RPC_NET_FETCH && msg.cap_count >= 1 && msg.caps[0]) {
+                        consumed_caps = 1;
+                    }
+                }
                 handle_rpc_req((AppId)i, a, &msg);
                 break;
             default:
                 break;
+            }
+            for (u32 ci = consumed_caps; ci < msg.cap_count && ci < OLIVE_MSG_MAX_CAPS; ci++) {
+                if (msg.caps[ci]) sys_cap_close(msg.caps[ci]);
             }
         }
 

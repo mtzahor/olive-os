@@ -161,15 +161,22 @@ int main(void) {
         i64 rc = sys_chan_recv(INIT_CAP_NETD, &req);
         if (rc != OLIVE_OK) break;
 
+        u32 consumed = 0;
         switch (req.tag) {
         case NET_OP_STATUS: handle_status(); break;
         case NET_OP_PING:   handle_ping(&req); break;
         case NET_OP_DNS:    handle_dns(&req); break;
-        case NET_OP_FETCH:  handle_fetch(&req); break;
+        case NET_OP_FETCH:
+            if (req.cap_count >= 1 && req.caps[0] != 0) consumed = 1;
+            handle_fetch(&req);
+            break;
         case NET_OP_DHCP:   handle_dhcp(); break;
         default:
             send_resp(NET_TAG_ERR, "unknown op", 10);
             break;
+        }
+        for (u32 ci = consumed; ci < req.cap_count && ci < OLIVE_MSG_MAX_CAPS; ci++) {
+            if (req.caps[ci]) sys_cap_close(req.caps[ci]);
         }
     }
     return 0;

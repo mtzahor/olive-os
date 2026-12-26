@@ -77,6 +77,8 @@ static void vi_undo_push(ViEditor *ed, u8 op, i32 row, const char *text) {
             psh_memcpy(&ed->undo[i - 1], &ed->undo[i], sizeof(ViUndoRec));
         }
         ed->undo_cnt = VI_UNDO_MAX - 1;
+        if (ed->saved_undo_cnt > 0) ed->saved_undo_cnt--;
+        else ed->saved_undo_cnt = -1;
     }
     ViUndoRec *r = &ed->undo[ed->undo_cnt++];
     r->group_id = ed->undo_group;
@@ -84,6 +86,7 @@ static void vi_undo_push(ViEditor *ed, u8 op, i32 row, const char *text) {
     r->row = row;
     r->cur_row = ed->cur_row;
     r->cur_col = ed->cur_col;
+    r->was_last_line = (op == VI_UNDO_DELETE_LINE && ed->line_count <= 1);
     psh_copy_lim(r->text, text ? text : "", sizeof(r->text));
 }
 
@@ -128,7 +131,7 @@ static void vi_do_undo(ViEditor *ed) {
         } else if (r->op == VI_UNDO_INSERT_LINE) {
             vi_delete_line_raw(ed, r->row);
         } else if (r->op == VI_UNDO_DELETE_LINE) {
-            if (ed->line_count == 1 && ed->lines[0][0] == 0 && r->row == 0) {
+            if (r->was_last_line && ed->line_count == 1 && r->row == 0) {
                 psh_copy_lim(ed->lines[0], r->text, VI_MAX_LINE_LEN);
             } else {
                 (void)vi_insert_line_raw(ed, r->row, r->text);
@@ -138,7 +141,7 @@ static void vi_do_undo(ViEditor *ed) {
         ed->cur_col = r->cur_col;
         steps++;
     }
-    ed->dirty = (ed->undo_cnt > 0);
+    ed->dirty = (ed->undo_cnt != ed->saved_undo_cnt);
     vi_clamp_cursor(ed);
     vi_set_status_fmt(ed, "Undid ", steps, steps == 1 ? " change" : " changes", false);
 }
@@ -177,6 +180,7 @@ bool vi_open(ViEditor *ed, const char *path) {
     ed->top_row = 0;
     ed->dirty = false;
     ed->undo_cnt = 0;
+    ed->saved_undo_cnt = 0;
 
     if (!path || !path[0]) {
         ed->filepath[0] = 0;
@@ -253,17 +257,22 @@ bool vi_save(ViEditor *ed, const char *path_opt) {
         psh_buf_puts(out, ed->lines[i]);
         psh_buf_putc(out, '\n');
     }
+    if (out->trunc) {
+        vi_set_status(ed, "E512: File exceeds 8 KiB RAMFS limit", true);
+        return false;
+    }
 
-    PshBuf err_b;
-    psh_buf_reset(&err_b);
-    i64 rc = psh_vfs_write(ed->sh, target, out->data, out->len, false, &err_b);
+    PshBuf *err_b = &ed->sh->cmd_tmp_b;
+    psh_buf_reset(err_b);
+    i64 rc = psh_vfs_write(ed->sh, target, out->data, out->len, false, err_b);
     if (rc < 0) {
-        vi_set_status(ed, err_b.len > 0 ? err_b.data : "E212: Cannot write file", true);
+        vi_set_status(ed, err_b->len > 0 ? err_b->data : "E212: Cannot write file", true);
         return false;
     }
 
     psh_copy_lim(ed->filepath, target, sizeof(ed->filepath));
     ed->dirty = false;
+    ed->saved_undo_cnt = ed->undo_cnt;
     ed->readonly = false;
     char msg[128];
     msg[0] = '"'; msg[1] = 0;
@@ -450,24 +459,43 @@ static bool vi_search_next(ViEditor *ed, bool reverse) {
     }
     bool back = reverse ? !ed->search_back : ed->search_back;
     i32 dir = back ? -1 : 1;
-    for (i32 step = 0; step < ed->line_count; step++) {
+    for (i32 step = 0; step <= ed->line_count; step++) {
         i32 r = (ed->cur_row + dir * step + ed->line_count * 2) % ed->line_count;
         const char *line = ed->lines[r];
         usize len = psh_strlen(line);
-        usize start = 0;
-        if (step == 0 && dir > 0) {
-            start = (usize)(ed->cur_col + 1);
+        if (dir > 0) {
+            usize start = (step == 0) ? (usize)(ed->cur_col + 1) : 0;
             if (start >= len) continue;
-        }
-        usize ms = 0, ml = 0;
-        if (psh_regex_search(ed->search_pat, line + start, len - start,
-                             ed->ignorecase, false, false, false, &ms, &ml)) {
-            if (step == 0 && dir < 0 && (i32)(start + ms) >= ed->cur_col) continue;
-            ed->cur_row = r;
-            ed->cur_col = (i32)(start + ms);
-            vi_set_status(ed, back ? "?" : "/", false);
-            psh_cat_lim(ed->status_msg, ed->search_pat, sizeof(ed->status_msg));
-            return true;
+            usize ms = 0, ml = 0;
+            if (psh_regex_search(ed->search_pat, line + start, len - start,
+                                 ed->ignorecase, false, false, false, &ms, &ml)) {
+                i32 col = (i32)(start + ms);
+                if (step == ed->line_count && col > ed->cur_col) continue;
+                ed->cur_row = r;
+                ed->cur_col = col;
+                vi_set_status(ed, "/", false);
+                psh_cat_lim(ed->status_msg, ed->search_pat, sizeof(ed->status_msg));
+                return true;
+            }
+        } else {
+            i32 limit = (step == 0) ? ed->cur_col : (i32)len;
+            usize pos = 0, ms = 0, ml = 0;
+            i32 best = -1;
+            while (pos < len) {
+                if (!psh_regex_search(ed->search_pat, line + pos, len - pos,
+                                      ed->ignorecase, false, false, false, &ms, &ml)) break;
+                i32 col = (i32)(pos + ms);
+                if (col < limit) best = col;
+                else break;
+                pos += ms + (ml > 0 ? ml : 1);
+            }
+            if (best >= 0) {
+                ed->cur_row = r;
+                ed->cur_col = best;
+                vi_set_status(ed, "?", false);
+                psh_cat_lim(ed->status_msg, ed->search_pat, sizeof(ed->status_msg));
+                return true;
+            }
         }
     }
     vi_set_status(ed, "Pattern not found", true);
@@ -661,12 +689,17 @@ bool vi_exec_ex(ViEditor *ed, const char *raw) {
 
     while (*p == ' ' || *p == '\t') p++;
 
-    /* Split verb and argument */
+    /* Split verb and argument (allow non-alpha delimiters after :s, e.g. :s#a#b#) */
     char verb[32]; usize vp = 0;
-    while (*p && !psh_isspace(*p) && *p != '/' && vp + 1 < sizeof(verb)) verb[vp++] = *p++;
+    while (*p && !psh_isspace(*p) && vp + 1 < sizeof(verb)) {
+        if (vp == 1 && verb[0] == 's' && !psh_isalnum(*p) && *p != '!') break;
+        if (*p == '/') break;
+        verb[vp++] = *p++;
+    }
     verb[vp] = 0;
     while (*p == ' ' || *p == '\t') p++;
     const char *arg = p;
+    if (r0 >= 0 && r1 >= 0 && r0 > r1) { i32 t = r0; r0 = r1; r1 = t; }
 
     if (psh_strcmp(verb, "q") == 0) {
         if (ed->dirty) { vi_set_status(ed, "E37: No write since last change (use :q! to override)", true); return false; }
@@ -784,7 +817,12 @@ bool vi_exec_ex(ViEditor *ed, const char *raw) {
 
 /* ==================== Keyboard State Machine ==================== */
 
-static void handle_insert_key(ViEditor *ed, u32 key) {
+static void handle_insert_key(ViEditor *ed, u32 key, u32 mods) {
+    if ((mods & OLIVE_MOD_CTRL) && (key == 'c' || key == 'C' || key == '[')) {
+        key = OLIVE_KEY_ESC;
+    } else if (mods & OLIVE_MOD_CTRL) {
+        return;
+    }
     if (key == OLIVE_KEY_ESC) {
         ed->mode = VI_MODE_NORMAL;
         if (ed->cur_col > 0) ed->cur_col--;
@@ -800,6 +838,7 @@ static void handle_insert_key(ViEditor *ed, u32 key) {
 
     if (key == '\n' || key == '\r') {
         if (ed->line_count >= VI_MAX_LINES) return;
+        vi_undo_push(ed, VI_UNDO_EDIT_LINE, ed->cur_row, ed->lines[ed->cur_row]);
         char indent[32]; usize ip = 0;
         if (ed->autoindent) {
             while (ed->lines[ed->cur_row][ip] == ' ' && ip + 1 < sizeof(indent)) {
@@ -825,6 +864,8 @@ static void handle_insert_key(ViEditor *ed, u32 key) {
             vi_del_char_at(ed, ed->cur_row, ed->cur_col - 1);
             ed->cur_col--;
         } else if (ed->cur_row > 0) {
+            vi_undo_push(ed, VI_UNDO_EDIT_LINE, ed->cur_row - 1, ed->lines[ed->cur_row - 1]);
+            vi_undo_push(ed, VI_UNDO_DELETE_LINE, ed->cur_row, ed->lines[ed->cur_row]);
             i32 prev_len = vi_line_len(ed, ed->cur_row - 1);
             psh_cat_lim(ed->lines[ed->cur_row - 1], ed->lines[ed->cur_row], VI_MAX_LINE_LEN);
             vi_delete_line_raw(ed, ed->cur_row);
@@ -854,7 +895,12 @@ static void handle_insert_key(ViEditor *ed, u32 key) {
     }
 }
 
-static void handle_cmd_key(ViEditor *ed, u32 key) {
+static void handle_cmd_key(ViEditor *ed, u32 key, u32 mods) {
+    if ((mods & OLIVE_MOD_CTRL) && (key == 'c' || key == 'C' || key == '[')) {
+        key = OLIVE_KEY_ESC;
+    } else if (mods & OLIVE_MOD_CTRL) {
+        return;
+    }
     if (key == OLIVE_KEY_ESC) {
         ed->mode = VI_MODE_NORMAL;
         ed->cmd_len = 0;
@@ -887,15 +933,70 @@ static void handle_cmd_key(ViEditor *ed, u32 key) {
 }
 
 static void handle_visual_op(ViEditor *ed, char op) {
-    i32 r0 = ed->vis_anchor_row, r1 = ed->cur_row;
-    if (r0 > r1) { i32 t = r0; r0 = r1; r1 = t; }
+    i32 r0 = ed->vis_anchor_row, c0 = ed->vis_anchor_col;
+    i32 r1 = ed->cur_row, c1 = ed->cur_col;
+    if (r0 > r1 || (r0 == r1 && c0 > c1)) {
+        i32 tr = r0; r0 = r1; r1 = tr;
+        i32 tc = c0; c0 = c1; c1 = tc;
+    }
+    if (ed->mode == VI_MODE_VISUAL && (op == 'y' || op == 'd' || op == 'c')) {
+        if (op == 'y') {
+            ed->yank_count = 0;
+            ed->yank_linewise = false;
+            for (i32 r = r0; r <= r1 && ed->yank_count < VI_YANK_MAX; r++) {
+                i32 len = vi_line_len(ed, r);
+                i32 s = (r == r0) ? c0 : 0;
+                i32 e = (r == r1) ? (c1 + 1) : len;
+                if (s < 0) s = 0;
+                if (s > len) s = len;
+                if (e > len) e = len;
+                if (e < s) e = s;
+                usize n = (usize)(e - s);
+                if (n >= VI_MAX_LINE_LEN) n = VI_MAX_LINE_LEN - 1;
+                psh_memcpy(ed->yank_lines[ed->yank_count], ed->lines[r] + s, n);
+                ed->yank_lines[ed->yank_count][n] = 0;
+                ed->yank_count++;
+            }
+            vi_set_status(ed, "Selection yanked", false);
+        } else if (vi_check_writable(ed)) {
+            vi_undo_new_group(ed);
+            if (r0 == r1) {
+                vi_undo_push(ed, VI_UNDO_EDIT_LINE, r0, ed->lines[r0]);
+                i32 len = vi_line_len(ed, r0);
+                i32 s = c0 < 0 ? 0 : (c0 > len ? len : c0);
+                i32 e = (c1 + 1) > len ? len : (c1 + 1);
+                if (e < s) e = s;
+                for (i32 k = s; k < e; k++) vi_del_char_at(ed, r0, s);
+                ed->cur_row = r0; ed->cur_col = s;
+            } else {
+                vi_undo_push(ed, VI_UNDO_EDIT_LINE, r0, ed->lines[r0]);
+                for (i32 r = r0 + 1; r <= r1; r++) vi_undo_push(ed, VI_UNDO_DELETE_LINE, r0 + 1, ed->lines[r]);
+                i32 l0 = vi_line_len(ed, r0);
+                i32 s0 = c0 < 0 ? 0 : (c0 > l0 ? l0 : c0);
+                i32 lr = vi_line_len(ed, r1);
+                i32 e1 = (c1 + 1) > lr ? lr : (c1 + 1);
+                ed->lines[r0][s0] = 0;
+                if (e1 < lr) psh_cat_lim(ed->lines[r0], ed->lines[r1] + e1, VI_MAX_LINE_LEN);
+                for (i32 r = r0 + 1; r <= r1; r++) vi_delete_line_raw(ed, r0 + 1);
+                ed->cur_row = r0; ed->cur_col = s0;
+            }
+            ed->dirty = true;
+            if (op == 'c') { ed->mode = VI_MODE_INSERT; vi_clamp_cursor(ed); return; }
+        }
+        ed->mode = VI_MODE_NORMAL;
+        vi_clamp_cursor(ed);
+        return;
+    }
     if (op == 'y') {
         vi_yank_range(ed, r0, r1, true);
         vi_set_status_fmt(ed, "", r1 - r0 + 1, " lines yanked", false);
     } else if (op == 'd' || op == 'c') {
         vi_delete_lines(ed, r0, r1 - r0 + 1);
         if (op == 'c' && !ed->readonly) {
+            (void)vi_insert_line_raw(ed, r0, "");
+            ed->cur_row = r0; ed->cur_col = 0;
             ed->mode = VI_MODE_INSERT;
+            vi_clamp_cursor(ed);
             return;
         }
     } else if (op == '>' || op == '<') {
@@ -909,13 +1010,13 @@ static void handle_visual_op(ViEditor *ed, char op) {
 void vi_handle_key(ViEditor *ed, u32 key, u32 mods) {
     if (!ed) return;
     if (ed->mode == VI_MODE_INSERT || ed->mode == VI_MODE_REPLACE) {
-        handle_insert_key(ed, key);
+        handle_insert_key(ed, key, mods);
         vi_clamp_cursor(ed);
         vi_ensure_visible(ed, ed->view_rows);
         return;
     }
     if (ed->mode == VI_MODE_COMMAND || ed->mode == VI_MODE_SEARCH) {
-        handle_cmd_key(ed, key);
+        handle_cmd_key(ed, key, mods);
         vi_clamp_cursor(ed);
         vi_ensure_visible(ed, ed->view_rows);
         return;

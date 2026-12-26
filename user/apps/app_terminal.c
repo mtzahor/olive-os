@@ -216,6 +216,9 @@ static void cmd_curl(const char *url) {
         if (v <= 0) { term_println_c("  VMO alloc failed", 5); return; }
         g_curl_vmo = (u32)v;
         if (sys_vmo_map(g_curl_vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &g_curl_va) != OLIVE_OK) {
+            sys_cap_close(g_curl_vmo);
+            g_curl_vmo = 0;
+            g_curl_va = 0;
             term_println_c("  VMO map failed", 5);
             return;
         }
@@ -550,9 +553,9 @@ static void cmd_acpi(const char *arg) {
             term_println_c(line, 1);
         }
     } else if (starts_with(sub, "dump")) {
-        char sig[8];
+        char sig[8]; a_memset(sig, 0, sizeof(sig));
         parse_tok(sub + 4, sig, sizeof(sig));
-        if (!sig[0]) { term_println_c("  usage: acpi dump <SIG>", 4); return; }
+        if (u_strlen(sig) != 4) { term_println_c("  usage: acpi dump <SIG>", 4); return; }
         i32 idx = -1;
         for (u32 i = 0; i < s_acpi.info.table_count; i++) {
             const char *ts = s_acpi.info.tables[i].signature;
@@ -1008,7 +1011,8 @@ static i32 term_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_l
         return 1;
     }
     u32 proc_cap = 0;
-    char pname[28]; psh_copy_lim(pname, name ? name : "a.out", sizeof(pname));
+    char pname[32]; a_memset(pname, 0, sizeof(pname));
+    psh_copy_lim(pname, name ? name : "a.out", sizeof(pname));
     i64 pid = sys_proc_create(pname, &proc_cap);
     if (pid <= 1 || proc_cap == 0) {
         sys_cap_close(parent_ch); sys_cap_close(child_ch);
@@ -1021,7 +1025,11 @@ static i32 term_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_l
         psh_buf_puts(err, "exec: ELF load failed (W^X or invalid binary)\n");
         return 1;
     }
-    sys_proc_grant_cap(proc_cap, child_ch, 1, RIGHT_SEND);
+    if (sys_proc_grant_cap(proc_cap, child_ch, 1, RIGHT_SEND) != OLIVE_OK) {
+        sys_cap_close(proc_cap); sys_cap_close(parent_ch); sys_cap_close(child_ch);
+        psh_buf_puts(err, "exec: grant_cap failed\n");
+        return 1;
+    }
     sys_cap_close(child_ch);
 
     u32 thr_cap = 0;
@@ -1039,6 +1047,9 @@ static i32 term_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_l
             if (m.tag == 1 && m.data_len > 0) {
                 usize dl = m.data_len <= OLIVE_MSG_MAX_DATA ? m.data_len : OLIVE_MSG_MAX_DATA;
                 psh_buf_putn(out, (const char *)m.data, dl);
+            }
+            for (u32 ci = 0; ci < m.cap_count && ci < OLIVE_MSG_MAX_CAPS; ci++) {
+                if (m.caps[ci]) sys_cap_close(m.caps[ci]);
             }
             continue;
         }
@@ -1146,30 +1157,41 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
     else if (u_strcmp(c, "lspci") == 0) print_diag(OLIVE_DIAG_PCI, "PCIe Devices:");
     else if (u_strcmp(c, "gpu") == 0) print_diag(OLIVE_DIAG_GPU, "Graphics & Display Engine:");
     else if (u_strcmp(c, "gpubench") == 0) cmd_gpubench();
-    else if (u_strcmp(c, "brightness") == 0) cmd_brightness(skip_ws(cmd + 10));
+    else if (u_strcmp(c, "brightness") == 0 || u_strcmp(c, "volume") == 0 ||
+             u_strcmp(c, "beep") == 0 || u_strcmp(c, "acpi") == 0 ||
+             u_strcmp(c, "diskls") == 0 || u_strcmp(c, "diskcat") == 0 ||
+             u_strcmp(c, "write") == 0 || u_strcmp(c, "wifi") == 0) {
+        (void)cmd;
+        char args_buf[256]; usize ap = 0; args_buf[0] = 0;
+        for (int ai = 1; ai < argc; ai++) {
+            if (ai > 1) a_append(args_buf, &ap, sizeof(args_buf), " ");
+            a_append(args_buf, &ap, sizeof(args_buf), argv[ai]);
+        }
+        if (u_strcmp(c, "brightness") == 0) cmd_brightness(args_buf);
+        else if (u_strcmp(c, "volume") == 0) cmd_volume(args_buf);
+        else if (u_strcmp(c, "beep") == 0) cmd_beep(args_buf);
+        else if (u_strcmp(c, "acpi") == 0) cmd_acpi(args_buf);
+        else if (u_strcmp(c, "diskls") == 0) cmd_diskls(args_buf);
+        else if (u_strcmp(c, "diskcat") == 0) cmd_diskcat(args_buf);
+        else if (u_strcmp(c, "write") == 0) cmd_write(args_buf);
+        else cmd_wifi(args_buf);
+    }
     else if (u_strcmp(c, "audio") == 0) print_diag(OLIVE_DIAG_AUDIO, "Audio (Intel HDA):");
-    else if (u_strcmp(c, "volume") == 0) cmd_volume(skip_ws(cmd + 6));
-    else if (u_strcmp(c, "beep") == 0) cmd_beep(skip_ws(cmd + 4));
     else if (u_strcmp(c, "chime") == 0) {
         i64 rc = sys_audio_ctl(APP_CAP_SYSINFO, OLIVE_AUDIO_OP_PLAY_CHIME, 0, 0);
         term_println_c(rc == OLIVE_OK ? "  playing Olive chime" : "  audio unavailable", rc == OLIVE_OK ? 1 : 4);
     }
     else if (u_strcmp(c, "lsblk") == 0) print_diag(OLIVE_DIAG_STORAGE, "Storage (UFS / NVMe / USB):");
-    else if (u_strcmp(c, "acpi") == 0) cmd_acpi(skip_ws(cmd + 4));
-    else if (u_strcmp(c, "diskls") == 0) cmd_diskls(skip_ws(cmd + 6));
-    else if (u_strcmp(c, "diskcat") == 0) cmd_diskcat(skip_ws(cmd + 7));
     else if (u_strcmp(c, "lsusb") == 0 || u_strcmp(c, "usb") == 0) print_diag(OLIVE_DIAG_USB, "USB xHCI:");
     else if (u_strcmp(c, "input") == 0) print_diag(OLIVE_DIAG_INPUT, "Input & Touchpad:");
     else if (u_strcmp(c, "ps") == 0) print_diag(OLIVE_DIAG_PROCS, "Threads:");
     else if (u_strcmp(c, "caps") == 0) print_diag(OLIVE_DIAG_CAPS, "Capabilities (isolated app-terminal):");
     else if (u_strcmp(c, "klog") == 0) print_diag(OLIVE_DIAG_KLOG, "Kernel Log:");
-    else if (u_strcmp(c, "write") == 0) cmd_write(skip_ws(cmd + 5));
     else if (u_strcmp(c, "ipcbench") == 0) cmd_ipcbench();
     else if (u_strcmp(c, "fputest") == 0) cmd_fputest();
     else if (u_strcmp(c, "sectest") == 0) cmd_sectest();
     else if (u_strcmp(c, "faultstorm") == 0) cmd_faultstorm();
     else if (u_strcmp(c, "net") == 0) cmd_net();
-    else if (u_strcmp(c, "wifi") == 0) cmd_wifi(skip_ws(cmd + 4));
     else if (u_strcmp(c, "ping") == 0) cmd_ping(argc >= 2 ? argv[1] : "");
     else if (u_strcmp(c, "nslookup") == 0) cmd_nslookup(argc >= 2 ? argv[1] : "");
     else if (u_strcmp(c, "curl") == 0) cmd_curl(argc >= 2 ? argv[1] : "");

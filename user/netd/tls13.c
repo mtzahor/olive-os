@@ -20,9 +20,10 @@ static bool tcp_read_exact(TcpConn *tcp, u8 *out, usize len, u32 timeout_ms) {
     return true;
 }
 
-static bool tls_read_record(TcpConn *tcp, u8 *out_type, u8 *out_payload, usize *out_len, usize cap, u32 timeout_ms) {
+static bool tls_read_record(TcpConn *tcp, u8 out_hdr[5], u8 *out_type, u8 *out_payload, usize *out_len, usize cap, u32 timeout_ms) {
     u8 hdr[5];
     if (!tcp_read_exact(tcp, hdr, 5, timeout_ms)) return false;
+    if (out_hdr) n_memcpy(out_hdr, hdr, 5);
     *out_type = hdr[0];
     u16 rlen = be16(hdr + 3);
     if (rlen > cap) return false;
@@ -83,13 +84,13 @@ static bool tls_write_encrypted(TcpConn *tcp, u16 cipher, const u8 *key, const u
 static bool tls_read_encrypted(TcpConn *tcp, u16 cipher, const u8 *key, const u8 iv[12], u64 *seq,
                                u8 *out_inner_type, u8 *out_pt, usize *out_len, u32 timeout_ms) {
     for (;;) {
+        u8 hdr[5] = {0};
         u8 rtype = 0;
         usize rlen = 0;
-        if (!tls_read_record(tcp, &rtype, g_rec_raw, &rlen, sizeof(g_rec_raw), timeout_ms)) return false;
+        if (!tls_read_record(tcp, hdr, &rtype, g_rec_raw, &rlen, sizeof(g_rec_raw), timeout_ms)) return false;
         if (rtype == 20) continue; /* middlebox compatibility ChangeCipherSpec */
         if (rtype != 23 || rlen < 17) return false;
 
-        u8 hdr[5] = { rtype, 0x03, 0x03, (u8)(rlen >> 8), (u8)(rlen & 0xFF) };
         usize ct_len = rlen - 16;
         if (!tls_aead_decrypt(cipher, key, iv, *seq, hdr, 5, g_rec_raw, ct_len, g_rec_raw + ct_len, out_pt)) {
             return false;
@@ -104,19 +105,41 @@ static bool tls_read_encrypted(TcpConn *tcp, u16 cipher, const u8 *key, const u8
     }
 }
 
-/* Extract X.509 leaf certificate Common Name (OID 2.5.4.3 = 55 04 03) */
+/* Extract X.509 leaf certificate Subject Common Name (OID 2.5.4.3 = 55 04 03).
+ * Issuer precedes Subject in X.509, so scan the leaf cert and keep the last match. */
 void tls_extract_cert_cn(const u8 *cert_der, usize len, char *cn_out, usize cn_cap) {
     static const u8 oid_cn[5] = { 0x06, 0x03, 0x55, 0x04, 0x03 };
     if (!cn_out || cn_cap == 0) return;
     cn_out[0] = 0;
     if (!cert_der || len < 9) return;
-    for (usize i = 0; i + 8 < len; i++) {
-        if (n_memcmp(cert_der + i, oid_cn, 5) == 0) {
-            u8 str_len = cert_der[i + 6];
-            if (i + 7 + str_len <= len && str_len > 0 && str_len < cn_cap) {
-                n_memcpy(cn_out, cert_der + i + 7, str_len);
+    /* If called with TLS 1.3 Certificate payload (1B ctx_len + 3B list_len + 3B leaf_len), bound to leaf cert */
+    const u8 *scan = cert_der;
+    usize scan_len = len;
+    if (len >= 8) {
+        usize ctx_len = cert_der[0];
+        if (ctx_len + 7 < len) {
+            usize list_len = ((usize)cert_der[ctx_len + 1] << 16) |
+                             ((usize)cert_der[ctx_len + 2] << 8) | cert_der[ctx_len + 3];
+            usize leaf_off = ctx_len + 4;
+            if (leaf_off + 3 <= len && list_len >= 3 && leaf_off + list_len <= len) {
+                usize leaf_len = ((usize)cert_der[leaf_off] << 16) |
+                                 ((usize)cert_der[leaf_off + 1] << 8) | cert_der[leaf_off + 2];
+                if (leaf_len > 0 && leaf_off + 3 + leaf_len <= len) {
+                    scan = cert_der + leaf_off + 3;
+                    scan_len = leaf_len;
+                }
+            }
+        }
+    }
+    for (usize i = 0; i + 8 < scan_len; i++) {
+        if (n_memcmp(scan + i, oid_cn, 5) == 0) {
+            u8 tag = scan[i + 5];
+            u8 str_len = scan[i + 6];
+            if ((tag == 0x0C || tag == 0x13 || tag == 0x16) &&
+                str_len > 0 && str_len < 0x80 &&
+                i + 7 + str_len <= scan_len && str_len < cn_cap) {
+                n_memcpy(cn_out, scan + i + 7, str_len);
                 cn_out[str_len] = 0;
-                return;
             }
         }
     }
@@ -218,7 +241,7 @@ bool tls_connect(TlsConn *tls, TcpConn *tcp, const char *sni_host, char *err_out
     /* 3. Receive ServerHello */
     u8 rtype = 0;
     usize rlen = 0;
-    if (!tls_read_record(tcp, &rtype, g_rec_raw, &rlen, sizeof(g_rec_raw), 5000) ||
+    if (!tls_read_record(tcp, NULL, &rtype, g_rec_raw, &rlen, sizeof(g_rec_raw), 5000) ||
         rtype != 22 || rlen < 42 || g_rec_raw[0] != 2) {
         n_strcpy_lim(err_out, "Invalid ServerHello", err_cap);
         return false;
@@ -330,6 +353,7 @@ bool tls_connect(TlsConn *tls, TcpConn *tcp, const char *sni_host, char *err_out
             }
             sha256_update(&transcript, msg, 4 + ml);
             off += 4 + ml;
+            if (got_srv_fin) break;
         }
         if (off > 0) {
             hs_len -= off;

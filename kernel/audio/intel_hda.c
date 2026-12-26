@@ -136,12 +136,12 @@ static struct {
     u8   oss;
 
     u64  corb_phys;
-    u32 *corb;
+    volatile u32 *corb;
     u32  corb_entries;
     u16  corb_wp;
 
     u64  rirb_phys;
-    u64 *rirb;
+    volatile u64 *rirb;
     u32  rirb_entries;
     u16  rirb_rp;
 
@@ -267,8 +267,14 @@ static const char *hda_codec_friendly(u16 vid, u16 pid) {
     return "Generic HDA Codec";
 }
 
+static Spinlock g_hda_verb_lock = SPINLOCK_INIT;
+
 static bool hda_verb(u8 cad, u8 nid, u32 verb_param, u32 *resp_out) {
-    if (!g_hda.mmio || !g_hda.corb || !g_hda.rirb) return false;
+    u64 flags = spin_lock_irqsave(&g_hda_verb_lock);
+    if (!g_hda.mmio || !g_hda.corb || !g_hda.rirb) {
+        spin_unlock_irqrestore(&g_hda_verb_lock, flags);
+        return false;
+    }
     u16 next_wp = (u16)((g_hda.corb_wp + 1U) % g_hda.corb_entries);
     g_hda.corb[next_wp] = hda_make_verb(cad, nid, verb_param);
     g_hda.corb_wp = next_wp;
@@ -280,6 +286,7 @@ static bool hda_verb(u8 cad, u8 nid, u32 verb_param, u32 *resp_out) {
         u16 rirb_wp = (u16)(r16(g_hda.mmio, HDA_REG_RIRBWP) & 0x00FFU);
         while (g_hda.rirb_rp != rirb_wp) {
             g_hda.rirb_rp = (u16)((g_hda.rirb_rp + 1U) % g_hda.rirb_entries);
+            __asm__ volatile("lfence" ::: "memory");
             u64 entry = g_hda.rirb[g_hda.rirb_rp];
             u32 resp = (u32)(entry & 0xFFFFFFFFULL);
             u32 ex = (u32)(entry >> 32);
@@ -291,11 +298,13 @@ static bool hda_verb(u8 cad, u8 nid, u32 verb_param, u32 *resp_out) {
             w8(g_hda.mmio, HDA_REG_RIRBSTS, 0x05U);
             if (resp_out) *resp_out = resp;
             g_hda.verb_ok++;
+            spin_unlock_irqrestore(&g_hda_verb_lock, flags);
             return true;
         }
         timer_busy_wait_us(50);
     }
     g_hda.verb_fail++;
+    spin_unlock_irqrestore(&g_hda_verb_lock, flags);
     return false;
 }
 
@@ -396,9 +405,11 @@ static void hda_parse_conn_list(u8 cad, HdaWidget *w) {
             bool is_range = long_form ? ((raw & 0x8000U) != 0) : ((raw & 0x80U) != 0);
             u8 nid = (u8)(raw & (long_form ? 0x7FFFU : 0x7FU));
             if (is_range && w->conn_len > 0) {
-                u8 prev = w->conn[w->conn_len - 1];
-                for (u8 r = (u8)(prev + 1U); r <= nid && w->conn_len < 16; r++) {
-                    w->conn[w->conn_len++] = r;
+                u32 prev = w->conn[w->conn_len - 1];
+                if (prev < (u32)nid) {
+                    for (u32 r = prev + 1U; r <= (u32)nid && w->conn_len < 16; r++) {
+                        w->conn[w->conn_len++] = (u8)r;
+                    }
                 }
             } else {
                 w->conn[w->conn_len++] = nid;
@@ -813,8 +824,8 @@ static void hda_mix_step(void) {
                 g_hda.fifo_rd = (g_hda.fifo_rd + 1U) % HDA_FIFO_FRAMES;
                 g_hda.fifo_cnt--;
             }
-            l = (l * master_q15) >> 15;
-            r = (r * master_q15) >> 15;
+            l = (i32)(((i64)l * (i64)master_q15) >> 15);
+            r = (i32)(((i64)r * (i64)master_q15) >> 15);
             if (l > 32767) l = 32767;
             if (l < -32768) l = -32768;
             if (r > 32767) r = 32767;
@@ -926,6 +937,10 @@ void intel_hda_init(void) {
     for (int i = 0; i < 500; i++) {
         if (r32(g_hda.mmio, HDA_REG_GCTL) & 1U) break;
         timer_busy_wait_us(100);
+    }
+    if (!(r32(g_hda.mmio, HDA_REG_GCTL) & 1U)) {
+        kprintf("[HDA]  Controller failed to exit reset\n");
+        return;
     }
     timer_busy_wait_us(2000);
 

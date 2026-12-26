@@ -5,7 +5,7 @@
  * Zero float/SSE, zero libc dependencies, bounded op-budget & scope stack. */
 
 #define UACPI_SCOPE_MAX 16
-#define UACPI_OP_BUDGET 65536U
+#define UACPI_OP_BUDGET 524288U
 
 typedef struct {
     usize end_off;
@@ -685,12 +685,18 @@ usize uacpi_fmt_thermal(const UAcpiState *st, char *buf, usize cap) {
     const OliveAcpiTelemetry *t = &st->tel;
     ua_append(buf, &p, cap, "Thermal & Power Telemetry:\n");
     if (t->cpu_temp_valid) {
-        ua_append(buf, &p, cap, "  Core DTS: "); ua_append_u64(buf, &p, cap, (u64)t->cpu_temp_c);
-        ua_append(buf, &p, cap, " C (TjMax="); ua_append_u64(buf, &p, cap, (u64)t->tj_max_c);
+        ua_append(buf, &p, cap, "  Core DTS: ");
+        if (t->cpu_temp_c < 0) { ua_append(buf, &p, cap, "-"); ua_append_u64(buf, &p, cap, (u64)(-(t->cpu_temp_c + 1)) + 1ULL); }
+        else ua_append_u64(buf, &p, cap, (u64)t->cpu_temp_c);
+        ua_append(buf, &p, cap, " C (TjMax=");
+        if (t->tj_max_c < 0) { ua_append(buf, &p, cap, "-"); ua_append_u64(buf, &p, cap, (u64)(-(t->tj_max_c + 1)) + 1ULL); }
+        else ua_append_u64(buf, &p, cap, (u64)t->tj_max_c);
         ua_append(buf, &p, cap, " C)\n");
     }
     if (t->pkg_temp_valid) {
-        ua_append(buf, &p, cap, "  Pkg DTS:  "); ua_append_u64(buf, &p, cap, (u64)t->pkg_temp_c);
+        ua_append(buf, &p, cap, "  Pkg DTS:  ");
+        if (t->pkg_temp_c < 0) { ua_append(buf, &p, cap, "-"); ua_append_u64(buf, &p, cap, (u64)(-(t->pkg_temp_c + 1)) + 1ULL); }
+        else ua_append_u64(buf, &p, cap, (u64)t->pkg_temp_c);
         ua_append(buf, &p, cap, " C\n");
     }
     if (!t->cpu_temp_valid && !t->pkg_temp_valid) {
