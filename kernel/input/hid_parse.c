@@ -176,10 +176,15 @@ bool hid_parse_descriptor_ex(const u8 *desc, usize len, HidPointerLayout *primar
                         if (local_cnt > 0) {
                             u = local_usages[idx < local_cnt ? idx : (local_cnt - 1)];
                         } else if (has_urange) {
-                            u = local_umin + idx;
-                            if (u > local_umax) u = local_umax;
+                            if (local_umax >= local_umin && idx <= local_umax - local_umin) {
+                                u = local_umin + idx;
+                            } else {
+                                u = local_umax;
+                            }
                         }
-                        u16 foff = (u16)(*bpos + idx * gs.report_size);
+                        u32 foff32 = (u32)(*bpos) + idx * gs.report_size;
+                        if (foff32 > 0xFFFFU) break;
+                        u16 foff = (u16)foff32;
                         if (gs.usage_page == 0x01) {
                             if (u == 0x30 && !cand->x.present) {
                                 cand->x = (HidField){ true, is_signed, foff, (u8)gs.report_size, gs.log_min, gs.log_max };
@@ -285,8 +290,8 @@ static i32 extract_field(const u8 *buf, usize len, const HidField *f) {
     if (!f->present || f->bit_size == 0 || f->bit_size > 32) return 0;
     u32 val = 0;
     for (u8 b = 0; b < f->bit_size; b++) {
-        u16 bit = (u16)(f->bit_off + b);
-        u16 byte_idx = bit >> 3;
+        u32 bit = (u32)f->bit_off + (u32)b;
+        u32 byte_idx = bit >> 3;
         if (byte_idx >= len) break;
         if ((buf[byte_idx] >> (bit & 7)) & 1U) {
             val |= (1U << b);
@@ -342,22 +347,30 @@ void hid_process_pointer_report(HidPointerState *st, const u8 *buf, usize len) {
 
     u32 scr_w = 1280, scr_h = 800;
     input_screen_size(&scr_w, &scr_h);
+    if (scr_w == 0) scr_w = 1280;
+    if (scr_h == 0) scr_h = 800;
+    if (scr_w > 65535U) scr_w = 65535U;
+    if (scr_h > 65535U) scr_h = 65535U;
 
     i32 x = extract_field(payload, plen, &L->x);
     i32 y = extract_field(payload, plen, &L->y);
     i32 min_x = L->x.log_min;
     i32 min_y = L->y.log_min;
-    i32 span_x = L->x.log_max - L->x.log_min;
-    i32 span_y = L->y.log_max - L->y.log_min;
+    i64 span_x = (i64)L->x.log_max - (i64)L->x.log_min;
+    i64 span_y = (i64)L->y.log_max - (i64)L->y.log_min;
     if (span_x <= 0) span_x = 1280;
     if (span_y <= 0) span_y = 800;
 
     /* Absolute pointer without Tip Switch (e.g. QEMU usb-tablet / touchscreen digitizer) */
     if (!L->tip.present) {
-        i32 sx = (i32)(((i64)(x - min_x) * (i64)(scr_w - 1)) / span_x);
-        i32 sy = (i32)(((i64)(y - min_y) * (i64)(scr_h - 1)) / span_y);
+        i64 sw = (i64)(scr_w - 1U);
+        i64 sh = (i64)(scr_h - 1U);
+        i64 sx64 = (((i64)x - (i64)min_x) * sw) / span_x;
+        i64 sy64 = (((i64)y - (i64)min_y) * sh) / span_y;
+        if (sx64 < 0) sx64 = 0; else if (sx64 > sw) sx64 = sw;
+        if (sy64 < 0) sy64 = 0; else if (sy64 > sh) sy64 = sh;
         st->prev_btns = btns;
-        input_push_abs(sx, sy, btns);
+        input_push_abs((i32)sx64, (i32)sy64, btns);
         return;
     }
 
@@ -379,21 +392,27 @@ void hid_process_pointer_report(HidPointerState *st, const u8 *buf, usize len) {
                 input_push_rel(0, 0, 0, btns);
             }
         } else {
-            i32 raw_dx = x - st->last_x;
-            i32 raw_dy = y - st->last_y;
+            i64 raw_dx = (i64)x - (i64)st->last_x;
+            i64 raw_dy = (i64)y - (i64)st->last_y;
             st->last_x = x;
             st->last_y = y;
             if (contacts >= 2) {
                 st->scrolling = true;
-                i32 scroll = -(raw_dy * 12) / span_y;
+                i64 scroll64 = (-raw_dy * 12LL) / span_y;
+                if (scroll64 > 127) scroll64 = 127; else if (scroll64 < -127) scroll64 = -127;
+                i32 scroll = (i32)scroll64;
                 if (scroll != 0) input_push_rel(0, 0, scroll, btns);
             } else {
-                i64 nx = (i64)st->acc_x + (i64)raw_dx * (i64)scr_w;
-                i64 ny = (i64)st->acc_y + (i64)raw_dy * (i64)scr_h;
-                i32 dx = (i32)(nx / span_x);
-                i32 dy = (i32)(ny / span_y);
-                st->acc_x = (i32)(nx - (i64)dx * (i64)span_x);
-                st->acc_y = (i32)(ny - (i64)dy * (i64)span_y);
+                i64 nx = st->acc_x + raw_dx * (i64)scr_w;
+                i64 ny = st->acc_y + raw_dy * (i64)scr_h;
+                i64 dx64 = nx / span_x;
+                i64 dy64 = ny / span_y;
+                st->acc_x = nx % span_x;
+                st->acc_y = ny % span_y;
+                if (dx64 > 32767) dx64 = 32767; else if (dx64 < -32767) dx64 = -32767;
+                if (dy64 > 32767) dy64 = 32767; else if (dy64 < -32767) dy64 = -32767;
+                i32 dx = (i32)dx64;
+                i32 dy = (i32)dy64;
                 bool btn_changed = (btns != st->prev_btns);
                 st->prev_btns = btns;
                 if (dx != 0 || dy != 0 || btn_changed) {
@@ -406,10 +425,10 @@ void hid_process_pointer_report(HidPointerState *st, const u8 *buf, usize len) {
         st->touch_down = false;
         st->scrolling = false;
         u64 dur_ms = (timer_now_ns() - st->touch_start_ns) / 1000000ULL;
-        i32 mdx = st->last_x - st->start_x; if (mdx < 0) mdx = -mdx;
-        i32 mdy = st->last_y - st->start_y; if (mdy < 0) mdy = -mdy;
-        i32 thr_x = span_x / 50; if (thr_x < 12) thr_x = 12;
-        i32 thr_y = span_y / 50; if (thr_y < 12) thr_y = 12;
+        i64 mdx = (i64)st->last_x - (i64)st->start_x; if (mdx < 0) mdx = -mdx;
+        i64 mdy = (i64)st->last_y - (i64)st->start_y; if (mdy < 0) mdy = -mdy;
+        i64 thr_x = span_x / 50; if (thr_x < 12) thr_x = 12;
+        i64 thr_y = span_y / 50; if (thr_y < 12) thr_y = 12;
         if (!was_scroll && dur_ms < 200 && mdx < thr_x && mdy < thr_y && btns == 0) {
             /* Tap-to-click */
             input_push_rel(0, 0, 0, OLIVE_BTN_LEFT);

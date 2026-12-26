@@ -38,8 +38,8 @@ typedef struct {
     i32  last_y;
     i32  start_x;
     i32  start_y;
-    i32  acc_x;
-    i32  acc_y;
+    i64  acc_x;
+    i64  acc_y;
     u64  touch_start_ns;
     u32  prev_btns;
     u64  rx_packets;
