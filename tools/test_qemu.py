@@ -82,6 +82,14 @@ REQUIRED_MARKERS = [
     "Olive OS",
     "SSE2/FPU PASS",
     "olive-gui-ok",
+    "Olive olive rolling x86_64 Olive OS",
+    "uid=0(olive) gid=0(olive)",
+    "BETA",
+    "hello POSIX world",
+    "demo-script sum=15",
+    "posix-if-ok",
+    "posix-arith=42",
+    "b2xpdmU=",
     "Shutting down...",
 ]
 
@@ -90,7 +98,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ovmf", required=True)
     parser.add_argument("--image", required=True)
-    parser.add_argument("--timeout", type=float, default=35.0)
+    parser.add_argument("--timeout", type=float, default=55.0)
     args = parser.parse_args()
 
     cmd = [
@@ -139,7 +147,23 @@ def main() -> int:
         "acpi", "acpi tables", "acpi devices", "acpi thermal", "acpi battery", "acpi dump FACP",
         "lsusb", "input", "net", "ping 10.0.2.2", "caps",
         "ls", "write NOTE.TXT hello-microkernel", "cat NOTE.TXT", "rm NOTE.TXT",
-        "ps", "ipcbench", "fputest", "echo olive-gui-ok", "shutdown",
+        "ps", "ipcbench", "fputest", "echo olive-gui-ok",
+        "uname -a", "id",
+        "mkdir -p /tmp/sh/sub && cd /tmp/sh && pwd && cd /",
+        "printf \"c\\na\\nb\\na\\n\" > /tmp/sh/list.txt",
+        "sort -u /tmp/sh/list.txt | wc -l",
+        "echo \"alpha,beta,gamma\" | cut -d, -f2 | tr a-z A-Z",
+        "echo \"hello olive world\" | sed 's/olive/POSIX/g'",
+        "seq 1 5 | awk '{s+=$1} END {print s}'",
+        "echo posix-arith=$((6 * 7))",
+        "for i in 1 2 3; do echo item-$i; done | grep -c item",
+        "if [ -f /tmp/sh/list.txt ]; then echo posix-if-ok; fi",
+        "sh /home/demo.sh",
+        "ls /mnt/vol0/EFI/OLIVE | grep KERNEL.ELF",
+        "echo -n olive | base64",
+        "lspci | grep -i intel | wc -l",
+        "rm -rf /tmp/sh",
+        "shutdown",
     ]
     cmd_idx = 0
     last_send = 0.0

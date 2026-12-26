@@ -56,6 +56,11 @@ TARGETS = {
         "sources": ["user/lib/acpi_user.c"],
         "includes": ["include", "user/lib", "tests/fuzz/mocks"],
     },
+    "posix_sh": {
+        "harness": "tests/fuzz/fuzz_posix_sh.c",
+        "sources": ["user/lib/posix_sh.c", "user/lib/posix_cmds.c"],
+        "includes": ["include", "user/lib", "tests/fuzz/mocks"],
+    },
 }
 
 
@@ -192,6 +197,17 @@ def ensure_seeds(name: str) -> Path:
         (sdir / "tiny.olvw").write_bytes(make_seed_wp())
     elif name == "aml":
         (sdir / "dsdt_sample.aml").write_bytes(make_seed_aml())
+    elif name == "posix_sh":
+        (sdir / "pipeline.sh").write_bytes(
+            b"echo hello | tr a-z A-Z | rev\n"
+            b"x=6; y=7; echo $((x * y + (1 << 3)))\n"
+            b"printf 'c\\na\\nb\\na\\n' > /tmp/t && sort -u /tmp/t | wc -l\n"
+            b"for i in 1 2 3; do echo item-$i; done | grep -c item\n"
+            b"if [ -f a.txt ]; then sed 's/alpha/OMEGA/g' a.txt; fi\n"
+            b"case foo in f*) echo matched ;; esac\n"
+            b"echo -n olive | base64 | base64 -d\n"
+            b"seq 1 5 | awk '{s+=$1} END {print s}'\n"
+        )
     return sdir
 
 

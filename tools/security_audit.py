@@ -32,6 +32,8 @@ ANALYZER_TARGETS = [
     ("kernel/acpi/acpi.c", ["-Iinclude", "-Ikernel"]),
     ("user/netd/http.c", ["-Iinclude", "-Iuser", "-Iuser/netd"]),
     ("user/lib/acpi_user.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/lib/posix_sh.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/lib/posix_cmds.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
 ]
 
 PT_LOAD = 1

@@ -117,6 +117,18 @@ i32 rpc_fs_list(char names[][24], u32 sizes[], i32 max_files) {
     return cnt;
 }
 
+i32 rpc_fs_list_ex(RamfsEntry *out, i32 max_entries) {
+    WmRpcRepPayload rep;
+    if (!out || max_entries <= 0) return -1;
+    if (!rpc_call(RPC_FS_LIST_EX, NULL, 0, 0, &rep) || rep.status != OLIVE_OK) return -1;
+    i32 cnt = (i32)rep.v0;
+    if (cnt > max_entries) cnt = max_entries;
+    usize bytes = (usize)cnt * sizeof(RamfsEntry);
+    if (bytes > rep.len) cnt = (i32)(rep.len / sizeof(RamfsEntry));
+    if (cnt > 0) a_memcpy(out, g_shm->rpc_buf, (usize)cnt * sizeof(RamfsEntry));
+    return cnt;
+}
+
 i64 rpc_fs_read(const char *name, char *out, usize cap) {
     WmRpcRepPayload rep;
     if (!rpc_call(RPC_FS_READ, name, 0, 0, &rep) || rep.status != OLIVE_OK) return -1;
@@ -139,6 +151,18 @@ i64 rpc_fs_write(const char *name, const char *data, usize len) {
 i64 rpc_fs_remove(const char *name) {
     WmRpcRepPayload rep;
     if (!rpc_call(RPC_FS_REMOVE, name, 0, 0, &rep)) return -1;
+    return rep.status;
+}
+
+i64 rpc_fs_mkdir(const char *name) {
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_FS_MKDIR, name, 0, 0, &rep)) return -1;
+    return rep.status;
+}
+
+i64 rpc_fs_chmod(const char *name, u16 mode) {
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_FS_CHMOD, name, (u32)mode, 0, &rep)) return -1;
     return rep.status;
 }
 

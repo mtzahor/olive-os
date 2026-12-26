@@ -136,6 +136,9 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define RPC_NET_DHCP   8U
 #define RPC_NET_FETCH  9U   /* caps[0] = shared OLIVE_HTTP_VMO_SIZE VMO */
 #define RPC_WIFI_CTL   10U  /* OliveWifiCtl stored in shm->rpc_buf */
+#define RPC_FS_LIST_EX 11U
+#define RPC_FS_MKDIR   12U
+#define RPC_FS_CHMOD   13U
 
 /* Compact payloads (all strictly <= OLIVE_MSG_MAX_DATA == 64 bytes) */
 typedef struct {

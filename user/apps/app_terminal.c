@@ -1,9 +1,11 @@
 #include "app_sdk.h"
 #include "../lib/acpi_user.h"
+#include "../lib/posix_sh.h"
 
-#define TERM_MAX_LINES 220
+#define TERM_MAX_LINES 320
 #define TERM_MAX_COLS  120
-#define HIST_MAX       16
+#define HIST_MAX       32
+#define TERM_INPUT_MAX 512
 
 typedef struct {
     char text[TERM_MAX_COLS];
@@ -13,9 +15,9 @@ typedef struct {
 static TermLine g_lines[TERM_MAX_LINES];
 static u32 g_line_count = 0;
 static i32 g_scroll = 0;
-static char g_input[160];
+static char g_input[TERM_INPUT_MAX];
 static usize g_in_len = 0;
-static char g_hist[HIST_MAX][160];
+static char g_hist[HIST_MAX][TERM_INPUT_MAX];
 static i32  g_hist_cnt = 0;
 static i32  g_hist_pos = -1;
 static bool g_blink_on = true;
@@ -23,6 +25,19 @@ static u64  g_last_blink = 0;
 static bool g_mirror_serial = true;
 static u32  g_curl_vmo = 0;
 static u64  g_curl_va = 0;
+static PosixShell g_sh;
+static PshBuf *g_hook_out = NULL;
+static PshBuf *g_hook_err = NULL;
+
+static void serial_write_chunked(const char *s, usize len) {
+    usize off = 0;
+    while (off < len) {
+        usize ch = len - off;
+        if (ch > 1024U) ch = 1024U;
+        sys_debug_write(APP_CAP_CONSOLE, s + off, ch);
+        off += ch;
+    }
+}
 
 static void push_line(const char *s, u8 color) {
     if (g_line_count >= TERM_MAX_LINES) {
@@ -35,6 +50,14 @@ static void push_line(const char *s, u8 color) {
 }
 
 static void term_println_c(const char *s, u8 color) {
+    if (!s) return;
+    if (g_hook_out) {
+        PshBuf *dst = (color == 5 && g_hook_err) ? g_hook_err : g_hook_out;
+        psh_buf_puts(dst, s);
+        usize sl = u_strlen(s);
+        if (sl == 0 || s[sl - 1] != '\n') psh_buf_putc(dst, '\n');
+        return;
+    }
     char cur[TERM_MAX_COLS];
     usize p = 0;
     for (usize i = 0; s[i]; i++) {
@@ -49,8 +72,8 @@ static void term_println_c(const char *s, u8 color) {
     }
     if (p > 0) { cur[p] = 0; push_line(cur, color); }
     if (g_mirror_serial) {
-        sys_debug_write(APP_CAP_CONSOLE, s, u_strlen(s));
         usize sl = u_strlen(s);
+        serial_write_chunked(s, sl);
         if (sl == 0 || s[sl - 1] != '\n') sys_debug_write(APP_CAP_CONSOLE, "\n", 1);
     }
     g_scroll = 0;
@@ -76,35 +99,11 @@ static void print_diag(u32 kind, const char *hdr) {
     else term_println_c("  (unavailable)", 2);
 }
 
-static void cmd_ls(void) {
-    if (!g_shm->has_ramfs) { term_println_c("  ramfs unavailable", 4); return; }
-    char names[RAMFS_MAX_FILES][24];
-    u32 sizes[RAMFS_MAX_FILES];
-    i32 cnt = rpc_fs_list(names, sizes, RAMFS_MAX_FILES);
-    if (cnt <= 0) { term_println_c("  (empty)", 2); return; }
-    for (i32 i = 0; i < cnt; i++) {
-        char line[64]; usize p = 0;
-        a_append(line, &p, sizeof(line), "  ");
-        a_append(line, &p, sizeof(line), names[i]);
-        while (p < 26) line[p++] = ' ';
-        p += a_fmt_u64(line + p, sizeof(line) - p, sizes[i]);
-        a_append(line, &p, sizeof(line), " B");
-        term_println_c(line, 0);
-    }
-}
-
-static void cmd_cat(const char *name) {
-    if (!*name) { term_println_c("  usage: cat <file>", 4); return; }
-    char buf[RAMFS_MAX_FILE_SZ + 1];
-    if (rpc_fs_read(name, buf, sizeof(buf)) < 0) { term_println_c("  file not found", 5); return; }
-    term_println_c(buf, 0);
-}
-
 static void cmd_write(const char *args) {
     const char *sp = args;
     while (*sp && *sp != ' ') sp++;
     if (!*args || !*sp) { term_println_c("  usage: write <file> <text>", 4); return; }
-    char name[24];
+    char name[RAMFS_MAX_NAME];
     usize nlen = (usize)(sp - args);
     if (nlen >= sizeof(name)) nlen = sizeof(name) - 1;
     a_memcpy(name, args, nlen);
@@ -112,12 +111,6 @@ static void cmd_write(const char *args) {
     const char *body = skip_ws(sp);
     if (rpc_fs_write(name, body, u_strlen(body)) == OLIVE_OK) term_println_c("  saved to ramfs", 1);
     else term_println_c("  write failed", 5);
-}
-
-static void cmd_rm(const char *name) {
-    if (!*name) { term_println_c("  usage: rm <file>", 4); return; }
-    if (rpc_fs_remove(name) == OLIVE_OK) term_println_c("  removed", 1);
-    else term_println_c("  file not found", 5);
 }
 
 static void cmd_net(void) {
@@ -921,44 +914,119 @@ static int find_app_id(const char *s) {
     return -1;
 }
 
-static void exec_cmd(const char *raw) {
-    const char *cmd = skip_ws(raw);
-    char echo[TERM_MAX_COLS]; usize ep = 0;
-    a_append(echo, &ep, sizeof(echo), "olive> ");
-    a_append(echo, &ep, sizeof(echo), cmd);
-    push_line(echo, 1);
-    sys_debug_write(APP_CAP_CONSOLE, echo, u_strlen(echo));
-    sys_debug_write(APP_CAP_CONSOLE, "\n", 1);
-
-    if (!*cmd) return;
-    if (g_hist_cnt == 0 || u_strcmp(g_hist[g_hist_cnt - 1], cmd) != 0) {
-        if (g_hist_cnt >= HIST_MAX) {
-            for (int i = 1; i < HIST_MAX; i++) a_strcpy(g_hist[i - 1], g_hist[i], 160);
-            g_hist_cnt = HIST_MAX - 1;
+static void term_sh_write(void *ctx, const char *data, usize len, bool is_err) {
+    (void)ctx;
+    if (!data || len == 0) return;
+    char cur[TERM_MAX_COLS];
+    usize p = 0;
+    for (usize i = 0; i < len; i++) {
+        if (data[i] == '\n' || p + 1 >= TERM_MAX_COLS) {
+            cur[p] = 0;
+            push_line(cur, is_err ? 5 : 0);
+            p = 0;
+            if (data[i] != '\n') cur[p++] = data[i];
+        } else if (data[i] != '\r') {
+            cur[p++] = data[i];
         }
-        a_strcpy(g_hist[g_hist_cnt++], cmd, 160);
     }
-    g_hist_pos = -1;
+    if (p > 0) { cur[p] = 0; push_line(cur, is_err ? 5 : 0); }
+    if (g_mirror_serial) {
+        serial_write_chunked(data, len);
+        if (data[len - 1] != '\n') sys_debug_write(APP_CAP_CONSOLE, "\n", 1);
+    }
+    g_scroll = 0;
+}
 
-    if (u_strcmp(cmd, "help") == 0) {
-        term_println_c("Core:     help  uname  sysinfo  uptime  mem  cpus  ps  caps  apps", 0);
-        term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  audio  volume  beep  chime  acpi", 0);
-        term_println_c("Storage:  lsblk  diskls [vol] [path]  diskcat <vol> <path>  (read-only FAT32)", 0);
-        term_println_c("Diag:     input  klog  ipcbench  fputest  sectest  faultstorm", 0);
-        term_println_c("RAMFS:    ls  cat <f>  write <f> <txt>  rm <f>", 0);
-        term_println_c("Apps:     open <name>  kill <name>  crash [pf|div0|ud]", 0);
-        term_println_c("Desktop:  theme <0-3>  wallpaper <0-8>  bootsplash  fps  clear", 0);
-        term_println_c("Network:  net  wifi [scan|connect|disconnect]  ping  nslookup  curl", 0);
-        term_println_c("Power:    reboot  shutdown", 0);
-    } else if (u_strcmp(cmd, "clear") == 0) {
-        g_line_count = 0; g_scroll = 0;
-    } else if (u_strcmp(cmd, "uname") == 0) {
-        term_println_c("Olive OS (rolling) x86_64 UEFI Capability Microkernel (RAM-only)", 3);
-    } else if (u_strcmp(cmd, "apps") == 0) {
+static void term_sh_clear(void *ctx) { (void)ctx; g_line_count = 0; g_scroll = 0; }
+static i32  term_sh_fs_list(void *ctx, RamfsEntry *out, i32 max_e) { (void)ctx; return g_shm->has_ramfs ? rpc_fs_list_ex(out, max_e) : 0; }
+static i64  term_sh_fs_read(void *ctx, const char *name, char *out, usize cap) { (void)ctx; return g_shm->has_ramfs ? rpc_fs_read(name, out, cap) : -1; }
+static i64  term_sh_fs_write(void *ctx, const char *name, const char *d, usize l) { (void)ctx; return g_shm->has_ramfs ? rpc_fs_write(name, d, l) : -1; }
+static i64  term_sh_fs_rm(void *ctx, const char *name) { (void)ctx; return g_shm->has_ramfs ? rpc_fs_remove(name) : -1; }
+static i64  term_sh_fs_mkdir(void *ctx, const char *name) { (void)ctx; return g_shm->has_ramfs ? rpc_fs_mkdir(name) : -1; }
+static i64  term_sh_fs_chmod(void *ctx, const char *name, u16 mode) { (void)ctx; return g_shm->has_ramfs ? rpc_fs_chmod(name, mode) : -1; }
+
+static i32 term_sh_stor_info(void *ctx, OliveStorageInfo *out) {
+    (void)ctx;
+    if (!g_shm->has_sysinfo) return -1;
+    return sys_storage_info(APP_CAP_SYSINFO, out) == OLIVE_OK ? (i32)out->vol_count : -1;
+}
+
+static i32 term_sh_stor_list(void *ctx, u32 vol, const char *path, OliveDirEntry *out, i32 max_e) {
+    (void)ctx;
+    if (!g_shm->has_sysinfo) return -1;
+    OliveStorListReq req; a_memset(&req, 0, sizeof(req));
+    req.vol_id = vol; req.max_entries = (u32)max_e; req.entries_ptr = (u64)out;
+    a_strcpy(req.path, path, sizeof(req.path));
+    return (i32)sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_LIST, (u64)&req);
+}
+
+static i64 term_sh_stor_read(void *ctx, u32 vol, const char *path, u64 off, void *buf, usize max_l) {
+    (void)ctx;
+    if (!g_shm->has_sysinfo) return -1;
+    OliveStorReadReq req; a_memset(&req, 0, sizeof(req));
+    req.vol_id = vol; req.offset = off; req.max_len = (u32)max_l; req.buf_ptr = (u64)buf;
+    a_strcpy(req.path, path, sizeof(req.path));
+    return sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&req);
+}
+
+static bool term_sh_sysinfo(void *ctx, OliveSysInfo *out) {
+    (void)ctx;
+    return g_shm->has_sysinfo && sys_sysinfo(APP_CAP_SYSINFO, out) == OLIVE_OK;
+}
+
+static i64 term_sh_diag(void *ctx, u32 kind, char *buf, usize cap) {
+    (void)ctx;
+    return g_shm->has_sysinfo ? sys_diag_text(APP_CAP_SYSINFO, kind, buf, cap) : -1;
+}
+
+static u64  term_sh_time(void *ctx) { (void)ctx; return sys_get_time_ns(); }
+static void term_sh_sleep(void *ctx, u64 ms) { (void)ctx; sys_sleep_ms(ms); }
+static u32  term_sh_pid(void *ctx) { (void)ctx; return g_shm ? g_shm->app_pid : 0; }
+static void term_sh_power(void *ctx, u32 act) {
+    (void)ctx;
+    if (act == PSH_PWR_REBOOT) app_send_action(ACT_REBOOT, 0, NULL);
+    else if (act == PSH_PWR_POWEROFF) app_send_action(ACT_POWEROFF, 0, NULL);
+}
+
+static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **argv,
+                            const PshBuf *in, PshBuf *out, PshBuf *err) {
+    (void)ctx; (void)in;
+    if (argc <= 0 || !argv[0]) return -1;
+    const char *c = argv[0];
+    const char *cmd = skip_ws(raw_cmd);
+    bool handled = true;
+    PshBuf *prev_out = g_hook_out;
+    PshBuf *prev_err = g_hook_err;
+    g_hook_out = out;
+    g_hook_err = err;
+
+    if (u_strcmp(c, "help") == 0) {
+        if (argc >= 2 && u_strcmp(argv[1], "posix") == 0) {
+            term_println_c("POSIX Builtins:  : true false echo printf cd pwd export unset env set shift alias unalias read", 3);
+            term_println_c("                 test [ expr eval . source sh type which command history clear sleep time exit", 3);
+            term_println_c("Files & Dirs:    ls mkdir rmdir touch cp mv rm cat stat chmod basename dirname realpath", 0);
+            term_println_c("                 find tree du df cmp diff cksum   (unified / RAMFS + /mnt/volN RO FAT32)", 0);
+            term_println_c("Text & Streams:  head tail wc grep egrep fgrep sed cut tr sort uniq tee nl rev tac fold", 0);
+            term_println_c("                 hexdump od xxd strings seq yes xargs awk base64", 0);
+            term_println_c("System & Shell:  uname hostname whoami id nproc free uptime date dmesg reboot poweroff", 0);
+            term_println_c("Syntax:          |  >  >>  <  <<<  2>  2>&1  ;  &&  ||  '...'  \"...\"  $VAR  ${VAR:-d}", 1);
+            term_println_c("                 $((expr))  $(cmd)  `cmd`  * ? [...]  if/elif/else/fi  for/while/until  case", 1);
+        } else {
+            term_println_c("Core:     help [posix]  uname  sysinfo  uptime  mem  cpus  ps  caps  apps", 0);
+            term_println_c("POSIX:    sh  ls  cd  pwd  mkdir  cp  mv  rm  cat  grep  sed  awk  sort  wc  find  base64", 1);
+            term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  audio  volume  beep  chime  acpi", 0);
+            term_println_c("Storage:  lsblk  diskls [vol] [path]  diskcat <vol> <path>  (/mnt/vol0 in POSIX)", 0);
+            term_println_c("Diag:     input  klog  ipcbench  fputest  sectest  faultstorm", 0);
+            term_println_c("Apps:     open <name>  kill <name>  crash [pf|div0|ud]", 0);
+            term_println_c("Desktop:  theme <0-3>  wallpaper <0-8>  bootsplash  fps  clear", 0);
+            term_println_c("Network:  net  wifi [scan|connect|disconnect]  ping  nslookup  curl", 0);
+            term_println_c("Power:    reboot  shutdown  poweroff", 0);
+        }
+    } else if (u_strcmp(c, "apps") == 0) {
         term_println_c("15 Isolated Ring 3 Apps:", 1);
         term_println_c("  terminal monitor files notes calc browser appearance", 0);
         term_println_c("  clock paint calendar converter 2048 mines snake crashlab", 0);
-    } else if (u_strcmp(cmd, "sysinfo") == 0) {
+    } else if (u_strcmp(c, "sysinfo") == 0) {
         OliveSysInfo si; a_memset(&si, 0, sizeof(si));
         sys_sysinfo(APP_CAP_SYSINFO, &si);
         char b[120]; usize p = 0;
@@ -969,11 +1037,7 @@ static void exec_cmd(const char *raw) {
         a_append(b, &p, sizeof(b), "  RAM: "); p += a_fmt_u64(b + p, sizeof(b) - p, si.total_mem_bytes / (1024 * 1024));
         a_append(b, &p, sizeof(b), " MiB");
         term_println_c(b, 0);
-    } else if (u_strcmp(cmd, "uptime") == 0) {
-        u64 s = (sys_get_time_ns() - g_shm->boot_ns) / 1000000000ULL;
-        char b[48]; usize p = 0; a_append(b, &p, sizeof(b), "  up "); p += a_fmt_u64(b + p, sizeof(b) - p, s); a_append(b, &p, sizeof(b), " s");
-        term_println_c(b, 0);
-    } else if (u_strcmp(cmd, "mem") == 0) {
+    } else if (u_strcmp(c, "mem") == 0) {
         OliveSysInfo si; a_memset(&si, 0, sizeof(si)); sys_sysinfo(APP_CAP_SYSINFO, &si);
         u64 tot = si.total_mem_bytes / (1024 * 1024), fre = si.free_mem_bytes / (1024 * 1024);
         char b[80]; usize p = 0;
@@ -982,80 +1046,100 @@ static void exec_cmd(const char *raw) {
         a_append(b, &p, sizeof(b), " / total "); p += a_fmt_u64(b + p, sizeof(b) - p, tot);
         a_append(b, &p, sizeof(b), " MiB");
         term_println_c(b, 0);
-    } else if (u_strcmp(cmd, "cpus") == 0) print_diag(OLIVE_DIAG_CPUS, "CPU Cores:");
-    else if (u_strcmp(cmd, "lspci") == 0) print_diag(OLIVE_DIAG_PCI, "PCIe Devices:");
-    else if (u_strcmp(cmd, "gpu") == 0) print_diag(OLIVE_DIAG_GPU, "Graphics & Display Engine:");
-    else if (u_strcmp(cmd, "gpubench") == 0) cmd_gpubench();
-    else if (starts_with(cmd, "brightness")) cmd_brightness(cmd + 10);
-    else if (u_strcmp(cmd, "audio") == 0) print_diag(OLIVE_DIAG_AUDIO, "Audio (Intel HDA):");
-    else if (starts_with(cmd, "volume")) cmd_volume(cmd + 6);
-    else if (starts_with(cmd, "beep")) cmd_beep(cmd + 4);
-    else if (u_strcmp(cmd, "chime") == 0) {
+    } else if (u_strcmp(c, "cpus") == 0) print_diag(OLIVE_DIAG_CPUS, "CPU Cores:");
+    else if (u_strcmp(c, "lspci") == 0) print_diag(OLIVE_DIAG_PCI, "PCIe Devices:");
+    else if (u_strcmp(c, "gpu") == 0) print_diag(OLIVE_DIAG_GPU, "Graphics & Display Engine:");
+    else if (u_strcmp(c, "gpubench") == 0) cmd_gpubench();
+    else if (u_strcmp(c, "brightness") == 0) cmd_brightness(skip_ws(cmd + 10));
+    else if (u_strcmp(c, "audio") == 0) print_diag(OLIVE_DIAG_AUDIO, "Audio (Intel HDA):");
+    else if (u_strcmp(c, "volume") == 0) cmd_volume(skip_ws(cmd + 6));
+    else if (u_strcmp(c, "beep") == 0) cmd_beep(skip_ws(cmd + 4));
+    else if (u_strcmp(c, "chime") == 0) {
         i64 rc = sys_audio_ctl(APP_CAP_SYSINFO, OLIVE_AUDIO_OP_PLAY_CHIME, 0, 0);
         term_println_c(rc == OLIVE_OK ? "  playing Olive chime" : "  audio unavailable", rc == OLIVE_OK ? 1 : 4);
     }
-    else if (u_strcmp(cmd, "lsblk") == 0) print_diag(OLIVE_DIAG_STORAGE, "Storage (UFS / NVMe / USB):");
-    else if (starts_with(cmd, "acpi")) cmd_acpi(cmd + 4);
-    else if (starts_with(cmd, "diskls")) cmd_diskls(cmd + 6);
-    else if (starts_with(cmd, "diskcat")) cmd_diskcat(cmd + 7);
-    else if (u_strcmp(cmd, "lsusb") == 0 || u_strcmp(cmd, "usb") == 0) print_diag(OLIVE_DIAG_USB, "USB xHCI:");
-    else if (u_strcmp(cmd, "input") == 0) print_diag(OLIVE_DIAG_INPUT, "Input & Touchpad:");
-    else if (u_strcmp(cmd, "ps") == 0) print_diag(OLIVE_DIAG_PROCS, "Threads:");
-    else if (u_strcmp(cmd, "caps") == 0) print_diag(OLIVE_DIAG_CAPS, "Capabilities (isolated app-terminal):");
-    else if (u_strcmp(cmd, "klog") == 0) { g_mirror_serial = false; print_diag(OLIVE_DIAG_KLOG, "Kernel Log:"); g_mirror_serial = true; }
-    else if (starts_with(cmd, "echo")) term_println_c(skip_ws(cmd + 4), 0);
-    else if (u_strcmp(cmd, "ls") == 0) cmd_ls();
-    else if (starts_with(cmd, "cat")) cmd_cat(skip_ws(cmd + 3));
-    else if (starts_with(cmd, "write")) cmd_write(skip_ws(cmd + 5));
-    else if (starts_with(cmd, "rm")) cmd_rm(skip_ws(cmd + 2));
-    else if (u_strcmp(cmd, "ipcbench") == 0) cmd_ipcbench();
-    else if (u_strcmp(cmd, "fputest") == 0) cmd_fputest();
-    else if (u_strcmp(cmd, "sectest") == 0) cmd_sectest();
-    else if (u_strcmp(cmd, "faultstorm") == 0) cmd_faultstorm();
-    else if (u_strcmp(cmd, "net") == 0) cmd_net();
-    else if (starts_with(cmd, "wifi")) cmd_wifi(cmd + 4);
-    else if (starts_with(cmd, "ping")) cmd_ping(skip_ws(cmd + 4));
-    else if (starts_with(cmd, "nslookup")) cmd_nslookup(skip_ws(cmd + 8));
-    else if (starts_with(cmd, "curl")) cmd_curl(skip_ws(cmd + 4));
-    else if (starts_with(cmd, "open")) {
-        int id = find_app_id(skip_ws(cmd + 4));
+    else if (u_strcmp(c, "lsblk") == 0) print_diag(OLIVE_DIAG_STORAGE, "Storage (UFS / NVMe / USB):");
+    else if (u_strcmp(c, "acpi") == 0) cmd_acpi(skip_ws(cmd + 4));
+    else if (u_strcmp(c, "diskls") == 0) cmd_diskls(skip_ws(cmd + 6));
+    else if (u_strcmp(c, "diskcat") == 0) cmd_diskcat(skip_ws(cmd + 7));
+    else if (u_strcmp(c, "lsusb") == 0 || u_strcmp(c, "usb") == 0) print_diag(OLIVE_DIAG_USB, "USB xHCI:");
+    else if (u_strcmp(c, "input") == 0) print_diag(OLIVE_DIAG_INPUT, "Input & Touchpad:");
+    else if (u_strcmp(c, "ps") == 0) print_diag(OLIVE_DIAG_PROCS, "Threads:");
+    else if (u_strcmp(c, "caps") == 0) print_diag(OLIVE_DIAG_CAPS, "Capabilities (isolated app-terminal):");
+    else if (u_strcmp(c, "klog") == 0) print_diag(OLIVE_DIAG_KLOG, "Kernel Log:");
+    else if (u_strcmp(c, "write") == 0) cmd_write(skip_ws(cmd + 5));
+    else if (u_strcmp(c, "ipcbench") == 0) cmd_ipcbench();
+    else if (u_strcmp(c, "fputest") == 0) cmd_fputest();
+    else if (u_strcmp(c, "sectest") == 0) cmd_sectest();
+    else if (u_strcmp(c, "faultstorm") == 0) cmd_faultstorm();
+    else if (u_strcmp(c, "net") == 0) cmd_net();
+    else if (u_strcmp(c, "wifi") == 0) cmd_wifi(skip_ws(cmd + 4));
+    else if (u_strcmp(c, "ping") == 0) cmd_ping(argc >= 2 ? argv[1] : "");
+    else if (u_strcmp(c, "nslookup") == 0) cmd_nslookup(argc >= 2 ? argv[1] : "");
+    else if (u_strcmp(c, "curl") == 0) cmd_curl(argc >= 2 ? argv[1] : "");
+    else if (u_strcmp(c, "open") == 0) {
+        int id = argc >= 2 ? find_app_id(argv[1]) : -1;
         if (id >= 0) app_open_app((AppId)id, NULL);
         else term_println_c("  unknown app (type 'apps')", 4);
-    } else if (starts_with(cmd, "kill")) {
-        int id = find_app_id(skip_ws(cmd + 4));
+    } else if (u_strcmp(c, "kill") == 0) {
+        int id = argc >= 2 ? find_app_id(argv[1]) : -1;
         if (id >= 0) app_send_action(ACT_KILL_APP, id, NULL);
         else term_println_c("  usage: kill <app>", 4);
-    } else if (starts_with(cmd, "crash")) {
-        const char *m = skip_ws(cmd + 5);
-        if (u_strcmp(m, "div0") == 0) { volatile u64 a = 1, b = 0; volatile u64 c = a / b; (void)c; }
+    } else if (u_strcmp(c, "crash") == 0) {
+        const char *m = argc >= 2 ? argv[1] : "";
+        if (u_strcmp(m, "div0") == 0) { volatile u64 a = 1, b = 0; volatile u64 r = a / b; (void)r; }
         else if (u_strcmp(m, "ud") == 0) { __asm__ volatile("ud2"); }
         else { volatile u64 *bad = (volatile u64 *)0; *bad = 0xDEADULL; }
-    } else if (starts_with(cmd, "theme")) {
-        const char *a = skip_ws(cmd + 5);
-        if (a[0] >= '0' && a[0] <= '3') app_send_action(ACT_SET_THEME, a[0] - '0', NULL);
+    } else if (u_strcmp(c, "theme") == 0) {
+        if (argc >= 2 && argv[1][0] >= '0' && argv[1][0] <= '3') app_send_action(ACT_SET_THEME, argv[1][0] - '0', NULL);
         else term_println_c("  0=Olive Grove  1=Midnight Aurora  2=Desert Dusk  3=Ivory Terrace", 3);
-    } else if (starts_with(cmd, "wallpaper")) {
-        const char *a = skip_ws(cmd + 9);
-        if (a[0] >= '0' && a[0] <= '8') app_send_action(ACT_SET_WALLPAPER, a[0] - '0', NULL);
+    } else if (u_strcmp(c, "wallpaper") == 0) {
+        if (argc >= 2 && argv[1][0] >= '0' && argv[1][0] <= '8') app_send_action(ACT_SET_WALLPAPER, argv[1][0] - '0', NULL);
         else term_println_c("  usage: wallpaper <0..8>", 4);
-    } else if (u_strcmp(cmd, "bootsplash") == 0) {
+    } else if (u_strcmp(c, "bootsplash") == 0) {
         app_send_action(ACT_REPLAY_SPLASH, 0, NULL);
-    } else if (u_strcmp(cmd, "fps") == 0) {
+    } else if (u_strcmp(c, "fps") == 0) {
         char line[96]; usize lp = 0;
         a_append(line, &lp, sizeof(line), "  Display: "); lp += a_fmt_u64(line + lp, sizeof(line) - lp, g_shm->wm_fps);
         a_append(line, &lp, sizeof(line), " fps  frame="); lp += a_fmt_u64(line + lp, sizeof(line) - lp, g_shm->wm_frame_us / 1000U);
         a_append(line, &lp, sizeof(line), "ms  dirty="); lp += a_fmt_u64(line + lp, sizeof(line) - lp, g_shm->wm_dirty_pct);
         a_append(line, &lp, sizeof(line), "%");
         term_println_c(line, 3);
-    } else if (u_strcmp(cmd, "reboot") == 0) {
-        term_println_c("Rebooting...", 4);
-        app_send_action(ACT_REBOOT, 0, NULL);
-    } else if (u_strcmp(cmd, "shutdown") == 0) {
-        term_println_c("Shutting down...", 4);
-        app_send_action(ACT_POWEROFF, 0, NULL);
     } else {
-        term_println_c("  unknown command (type 'help')", 5);
+        handled = false;
     }
+
+    g_hook_out = prev_out;
+    g_hook_err = prev_err;
+    return handled ? 0 : -1;
+}
+
+static void exec_cmd(const char *raw) {
+    const char *cmd = skip_ws(raw);
+    char prompt[48];
+    psh_prompt(&g_sh, prompt, sizeof(prompt));
+    char echo[TERM_MAX_COLS]; usize ep = 0;
+    a_append(echo, &ep, sizeof(echo), prompt);
+    a_append(echo, &ep, sizeof(echo), cmd);
+    push_line(echo, 1);
+    serial_write_chunked(echo, u_strlen(echo));
+    sys_debug_write(APP_CAP_CONSOLE, "\n", 1);
+
+    if (!*cmd) return;
+    if (g_hist_cnt == 0 || u_strcmp(g_hist[g_hist_cnt - 1], cmd) != 0) {
+        if (g_hist_cnt >= HIST_MAX) {
+            for (int i = 1; i < HIST_MAX; i++) a_strcpy(g_hist[i - 1], g_hist[i], TERM_INPUT_MAX);
+            g_hist_cnt = HIST_MAX - 1;
+        }
+        a_strcpy(g_hist[g_hist_cnt++], cmd, TERM_INPUT_MAX);
+    }
+    psh_hist_push(&g_sh, cmd);
+    g_hist_pos = -1;
+
+    bool suppress_klog_serial = (u_strcmp(cmd, "klog") == 0 || u_strcmp(cmd, "dmesg") == 0);
+    if (suppress_klog_serial) g_mirror_serial = false;
+    (void)psh_exec(&g_sh, cmd);
+    if (suppress_klog_serial) g_mirror_serial = true;
 }
 
 static void term_init(void) {
@@ -1063,9 +1147,31 @@ static void term_init(void) {
     g_scroll = 0;
     g_in_len = 0;
     g_input[0] = 0;
-    push_line("Olive Desktop Terminal  //  Isolated Ring 3 Process", 1);
-    push_line("Own CR3 + CapTable + Crash Shield  |  IPC -> desktop -> ramfs/netd", 2);
-    push_line("Type 'help', 'apps', or 'open crashlab' (Alt+Space opens All Apps).", 3);
+    PosixShOps ops;
+    a_memset(&ops, 0, sizeof(ops));
+    ops.write_out = term_sh_write;
+    ops.clear_screen = term_sh_clear;
+    ops.fs_list = term_sh_fs_list;
+    ops.fs_read = term_sh_fs_read;
+    ops.fs_write = term_sh_fs_write;
+    ops.fs_remove = term_sh_fs_rm;
+    ops.fs_mkdir = term_sh_fs_mkdir;
+    ops.fs_chmod = term_sh_fs_chmod;
+    ops.stor_info = term_sh_stor_info;
+    ops.stor_list = term_sh_stor_list;
+    ops.stor_read = term_sh_stor_read;
+    ops.get_sysinfo = term_sh_sysinfo;
+    ops.get_diag = term_sh_diag;
+    ops.get_time_ns = term_sh_time;
+    ops.sleep_ms = term_sh_sleep;
+    ops.get_pid = term_sh_pid;
+    ops.power_action = term_sh_power;
+    ops.native_hook = term_native_hook;
+    psh_init(&g_sh, &ops);
+
+    push_line("Olive Desktop Terminal  //  Isolated Ring 3 POSIX Shell", 1);
+    push_line("Own CR3 + CapTable + Crash Shield  |  Unified / RAMFS + /mnt/volN (RO)", 2);
+    push_line("Type 'help', 'help posix', 'ls', or 'sh /home/demo.sh'.", 3);
     push_line("", 0);
     app_set_tick(500);
 }
@@ -1110,14 +1216,28 @@ static void term_draw(i32 w, i32 h) {
     }
 
     /* Prompt line */
+    char prompt[48];
+    psh_prompt(&g_sh, prompt, sizeof(prompt));
     i32 py = body_h - 24;
-    i32 px = agfx_draw_text(&g_font_mono13, 14, py, "olive> ", g_th->accent);
+    i32 px = agfx_draw_text(&g_font_mono13, 14, py, prompt, g_th->accent);
     px = agfx_draw_textn(&g_font_mono13, px, py, g_input, g_in_len, g_th->text_primary);
     if (g_blink_on) agfx_fill_rect(px + 2, py + 1, 7, 15, g_th->accent);
 }
 
 static void term_key(u32 key, u32 mods) {
     if ((mods & OLIVE_MOD_CTRL) && (key == 'l' || key == 'L')) { g_line_count = 0; g_scroll = 0; return; }
+    if ((mods & OLIVE_MOD_CTRL) && (key == 'c' || key == 'C')) {
+        char prompt[48]; psh_prompt(&g_sh, prompt, sizeof(prompt));
+        char ln[TERM_MAX_COLS]; usize lp = 0;
+        a_append(ln, &lp, sizeof(ln), prompt); a_append(ln, &lp, sizeof(ln), g_input);
+        a_append(ln, &lp, sizeof(ln), "^C");
+        push_line(ln, 2);
+        g_in_len = 0; g_input[0] = 0; g_hist_pos = -1;
+        return;
+    }
+    if ((mods & OLIVE_MOD_CTRL) && (key == 'u' || key == 'U')) {
+        g_in_len = 0; g_input[0] = 0; return;
+    }
     if (key == '\n' || key == '\r') {
         g_input[g_in_len] = 0;
         exec_cmd(g_input);

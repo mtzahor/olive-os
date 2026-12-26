@@ -8,6 +8,7 @@
 #include <olive/syscall.h>
 #include <olive/wp_pak.h>
 #include <olive/wm_proto.h>
+#include <olive/ramfs.h>
 #include "themes_data.h"
 #include "fonts_aa.h"
 
@@ -231,6 +232,9 @@ bool netd_http_fetch_vmo(const char *url, u32 vmo_cap, OliveHttpResp *resp_va);
 void gui_fmt_ipv4(u32 ip, char *buf, usize cap);
 
 i64 ramfs_list_names(char names[][24], u32 sizes[], i32 max_files);
+i64 ramfs_list_ex(RamfsEntry *out, i32 max_entries);
 i64 ramfs_read_file(const char *name, char *out, usize cap);
 i64 ramfs_write_file(const char *name, const char *data, usize len);
 i64 ramfs_remove_file(const char *name);
+i64 ramfs_mkdir(const char *name);
+i64 ramfs_chmod(const char *name, u16 mode);

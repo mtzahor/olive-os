@@ -30,31 +30,35 @@ static i64 ramfs_send_op(u64 tag, const void *data, usize len) {
     return sys_chan_send(INIT_CAP_RAMFS, &msg);
 }
 
-i64 ramfs_list_names(char names[][24], u32 sizes[], i32 max_files) {
-    if (!g_has_ramfs) return 0;
-    if (ramfs_send_op(RAMFS_OP_LIST, NULL, 0) != OLIVE_OK) return -1;
+i64 ramfs_list_ex(RamfsEntry *out, i32 max_entries) {
+    if (!g_has_ramfs || !out || max_entries <= 0) return 0;
+    if (ramfs_send_op(RAMFS_OP_LIST_EX, NULL, 0) != OLIVE_OK) return -1;
     i32 cnt = 0;
     for (;;) {
         OliveMsg rx;
         if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK) return -1;
         if (rx.tag == RAMFS_TAG_DONE) break;
         if (rx.tag == RAMFS_TAG_ERR) return -1;
-        if (rx.tag == RAMFS_TAG_RESP && cnt < max_files) {
-            char line[OLIVE_MSG_MAX_DATA + 1];
-            u32 n = rx.data_len < OLIVE_MSG_MAX_DATA ? rx.data_len : OLIVE_MSG_MAX_DATA;
-            g_memcpy(line, rx.data, n);
-            line[n] = 0;
-            const char *p = line;
-            while (*p == ' ') p++;
-            usize np = 0;
-            while (*p && *p != ' ' && np < 22) names[cnt][np++] = *p++;
-            names[cnt][np] = 0;
-            while (*p == ' ') p++;
-            u32 sz = 0;
-            while (*p >= '0' && *p <= '9') { sz = sz * 10 + (u32)(*p - '0'); p++; }
-            sizes[cnt] = sz;
+        if (rx.tag == RAMFS_TAG_RESP && rx.data_len >= sizeof(RamfsEntry) && cnt < max_entries) {
+            g_memcpy(&out[cnt], rx.data, sizeof(RamfsEntry));
+            out[cnt].name[RAMFS_MAX_NAME - 1] = 0;
             cnt++;
         }
+    }
+    return cnt;
+}
+
+i64 ramfs_list_names(char names[][24], u32 sizes[], i32 max_files) {
+    if (!g_has_ramfs || max_files <= 0) return 0;
+    static RamfsEntry s_ents[RAMFS_MAX_FILES];
+    i64 total = ramfs_list_ex(s_ents, RAMFS_MAX_FILES);
+    if (total < 0) return -1;
+    i32 cnt = 0;
+    for (i64 i = 0; i < total && cnt < max_files; i++) {
+        if (s_ents[i].flags & RAMFS_FLAG_DIR) continue;
+        g_strcpy_lim(names[cnt], s_ents[i].name, 24);
+        sizes[cnt] = s_ents[i].size;
+        cnt++;
     }
     return cnt;
 }
@@ -110,6 +114,30 @@ i64 ramfs_write_file(const char *name, const char *data, usize len) {
 i64 ramfs_remove_file(const char *name) {
     if (!g_has_ramfs) return -1;
     if (ramfs_send_op(RAMFS_OP_REMOVE, name, u_strlen(name)) != OLIVE_OK) return -1;
+    OliveMsg rx;
+    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK || rx.tag != RAMFS_TAG_DONE) return -1;
+    return OLIVE_OK;
+}
+
+i64 ramfs_mkdir(const char *name) {
+    if (!g_has_ramfs) return -1;
+    usize nlen = u_strlen(name);
+    if (nlen == 0 || nlen >= RAMFS_MAX_NAME) return -1;
+    if (ramfs_send_op(RAMFS_OP_MKDIR, name, nlen) != OLIVE_OK) return -1;
+    OliveMsg rx;
+    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK || rx.tag != RAMFS_TAG_DONE) return -1;
+    return OLIVE_OK;
+}
+
+i64 ramfs_chmod(const char *name, u16 mode) {
+    if (!g_has_ramfs) return -1;
+    usize nlen = u_strlen(name);
+    if (nlen == 0 || nlen >= RAMFS_MAX_NAME || nlen + 2 > OLIVE_MSG_MAX_DATA) return -1;
+    u8 pkt[OLIVE_MSG_MAX_DATA];
+    pkt[0] = (u8)(mode & 0xFFU);
+    pkt[1] = (u8)((mode >> 8) & 0xFFU);
+    g_memcpy(pkt + 2, name, nlen);
+    if (ramfs_send_op(RAMFS_OP_CHMOD, pkt, 2 + nlen) != OLIVE_OK) return -1;
     OliveMsg rx;
     if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK || rx.tag != RAMFS_TAG_DONE) return -1;
     return OLIVE_OK;
@@ -639,6 +667,43 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
             i64 rc = ramfs_remove_file(req.arg);
             rep.status = (i32)rc;
             if (rc != OLIVE_OK) g_strcpy_lim(rep.err, "remove failed", sizeof(rep.err));
+        }
+        break;
+
+    case RPC_FS_LIST_EX:
+        if (!meta->needs_fs || !g_has_ramfs) break;
+        {
+            static RamfsEntry s_ents[RAMFS_MAX_FILES];
+            i64 cnt = ramfs_list_ex(s_ents, RAMFS_MAX_FILES);
+            if (cnt < 0) { rep.status = (i32)cnt; break; }
+            usize bytes = (usize)cnt * sizeof(RamfsEntry);
+            if (bytes > OLIVE_RPC_BUF_SZ) {
+                cnt = (i64)(OLIVE_RPC_BUF_SZ / sizeof(RamfsEntry));
+                bytes = (usize)cnt * sizeof(RamfsEntry);
+            }
+            if (bytes > 0) g_memcpy(a->shm->rpc_buf, s_ents, bytes);
+            a->shm->rpc_len = (u32)bytes;
+            rep.status = OLIVE_OK;
+            rep.v0 = (u32)cnt;
+            rep.len = (u32)bytes;
+        }
+        break;
+
+    case RPC_FS_MKDIR:
+        if (!meta->needs_fs || !g_has_ramfs) break;
+        {
+            i64 rc = ramfs_mkdir(req.arg);
+            rep.status = (i32)rc;
+            if (rc != OLIVE_OK) g_strcpy_lim(rep.err, "mkdir failed", sizeof(rep.err));
+        }
+        break;
+
+    case RPC_FS_CHMOD:
+        if (!meta->needs_fs || !g_has_ramfs) break;
+        {
+            i64 rc = ramfs_chmod(req.arg, (u16)(req.len & 07777U));
+            rep.status = (i32)rc;
+            if (rc != OLIVE_OK) g_strcpy_lim(rep.err, "chmod failed", sizeof(rep.err));
         }
         break;
 
