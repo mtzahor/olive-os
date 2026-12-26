@@ -33,6 +33,12 @@ typedef struct {
 #define EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID \
     { 0x0964E5B22, 0x6459, 0x11d2, { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B } }
 
+#define EFI_DEVICE_PATH_PROTOCOL_GUID \
+    { 0x09576E91, 0x6D3F, 0x11D2, { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B } }
+
+#define EFI_BLOCK_IO_PROTOCOL_GUID \
+    { 0x964E5B21, 0x6459, 0x11D2, { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B } }
+
 #define EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID \
     { 0x9042A9DE, 0x23DC, 0x4A38, { 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A } }
 
@@ -187,7 +193,30 @@ typedef struct {
     void             *Unload;
 } EFI_LOADED_IMAGE_PROTOCOL;
 
-#define EFI_FILE_MODE_READ 0x0000000000000001ULL
+#define EFI_FILE_MODE_READ   0x0000000000000001ULL
+#define EFI_FILE_MODE_WRITE  0x0000000000000002ULL
+#define EFI_FILE_MODE_CREATE 0x8000000000000000ULL
+
+typedef struct {
+    u32     MediaId;
+    BOOLEAN RemovableMedia;
+    BOOLEAN MediaPresent;
+    BOOLEAN LogicalPartition;
+    BOOLEAN ReadOnly;
+    BOOLEAN WriteCaching;
+    u32     BlockSize;
+    u32     IoAlign;
+    u64     LastBlock;
+} EFI_BLOCK_IO_MEDIA;
+
+typedef struct {
+    u64                 Revision;
+    EFI_BLOCK_IO_MEDIA *Media;
+    void               *Reset;
+    void               *ReadBlocks;
+    void               *WriteBlocks;
+    void               *FlushBlocks;
+} EFI_BLOCK_IO_PROTOCOL;
 
 typedef struct EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;
 struct EFI_FILE_PROTOCOL {

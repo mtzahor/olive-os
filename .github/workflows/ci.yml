@@ -30,8 +30,8 @@ jobs:
       - name: Build and run QEMU end-to-end test
         run: make clean && make test
 
-      - name: Run QEMU warm-reset RAM marker persistence test
-        run: make warm-reset-test
+      - name: Run QEMU persistent boot log test suite
+        run: make bootlog-test
 
       - name: Upload built image
         if: success()

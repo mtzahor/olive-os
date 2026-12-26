@@ -1,23 +1,25 @@
-# Olive OS — N150 Warm-Reset RAM Marker Test (Step 1)
+# Olive OS — Persistent Boot Logging (Intel N150 & Mac)
 
-This build **does not write anything to disk yet**. It only probes four fixed RAM slots (`64 MiB`, `128 MiB`, `256 MiB`, `512 MiB`) before any UEFI allocations and reports on screen whether the marker survived a warm reset.
+Olive OS mirrors `klog` continuously into a reserved 64 KiB RAM region at `0x08000000` (verified to survive warm reset on the Intel N150). On the next warm boot, the UEFI bootloader validates that region before any allocations and saves it to `\LOG.TXT` (rotating the prior one to `\LOG.OLD`) **only on the volume it booted from**. The kernel has no storage write support.
 
 ## Laptop Test Steps
 
 1. Write `build/olive-esp.img` to your USB stick (or replace `\EFI\BOOT\BOOTX64.EFI` and `\EFI\OLIVE\*.ELF` on your existing Olive USB stick).
-2. **Cold boot** the N150 laptop from the USB stick.
-3. Wait for the Desktop and Terminal to appear. Near the top of Terminal you should see:
-   - `WARM-RESET RAM PROBE: COLD BOOT (no previous marker)`
-   - `This boot: id=0x...  seq=1  armed=... slot(s)`
-   - One line per slot (`slot 0` .. `slot 3`) with its `efi=` memory type and `armed=yes/no`
-   - `ACPI reset: ... (warm path: 0xCF9=0x06)`
-   - Note down (or photograph) the `id=0x...` value.
-4. Trigger a **warm reset**: run `reboot` in Terminal (or click Power → Restart). Do **not** power off.
-5. Let the laptop boot right back into Olive OS from the same USB stick.
-6. Read the probe block in Terminal (or run `ramprobe` anytime) and take a photo / note what it shows:
-   - `PASS - SURVIVED (X/Y slots)` with `Prev boot: id=0x... seq=1` matching Boot 1, **or**
-   - `ABSENT` / `CORRUPT` along with each slot's `efi=` type, `obs0=` value, and `armed=` status.
-   - Note the `ACPI reset:` line as well (it helps confirm whether `0xCF9=0x06` works cleanly on the N150).
+2. Boot the N150 laptop from USB.
+3. To capture a log manually:
+   - Run `savelog` in Terminal (triggers a clean warm reset via `0xCF9 = 0x06`).
+   - On the next boot, Terminal shows `PERSISTENT BOOT LOG: SAVED \LOG.TXT (...)` and Desktop shows a toast.
+   - Run `bootlog` anytime to inspect the current mirror, previous save status, and watchdog state.
+4. Automatic captures:
+   - **Kernel panic**: prints `[PANIC]`, flushes the RAM log, and warm-resets automatically.
+   - **System hang**: a 30-second heartbeat watchdog prints `[WATCHDOG]`, flushes the RAM log, and warm-resets automatically.
+5. Reading the logs on your Mac:
+   - **Normal FAT32 USB stick**: macOS auto-mounts it at `/Volumes/<NAME>/LOG.TXT` (and `LOG.OLD`).
+   - **Direct `olive-esp.img` flash (GPT EFI System Partition)**: run `diskutil list` to find the USB partition (e.g. `disk4s1`), then `diskutil mount disk4s1` to mount it under `/Volumes/OLIVE/LOG.TXT`.
+   - Attach or share `LOG.TXT` (or `LOG.OLD`) to debug N150 boot or driver issues.
 
-## Report Back
-Send a photo (or the lines) of Boot 2's Terminal output (or `ramprobe`). Step 2 (mirroring `klog`, panic/watchdog resets, `savelog`, and writing `LOG.TXT` / `LOG.OLD` to the boot volume only) starts after we confirm which RAM slot(s) survive on the N150.
+## Safety Guarantees
+- Never writes to any other disk or partition (verifies `LoadedImage->DeviceHandle`, `DevicePath`, `BlockIo`, writable media, and `\EFI\BOOT\BOOTX64.EFI` + `\EFI\OLIVE\KERNEL.ELF`).
+- Corrupted headers or checksums are ignored safely without touching existing logs.
+- Partly written logs recover both the CRC-verified prefix and printable trailing bytes.
+- Wi-Fi passwords in `wifi connect <ssid> <pass>` are redacted to `[REDACTED]` before mirroring, and derived keys are scrubbed from stack memory.

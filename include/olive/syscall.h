@@ -137,6 +137,13 @@ typedef enum {
 #define OLIVE_DIAG_ACPI      12
 #define OLIVE_DIAG_BOOTLOG   13
 
+/* SYS_REBOOT modes (a1) */
+#define OLIVE_REBOOT_NORMAL       0U
+#define OLIVE_REBOOT_SAVELOG      1U
+#define OLIVE_REBOOT_TEST_PANIC   2U
+#define OLIVE_REBOOT_TEST_CORRUPT 3U
+#define OLIVE_REBOOT_TEST_PARTIAL 4U
+
 /* Boot module indices */
 #define OLIVE_MOD_SHELL      0
 #define OLIVE_MOD_RAMFS      1

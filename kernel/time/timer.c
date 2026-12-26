@@ -6,6 +6,7 @@
 #include "mm/vmm.h"
 #include "sched/sched.h"
 #include "smp/smp.h"
+#include "console/bootlog.h"
 
 #define HPET_REG_CAP_ID     0x000
 #define HPET_REG_CONFIG     0x010
@@ -40,11 +41,15 @@ static void hpet_wait_ns(u64 ns) {
 }
 
 static void timer_irq_handler(InterruptFrame *frame) {
-    (void)frame;
     CpuLocal *cpu = smp_current();
     cpu->ticks++;
-    if (cpu->is_bsp) g_ticks++;
-    apic_eoi();
+    if (cpu->is_bsp) {
+        g_ticks++;
+        apic_eoi();
+        bootlog_watchdog_tick(frame ? frame->rip : 0ULL);
+    } else {
+        apic_eoi();
+    }
     sched_on_tick();
 }
 

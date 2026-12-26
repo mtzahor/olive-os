@@ -181,6 +181,7 @@ void wm_get_perf_stats(WmPerfStats *out);
 void wm_show_toast(const char *msg);
 void wm_open_power_menu(bool open);
 void wm_open_theme_menu(bool open);
+NORETURN void wm_shutdown_mode(bool reboot, u64 reboot_mode);
 NORETURN void wm_shutdown(bool reboot);
 void wm_set_brightness(u32 pct);
 void wm_set_hw_cursor_visible(bool visible);

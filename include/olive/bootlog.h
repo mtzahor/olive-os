@@ -2,89 +2,76 @@
 
 #include <olive/types.h>
 
-/* Warm-reset RAM marker & persistent boot log shared format (UEFI loader <-> kernel). */
+/* Persistent warm-reset boot log shared format (UEFI loader <-> kernel).
+ * Confirmed on both QEMU+OVMF and Intel N150 hardware: 0x08000000 (64 KiB) survives warm reset. */
 #define OLIVE_BOOTLOG_MAGIC         0x474F4C4556494C4FULL /* "OLIVELOG" */
-#define OLIVE_BOOTLOG_FMT_REV       1U
-#define OLIVE_BOOTLOG_SLOT_COUNT    4U
-#define OLIVE_BOOTLOG_PRIMARY_IDX   1U
-#define OLIVE_BOOTLOG_PRIMARY_SIZE  65536U /* 64 KiB (16 pages), reserved for klog mirror */
-#define OLIVE_BOOTLOG_PROBE_SIZE    4096U  /* 4 KiB (1 page) for auxiliary probe slots */
-
-/* Candidate physical addresses probed before any loader allocations */
-#define OLIVE_BOOTLOG_SLOT0_PHYS    0x04000000ULL /*  64 MiB ( 4 KiB) */
-#define OLIVE_BOOTLOG_SLOT1_PHYS    0x08000000ULL /* 128 MiB (64 KiB, primary) */
-#define OLIVE_BOOTLOG_SLOT2_PHYS    0x10000000ULL /* 256 MiB ( 4 KiB) */
-#define OLIVE_BOOTLOG_SLOT3_PHYS    0x20000000ULL /* 512 MiB ( 4 KiB, systems with >=512 MiB+) */
+#define OLIVE_BOOTLOG_FMT_REV       2U
+#define OLIVE_BOOTLOG_PHYS          0x08000000ULL         /* 128 MiB */
+#define OLIVE_BOOTLOG_SIZE          65536U                /* 64 KiB (16 pages) */
+#define OLIVE_BOOTLOG_DATA_CAP      (OLIVE_BOOTLOG_SIZE - 64U) /* 65472 bytes */
 
 /* OliveBootLogHeader.flags */
-#define OLIVE_BOOTLOG_FLAG_MARKER_ONLY  (1U << 0)
+#define OLIVE_BOOTLOG_FLAG_ACTIVE       (1U << 0)
 #define OLIVE_BOOTLOG_FLAG_CLEAN_REBOOT (1U << 1)
 #define OLIVE_BOOTLOG_FLAG_PANIC        (1U << 2)
 #define OLIVE_BOOTLOG_FLAG_WATCHDOG     (1U << 3)
+#define OLIVE_BOOTLOG_FLAG_WRAPPED      (1U << 4)
+#define OLIVE_BOOTLOG_FLAG_FINALIZED    (1U << 5)
 
 typedef enum {
     OLIVE_PROBE_UNAVAIL  = 0, /* address not in RAM or overlaps loader image */
     OLIVE_PROBE_ABSENT   = 1, /* in RAM, no magic (cold boot or cleared/overwritten) */
     OLIVE_PROBE_CORRUPT  = 2, /* magic matched, but rev/phys_addr/CRC invalid */
-    OLIVE_PROBE_SURVIVED = 3, /* magic + header CRC32 + payload CRC32 all valid */
+    OLIVE_PROBE_SURVIVED = 3, /* magic + header CRC32 + payload CRC32 (or committed prefix) valid */
 } OliveRamProbeStatus;
 
+typedef enum {
+    OLIVE_LOG_SAVE_NONE       = 0, /* no previous boot log present */
+    OLIVE_LOG_SAVE_OK         = 1, /* full verified log saved to \LOG.TXT */
+    OLIVE_LOG_SAVE_PARTIAL    = 2, /* partial log recovered and saved to \LOG.TXT */
+    OLIVE_LOG_SAVE_CORRUPT    = 3, /* magic matched but checksum/header invalid; ignored */
+    OLIVE_LOG_SAVE_READONLY   = 4, /* boot volume is read-only; nothing written */
+    OLIVE_LOG_SAVE_UNVERIFIED = 5, /* boot device handle could not be verified; nothing written */
+    OLIVE_LOG_SAVE_IOERR      = 6, /* UEFI filesystem write/flush failed */
+} OliveBootLogSaveStatus;
+
 typedef struct {
-    u64 magic;
-    u32 rev;
-    u32 hdr_crc32;
+    u64 magic;         /* OLIVE_BOOTLOG_MAGIC */
+    u32 rev;           /* OLIVE_BOOTLOG_FMT_REV */
+    u32 hdr_crc32;     /* IEEE CRC-32 of header with hdr_crc32=0 */
     u64 boot_id;
     u64 seq;
     u32 flags;
-    u32 data_len;
-    u32 data_cap;
-    u32 data_crc32;
-    u64 phys_addr;
-    u64 reserved;
+    u32 data_cap;      /* OLIVE_BOOTLOG_DATA_CAP */
+    u32 write_pos;     /* ring cursor in [0, data_cap) */
+    u32 data_len;      /* total valid bytes in payload (<= data_cap) */
+    u32 committed_len; /* chronological prefix covered by data_crc32 (<= data_len) */
+    u32 data_crc32;    /* IEEE CRC-32 of chronological bytes [0..committed_len) */
+    u64 phys_addr;     /* OLIVE_BOOTLOG_PHYS */
 } OliveBootLogHeader;
 
 _Static_assert(sizeof(OliveBootLogHeader) == 64, "OliveBootLogHeader must be 64 bytes");
 
 typedef struct {
-    u64 phys_addr;
-    u32 size_bytes;
-    u32 status;       /* OliveRamProbeStatus */
-    u32 efi_mem_type; /* EFI_MEMORY_TYPE or 0xFFFFFFFFU if not covered */
-    u32 reserved_ok;  /* 1 if reserved by loader as EfiLoaderData */
-    u64 observed_qword0;
-    u64 prev_boot_id;
-    u64 prev_seq;
-    u32 prev_flags;
-    u32 prev_data_len;
-} OliveRamProbeSlot;
+    u64  phys_addr;
+    u32  size_bytes;
+    u32  efi_mem_type;
+    u32  reserved_ok;
+    u32  probe_status;   /* OliveRamProbeStatus */
+    u32  save_status;    /* OliveBootLogSaveStatus */
+    u32  rotated_old;    /* 1 if previous LOG.TXT was rotated to LOG.OLD */
+    u32  saved_bytes;
+    u32  prev_flags;
+    u64  prev_boot_id;
+    u64  prev_seq;
+    u64  observed_qword0;
+    u64  save_efi_status;
+    char save_reason[64];
+} OliveBootLogBootInfo;
 
-typedef struct {
-    u32 slot_count;
-    u32 survived_count;
-    u32 eligible_count;
-    u32 reserved0;
-    OliveRamProbeSlot slots[OLIVE_BOOTLOG_SLOT_COUNT];
-} OliveRamProbeInfo;
-
-static inline u64 olive_bootlog_slot_addr(u32 idx) {
-    switch (idx) {
-    case 0:  return OLIVE_BOOTLOG_SLOT0_PHYS;
-    case 1:  return OLIVE_BOOTLOG_SLOT1_PHYS;
-    case 2:  return OLIVE_BOOTLOG_SLOT2_PHYS;
-    case 3:  return OLIVE_BOOTLOG_SLOT3_PHYS;
-    default: return 0;
-    }
-}
-
-static inline u32 olive_bootlog_slot_size(u32 idx) {
-    if (idx == OLIVE_BOOTLOG_PRIMARY_IDX) return OLIVE_BOOTLOG_PRIMARY_SIZE;
-    if (idx < OLIVE_BOOTLOG_SLOT_COUNT) return OLIVE_BOOTLOG_PROBE_SIZE;
-    return 0;
-}
-
-static inline u32 olive_crc32(const void *data, usize len) {
+static inline u32 olive_crc32_update(u32 crc_state, const void *data, usize len) {
     const u8 *p = (const u8 *)data;
-    u32 crc = 0xFFFFFFFFU;
+    u32 crc = crc_state;
     for (usize i = 0; i < len; i++) {
         crc ^= (u32)p[i];
         for (int b = 0; b < 8; b++) {
@@ -92,7 +79,11 @@ static inline u32 olive_crc32(const void *data, usize len) {
             crc = (crc >> 1) ^ (0xEDB88320U & mask);
         }
     }
-    return ~crc;
+    return crc;
+}
+
+static inline u32 olive_crc32(const void *data, usize len) {
+    return ~olive_crc32_update(0xFFFFFFFFU, data, len);
 }
 
 static inline u32 olive_bootlog_hdr_crc(const OliveBootLogHeader *h) {

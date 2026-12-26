@@ -84,14 +84,14 @@ int main(void) {
         g_memset(pbuf, 0, sizeof(pbuf));
         i64 pn = sys_diag_text(INIT_CAP_SYSINFO, OLIVE_DIAG_BOOTLOG, pbuf, sizeof(pbuf) - 1);
         if (pn > 0) {
-            const char *needle = "PASS - SURVIVED";
-            for (i64 i = 0; i + 15 <= pn; i++) {
+            const char *needle = "SAVED";
+            for (i64 i = 0; i + 5 <= pn; i++) {
                 bool match = true;
-                for (i64 j = 0; j < 15; j++) {
+                for (i64 j = 0; j < 5; j++) {
                     if (pbuf[i + j] != needle[j]) { match = false; break; }
                 }
                 if (match) {
-                    wm_show_toast("RAM marker SURVIVED warm reset!");
+                    wm_show_toast("Boot log saved to LOG.TXT");
                     break;
                 }
             }

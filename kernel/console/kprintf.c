@@ -1,8 +1,10 @@
 #include "kprintf.h"
+#include "bootlog.h"
 #include "serial.h"
 #include "fb.h"
 #include "arch/x86_64/cpu.h"
 #include "sync/spinlock.h"
+#include "time/timer.h"
 #include <stdarg.h>
 
 #define KLOG_CAP 16384
@@ -11,11 +13,13 @@ static Spinlock g_con_lock = SPINLOCK_INIT;
 static char g_klog[KLOG_CAP];
 static usize g_klog_head = 0;
 static usize g_klog_len = 0;
+static volatile u32 g_in_panic = 0;
 
 static void klog_push(char c) {
     g_klog[g_klog_head] = c;
     g_klog_head = (g_klog_head + 1) % KLOG_CAP;
     if (g_klog_len < KLOG_CAP) g_klog_len++;
+    bootlog_push_locked(c);
 }
 
 static void emit_char_locked(char c) {
@@ -153,6 +157,12 @@ usize klog_copy(char *dst, usize max_len) {
 
 NORETURN void kpanic(const char *fmt, ...) {
     cli();
+    if (__atomic_exchange_n(&g_in_panic, 1U, __ATOMIC_SEQ_CST) != 0) {
+        for (;;) {
+            cli();
+            hlt();
+        }
+    }
     /* Force exit splash/GUI so kernel panics are always visible on screen */
     fb_set_gui_active(false);
     fb_set_splash_mode(false);
@@ -164,9 +174,10 @@ NORETURN void kpanic(const char *fmt, ...) {
     va_start(ap, fmt);
     kvprintf_locked(fmt, ap);
     va_end(ap);
-    emit_str_locked("\n[PANIC] System halted.\n");
-    for (;;) {
-        cli();
-        hlt();
+    emit_str_locked("\n[PANIC] Flushing boot log and triggering warm reset...\n");
+    bootlog_flush_locked();
+    if (timer_tsc_freq_hz() > 0) {
+        timer_busy_wait_us(200000);
     }
+    bootlog_warm_reset(OLIVE_BOOTLOG_FLAG_PANIC);
 }

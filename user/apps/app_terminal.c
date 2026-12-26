@@ -170,6 +170,7 @@ static void cmd_wifi(const char *arg) {
         (void)parse_tok(rest, ctl.pass, sizeof(ctl.pass));
         if (!ctl.ssid[0]) { term_println_c("  usage: wifi connect <ssid> [pass]", 4); return; }
         i64 rc = rpc_wifi_ctl(&ctl);
+        for (volatile usize zi = 0; zi < sizeof(ctl.pass); zi++) ((volatile char *)ctl.pass)[zi] = 0;
         if (rc != OLIVE_OK) { term_println_c(ctl.status[0] ? ctl.status : "  WiFi failed", 5); return; }
         term_println_c(ctl.status[0] ? ctl.status : "  Connected", 1);
         OliveNetStatus ns; char derr[64]; a_memset(derr, 0, sizeof(derr));
@@ -793,6 +794,10 @@ static void cmd_sectest(void) {
                        "RO sysinfo rejects poweroff", &fails);
             sec_expect(syscall4(SYS_REBOOT, (u32)ro_sys, 0, 0, 0) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects reboot", &fails);
+            sec_expect(syscall4(SYS_REBOOT, (u32)ro_sys, OLIVE_REBOOT_SAVELOG, 0, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects savelog reboot", &fails);
+            sec_expect(syscall4(SYS_REBOOT, (u32)ro_sys, OLIVE_REBOOT_TEST_PANIC, 0, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects test panic reboot", &fails);
             sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_POWEROFF, 0) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects acpi_ctl power action", &fails);
             sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_CLEAR_PM1_STS, 0, 0) == OLIVE_ERR_ACCESS,
@@ -1243,7 +1248,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
             term_println_c("POSIX:    sh  ls  cd  pwd  mkdir  cp  mv  rm  cat  grep  sed  awk  sort  wc  find  base64", 1);
             term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  audio  volume  beep  chime  acpi", 0);
             term_println_c("Storage:  lsblk  diskls [vol] [path]  diskcat <vol> <path>  (/mnt/vol0 in POSIX)", 0);
-            term_println_c("Diag:     input  klog  ramprobe  ipcbench  fputest  sectest  faultstorm", 0);
+            term_println_c("Diag:     input  klog  bootlog  savelog  ipcbench  fputest  sectest  faultstorm", 0);
             term_println_c("Apps:     open <name>  kill <name>  crash [pf|div0|ud]", 0);
             term_println_c("Desktop:  theme <0-3>  wallpaper <0-8>  bootsplash  fps  clear", 0);
             term_println_c("Network:  net  wifi [scan|connect|disconnect]  ping  nslookup  curl", 0);
@@ -1307,7 +1312,20 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
     else if (u_strcmp(c, "ps") == 0) print_diag(OLIVE_DIAG_PROCS, "Threads:");
     else if (u_strcmp(c, "caps") == 0) print_diag(OLIVE_DIAG_CAPS, "Capabilities (isolated app-terminal):");
     else if (u_strcmp(c, "klog") == 0) print_diag(OLIVE_DIAG_KLOG, "Kernel Log:");
-    else if (u_strcmp(c, "ramprobe") == 0) print_diag(OLIVE_DIAG_BOOTLOG, "Warm-Reset RAM Marker Probe:");
+    else if (u_strcmp(c, "ramprobe") == 0 || u_strcmp(c, "bootlog") == 0) print_diag(OLIVE_DIAG_BOOTLOG, "Persistent Boot Log:");
+    else if (u_strcmp(c, "savelog") == 0) {
+        term_println_c("Saving boot log via warm reset...", 1);
+        app_send_action(ACT_SAVELOG, 0, NULL);
+    } else if (u_strcmp(c, "testpanic") == 0) {
+        term_println_c("Triggering test kernel panic (warm reset)...", 4);
+        app_send_action(ACT_BOOTLOG_TEST, OLIVE_REBOOT_TEST_PANIC, NULL);
+    } else if (u_strcmp(c, "testcorrupt") == 0) {
+        term_println_c("Corrupting boot log checksum and warm resetting...", 4);
+        app_send_action(ACT_BOOTLOG_TEST, OLIVE_REBOOT_TEST_CORRUPT, NULL);
+    } else if (u_strcmp(c, "testpartial") == 0) {
+        term_println_c("Writing partial tail line and warm resetting...", 4);
+        app_send_action(ACT_BOOTLOG_TEST, OLIVE_REBOOT_TEST_PARTIAL, NULL);
+    }
     else if (u_strcmp(c, "ipcbench") == 0) cmd_ipcbench();
     else if (u_strcmp(c, "fputest") == 0) cmd_fputest();
     else if (u_strcmp(c, "sectest") == 0) cmd_sectest();
@@ -1353,26 +1371,56 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
     return handled ? 0 : -1;
 }
 
+static void redact_wifi_cmd(const char *src, char *dst, usize cap) {
+    a_strcpy(dst, src, cap);
+    const char *p = skip_ws(dst);
+    if (!starts_with(p, "wifi")) return;
+    p = skip_ws(p + 4);
+    if (!starts_with(p, "connect")) return;
+    p = skip_ws(p + 7);
+    if (!*p) return;
+    /* Skip SSID token */
+    if (*p == '"' || *p == '\'') {
+        char q = *p++;
+        while (*p && *p != q) p++;
+        if (*p) p++;
+    } else {
+        while (*p && *p != ' ' && *p != '\t') p++;
+    }
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return;
+    usize prefix_len = (usize)(p - dst);
+    const char *red = "[REDACTED]";
+    usize rp = 0;
+    while (red[rp] && prefix_len + rp + 1 < cap) {
+        dst[prefix_len + rp] = red[rp];
+        rp++;
+    }
+    dst[prefix_len + rp] = 0;
+}
+
 static void exec_cmd(const char *raw) {
     const char *cmd = skip_ws(raw);
+    char display_cmd[TERM_INPUT_MAX];
+    redact_wifi_cmd(cmd, display_cmd, sizeof(display_cmd));
     char prompt[48];
     psh_prompt(&g_sh, prompt, sizeof(prompt));
     char echo[TERM_MAX_COLS]; usize ep = 0;
     a_append(echo, &ep, sizeof(echo), prompt);
-    a_append(echo, &ep, sizeof(echo), cmd);
+    a_append(echo, &ep, sizeof(echo), display_cmd);
     push_line(echo, 1);
     serial_write_chunked(echo, u_strlen(echo));
     sys_debug_write(APP_CAP_CONSOLE, "\n", 1);
 
     if (!*cmd) return;
-    if (g_hist_cnt == 0 || u_strcmp(g_hist[g_hist_cnt - 1], cmd) != 0) {
+    if (g_hist_cnt == 0 || u_strcmp(g_hist[g_hist_cnt - 1], display_cmd) != 0) {
         if (g_hist_cnt >= HIST_MAX) {
             for (int i = 1; i < HIST_MAX; i++) a_strcpy(g_hist[i - 1], g_hist[i], TERM_INPUT_MAX);
             g_hist_cnt = HIST_MAX - 1;
         }
-        a_strcpy(g_hist[g_hist_cnt++], cmd, TERM_INPUT_MAX);
+        a_strcpy(g_hist[g_hist_cnt++], display_cmd, TERM_INPUT_MAX);
     }
-    psh_hist_push(&g_sh, cmd);
+    psh_hist_push(&g_sh, display_cmd);
     g_hist_pos = -1;
 
     bool suppress_klog_serial = (u_strcmp(cmd, "klog") == 0 || u_strcmp(cmd, "dmesg") == 0);
@@ -1435,10 +1483,10 @@ static void term_init(void) {
                 if (ch == '\n' || lp + 1 >= TERM_MAX_COLS) {
                     ln[lp] = 0;
                     u8 col = 0;
-                    if (term_has(ln, "PASS - SURVIVED")) col = 1;
-                    else if (term_has(ln, "CORRUPT")) col = 5;
+                    if (term_has(ln, "SAVED ")) col = 1;
+                    else if (term_has(ln, "IGNORED CORRUPT") || term_has(ln, "NOT SAVED")) col = 5;
                     else if (term_has(ln, "COLD BOOT")) col = 3;
-                    else if (term_has(ln, "Next step:")) col = 4;
+                    else if (term_has(ln, "Commands:")) col = 4;
                     push_line(ln, col);
                     lp = 0;
                     if (ch != '\n') ln[lp++] = ch;

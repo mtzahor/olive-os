@@ -19,10 +19,51 @@ void *memcpy(void *dst, const void *src, usize n) {
 static EFI_SYSTEM_TABLE *g_st = NULL;
 static EFI_BOOT_SERVICES *g_bs = NULL;
 static u8 g_early_mmap[65536];
+static u8 g_saved_log_raw[OLIVE_BOOTLOG_DATA_CAP];
+static u8 g_log_file_out[OLIVE_BOOTLOG_SIZE + 1024];
+static u8 g_old_log_buf[OLIVE_BOOTLOG_SIZE + 2048];
+static usize g_log_file_len = 0;
 
 static void puts16(const CHAR16 *s);
 static void put_hex64(u64 val);
 static void put_dec(u64 val);
+
+static void copy_reason(char dst[64], const char *src) {
+    usize i = 0;
+    while (src[i] && i < 63) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
+
+static void boot_app_str(char *buf, usize *pos, usize cap, const char *s) {
+    while (*s && *pos + 1 < cap) buf[(*pos)++] = *s++;
+    buf[*pos] = 0;
+}
+
+static void boot_app_u64_dec(char *buf, usize *pos, usize cap, u64 v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    else {
+        while (v > 0) {
+            tmp[n++] = (char)('0' + (v % 10ULL));
+            v /= 10ULL;
+        }
+    }
+    while (n > 0 && *pos + 1 < cap) buf[(*pos)++] = tmp[--n];
+    buf[*pos] = 0;
+}
+
+static void boot_app_u64_hex(char *buf, usize *pos, usize cap, u64 v, int digits) {
+    static const char hex[] = "0123456789abcdef";
+    boot_app_str(buf, pos, cap, "0x");
+    for (int i = digits - 1; i >= 0 && *pos + 1 < cap; i--) {
+        buf[(*pos)++] = hex[(v >> (i * 4)) & 0xFU];
+    }
+    buf[*pos] = 0;
+}
 
 static bool ranges_overlap(u64 a, u64 a_sz, u64 b, u64 b_sz) {
     if (a_sz == 0 || b_sz == 0) return false;
@@ -38,11 +79,24 @@ static bool is_ram_efi_type(u32 efi_type) {
            efi_type == EfiPersistentMemory;
 }
 
-/* Probe fixed RAM marker slots BEFORE any file reads or page allocations.
- * Step 1: read-only check + reserve eligible slots as EfiLoaderData; NO disk writes. */
-static void probe_warm_reset_markers(const EFI_LOADED_IMAGE_PROTOCOL *loaded, OliveRamProbeInfo *out) {
+static const char *log_reason_label(u32 flags, bool partial) {
+    if (flags & OLIVE_BOOTLOG_FLAG_PANIC) return partial ? "PANIC_PARTIAL" : "PANIC";
+    if (flags & OLIVE_BOOTLOG_FLAG_WATCHDOG) return partial ? "WATCHDOG_PARTIAL" : "WATCHDOG";
+    if (partial) return "PARTIAL";
+    if (flags & OLIVE_BOOTLOG_FLAG_CLEAN_REBOOT) return "CLEAN_REBOOT";
+    return "ACTIVE";
+}
+
+/* Phase A + B: read and validate previous boot log BEFORE any allocations or file reads,
+ * then reserve OLIVE_BOOTLOG_PHYS (64 KiB) as EfiLoaderData for this boot. */
+static void probe_and_reserve_bootlog(const EFI_LOADED_IMAGE_PROTOCOL *loaded, OliveBootLogBootInfo *out) {
     memset(out, 0, sizeof(*out));
-    out->slot_count = OLIVE_BOOTLOG_SLOT_COUNT;
+    g_log_file_len = 0;
+    out->phys_addr = OLIVE_BOOTLOG_PHYS;
+    out->size_bytes = OLIVE_BOOTLOG_SIZE;
+    out->efi_mem_type = 0xFFFFFFFFU;
+    out->probe_status = OLIVE_PROBE_UNAVAIL;
+    out->save_status = OLIVE_LOG_SAVE_NONE;
 
     UINTN mmap_sz = sizeof(g_early_mmap);
     UINTN map_key = 0;
@@ -51,104 +105,314 @@ static void probe_warm_reset_markers(const EFI_LOADED_IMAGE_PROTOCOL *loaded, Ol
     EFI_STATUS st = g_bs->GetMemoryMap(&mmap_sz, (EFI_MEMORY_DESCRIPTOR *)g_early_mmap,
                                        &map_key, &desc_sz, &desc_ver);
     if (EFI_ERROR(st) || desc_sz == 0) {
-        puts16(u"[OLIVE BOOT] RAM probe: GetMemoryMap failed (");
-        put_hex64(st);
-        puts16(u")\r\n");
+        copy_reason(out->save_reason, "GetMemoryMap failed");
+        puts16(u"[OLIVE BOOT] Boot log: GetMemoryMap failed\r\n");
         return;
     }
 
     u64 img_base = (u64)loaded->ImageBase;
     u64 img_size = loaded->ImageSize;
-    u64 best_seq = 0;
-    u64 best_boot_id = 0;
+    u64 phys = OLIVE_BOOTLOG_PHYS;
+    u64 size = OLIVE_BOOTLOG_SIZE;
+    if (ranges_overlap(phys, size, img_base, img_size)) {
+        copy_reason(out->save_reason, "region overlaps loader image");
+        puts16(u"[OLIVE BOOT] Boot log: region overlaps loader image\r\n");
+        return;
+    }
+    u64 end = phys + size;
+    for (UINTN off = 0; off + desc_sz <= mmap_sz; off += desc_sz) {
+        const EFI_MEMORY_DESCRIPTOR *d = (const EFI_MEMORY_DESCRIPTOR *)(g_early_mmap + off);
+        if (d->NumberOfPages > (~0ULL) / PAGE_SIZE) continue;
+        u64 d_len = d->NumberOfPages * PAGE_SIZE;
+        if (d_len > (~0ULL) - d->PhysicalStart) continue;
+        u64 d_end = d->PhysicalStart + d_len;
+        if (d->PhysicalStart <= phys && end <= d_end) {
+            out->efi_mem_type = d->Type;
+            break;
+        }
+    }
+
+    if (!is_ram_efi_type(out->efi_mem_type)) {
+        copy_reason(out->save_reason, "region not covered by RAM");
+        puts16(u"[OLIVE BOOT] Boot log: region not in RAM\r\n");
+        return;
+    }
 
     /* Phase A: read-only inspection (zero UEFI allocations) */
-    for (u32 i = 0; i < OLIVE_BOOTLOG_SLOT_COUNT; i++) {
-        OliveRamProbeSlot *slot = &out->slots[i];
-        u64 phys = olive_bootlog_slot_addr(i);
-        u32 size = olive_bootlog_slot_size(i);
-        slot->phys_addr = phys;
-        slot->size_bytes = size;
-        slot->efi_mem_type = 0xFFFFFFFFU;
-        slot->status = OLIVE_PROBE_UNAVAIL;
-
-        if (ranges_overlap(phys, size, img_base, img_size)) continue;
-        if ((u64)size > (~0ULL) - phys) continue;
-        u64 end = phys + size;
-
-        for (UINTN off = 0; off + desc_sz <= mmap_sz; off += desc_sz) {
-            const EFI_MEMORY_DESCRIPTOR *d = (const EFI_MEMORY_DESCRIPTOR *)(g_early_mmap + off);
-            if (d->NumberOfPages > (~0ULL) / PAGE_SIZE) continue;
-            u64 d_len = d->NumberOfPages * PAGE_SIZE;
-            if (d_len > (~0ULL) - d->PhysicalStart) continue;
-            u64 d_end = d->PhysicalStart + d_len;
-            if (d->PhysicalStart <= phys && end <= d_end) {
-                slot->efi_mem_type = d->Type;
-                break;
-            }
-        }
-
-        if (!is_ram_efi_type(slot->efi_mem_type)) continue;
-
-        slot->observed_qword0 = *(const volatile u64 *)phys;
-        OliveBootLogHeader hdr;
-        memcpy(&hdr, (const void *)phys, sizeof(hdr));
-        if (hdr.magic == OLIVE_BOOTLOG_MAGIC) {
-            u32 max_cap = size - (u32)sizeof(hdr);
-            bool ok = (hdr.rev == OLIVE_BOOTLOG_FMT_REV) &&
-                      (hdr.phys_addr == phys) &&
-                      (olive_bootlog_hdr_crc(&hdr) == hdr.hdr_crc32) &&
-                      (hdr.data_cap <= max_cap) &&
-                      (hdr.data_len <= hdr.data_cap) &&
-                      (olive_crc32((const u8 *)phys + sizeof(hdr), hdr.data_len) == hdr.data_crc32);
-            if (ok) {
-                slot->status = OLIVE_PROBE_SURVIVED;
-                slot->prev_boot_id = hdr.boot_id;
-                slot->prev_seq = hdr.seq;
-                slot->prev_flags = hdr.flags;
-                slot->prev_data_len = hdr.data_len;
-                out->survived_count++;
-                if (hdr.seq >= best_seq) {
-                    best_seq = hdr.seq;
-                    best_boot_id = hdr.boot_id;
-                }
-            } else {
-                slot->status = OLIVE_PROBE_CORRUPT;
-            }
-        } else {
-            slot->status = OLIVE_PROBE_ABSENT;
-        }
-    }
-
-    /* Phase B: reserve eligible conventional RAM slots as EfiLoaderData */
-    for (u32 i = 0; i < OLIVE_BOOTLOG_SLOT_COUNT; i++) {
-        OliveRamProbeSlot *slot = &out->slots[i];
-        if (slot->efi_mem_type != EfiConventionalMemory) continue;
-        if (ranges_overlap(slot->phys_addr, slot->size_bytes, img_base, img_size)) continue;
-        EFI_PHYSICAL_ADDRESS addr = slot->phys_addr;
-        EFI_STATUS ast = g_bs->AllocatePages(AllocateAddress, EfiLoaderData,
-                                             slot->size_bytes / PAGE_SIZE, &addr);
-        if (!EFI_ERROR(ast) && addr == slot->phys_addr) {
-            slot->reserved_ok = 1U;
-            out->eligible_count++;
-        }
-    }
-
-    if (out->survived_count > 0) {
-        puts16(u"[OLIVE BOOT] RAM probe: SURVIVED (");
-        put_dec(out->survived_count);
-        puts16(u"/");
-        put_dec(out->eligible_count);
-        puts16(u" slots) prev_seq=");
-        put_dec(best_seq);
-        puts16(u" prev_boot_id=");
-        put_hex64(best_boot_id);
-        puts16(u"\r\n");
+    out->observed_qword0 = *(const volatile u64 *)phys;
+    OliveBootLogHeader hdr;
+    memcpy(&hdr, (const void *)phys, sizeof(hdr));
+    if (hdr.magic != OLIVE_BOOTLOG_MAGIC) {
+        out->probe_status = OLIVE_PROBE_ABSENT;
+        copy_reason(out->save_reason, "cold boot (no marker)");
+        puts16(u"[OLIVE BOOT] Boot log: none (cold boot)\r\n");
     } else {
-        puts16(u"[OLIVE BOOT] RAM probe: COLD/ABSENT (0/");
-        put_dec(out->eligible_count);
-        puts16(u" slots)\r\n");
+        bool hdr_ok = (hdr.rev == OLIVE_BOOTLOG_FMT_REV) &&
+                      (hdr.phys_addr == phys) &&
+                      (hdr.data_cap == OLIVE_BOOTLOG_DATA_CAP) &&
+                      (hdr.data_len <= hdr.data_cap) &&
+                      (hdr.write_pos < hdr.data_cap) &&
+                      (hdr.committed_len <= hdr.data_len) &&
+                      (olive_bootlog_hdr_crc(&hdr) == hdr.hdr_crc32);
+        if (!hdr_ok) {
+            out->probe_status = OLIVE_PROBE_CORRUPT;
+            out->save_status = OLIVE_LOG_SAVE_CORRUPT;
+            copy_reason(out->save_reason, "corrupted header or header CRC32");
+            puts16(u"[OLIVE BOOT] Boot log ignored: corrupted header or header CRC32\r\n");
+        } else {
+            /* Linearize chronological log bytes into g_saved_log_raw */
+            const u8 *payload = (const u8 *)(phys + sizeof(OliveBootLogHeader));
+            u32 lin_len = hdr.data_len;
+            if ((hdr.flags & OLIVE_BOOTLOG_FLAG_WRAPPED) != 0) {
+                lin_len = hdr.data_cap;
+                u32 tail = hdr.data_cap - hdr.write_pos;
+                memcpy(g_saved_log_raw, payload + hdr.write_pos, tail);
+                if (hdr.write_pos > 0) {
+                    memcpy(g_saved_log_raw + tail, payload, hdr.write_pos);
+                }
+            } else if (lin_len > 0) {
+                memcpy(g_saved_log_raw, payload, lin_len);
+            }
+
+            bool full_ok = (hdr.committed_len == hdr.data_len) &&
+                           (olive_crc32(g_saved_log_raw, hdr.data_len) == hdr.data_crc32);
+            bool partial_ok = !full_ok &&
+                              ((hdr.flags & OLIVE_BOOTLOG_FLAG_FINALIZED) == 0) &&
+                              (hdr.committed_len > 0) &&
+                              (hdr.committed_len < hdr.data_len) &&
+                              (olive_crc32(g_saved_log_raw, hdr.committed_len) == hdr.data_crc32);
+
+            if (!full_ok && !partial_ok) {
+                out->probe_status = OLIVE_PROBE_CORRUPT;
+                out->save_status = OLIVE_LOG_SAVE_CORRUPT;
+                copy_reason(out->save_reason, "payload CRC32 mismatch");
+                puts16(u"[OLIVE BOOT] Boot log ignored: payload CRC32 mismatch\r\n");
+            } else {
+                out->probe_status = OLIVE_PROBE_SURVIVED;
+                out->prev_boot_id = hdr.boot_id;
+                out->prev_seq = hdr.seq;
+                out->prev_flags = hdr.flags;
+
+                usize p = 0;
+                char *dst = (char *)g_log_file_out;
+                dst[0] = 0;
+                boot_app_str(dst, &p, sizeof(g_log_file_out), "=== Olive OS Persistent Boot Log ===\n");
+                boot_app_str(dst, &p, sizeof(g_log_file_out), "boot_id=");
+                boot_app_u64_hex(dst, &p, sizeof(g_log_file_out), hdr.boot_id, 16);
+                boot_app_str(dst, &p, sizeof(g_log_file_out), " seq=");
+                boot_app_u64_dec(dst, &p, sizeof(g_log_file_out), hdr.seq);
+                boot_app_str(dst, &p, sizeof(g_log_file_out), " reason=");
+                boot_app_str(dst, &p, sizeof(g_log_file_out), log_reason_label(hdr.flags, partial_ok));
+                boot_app_str(dst, &p, sizeof(g_log_file_out), " flags=");
+                boot_app_u64_hex(dst, &p, sizeof(g_log_file_out), hdr.flags, 4);
+                boot_app_str(dst, &p, sizeof(g_log_file_out), " bytes=");
+                boot_app_u64_dec(dst, &p, sizeof(g_log_file_out), lin_len);
+                boot_app_str(dst, &p, sizeof(g_log_file_out), " crc32=");
+                boot_app_u64_hex(dst, &p, sizeof(g_log_file_out), hdr.data_crc32, 8);
+                boot_app_str(dst, &p, sizeof(g_log_file_out), "\n====================================\n");
+
+                if (full_ok) {
+                    if (lin_len > 0 && p + lin_len < sizeof(g_log_file_out)) {
+                        memcpy(dst + p, g_saved_log_raw, lin_len);
+                        p += lin_len;
+                    }
+                    out->save_status = OLIVE_LOG_SAVE_OK;
+                } else {
+                    if (p + hdr.committed_len < sizeof(g_log_file_out)) {
+                        memcpy(dst + p, g_saved_log_raw, hdr.committed_len);
+                        p += hdr.committed_len;
+                    }
+                    u32 tail_kept = 0;
+                    for (u32 i = hdr.committed_len; i < lin_len && p + 128 < sizeof(g_log_file_out); i++) {
+                        u8 ch = g_saved_log_raw[i];
+                        if (ch == '\n' || ch == '\r' || ch == '\t' || (ch >= 0x20 && ch <= 0x7E)) {
+                            dst[p++] = (char)ch;
+                            tail_kept++;
+                        }
+                    }
+                    dst[p] = 0;
+                    boot_app_str(dst, &p, sizeof(g_log_file_out), "\n[PARTIAL LOG: committed=");
+                    boot_app_u64_dec(dst, &p, sizeof(g_log_file_out), hdr.committed_len);
+                    boot_app_str(dst, &p, sizeof(g_log_file_out), " bytes, recovered_trailing=");
+                    boot_app_u64_dec(dst, &p, sizeof(g_log_file_out), tail_kept);
+                    boot_app_str(dst, &p, sizeof(g_log_file_out), " bytes]\n");
+                    out->save_status = OLIVE_LOG_SAVE_PARTIAL;
+                }
+                g_log_file_len = p;
+                out->saved_bytes = (u32)p;
+            }
+        }
     }
+
+    /* Phase B: reserve the 64 KiB slot as EfiLoaderData for this boot */
+    if (out->efi_mem_type == EfiConventionalMemory) {
+        EFI_PHYSICAL_ADDRESS addr = phys;
+        EFI_STATUS ast = g_bs->AllocatePages(AllocateAddress, EfiLoaderData,
+                                             size / PAGE_SIZE, &addr);
+        if (!EFI_ERROR(ast) && addr == phys) {
+            out->reserved_ok = 1U;
+        }
+    }
+}
+
+static bool file_exists_ro(EFI_FILE_PROTOCOL *root, const CHAR16 *path) {
+    EFI_FILE_PROTOCOL *f = NULL;
+    EFI_STATUS st = root->Open(root, &f, path, EFI_FILE_MODE_READ, 0);
+    if (EFI_ERROR(st) || !f) return false;
+    f->Close(f);
+    return true;
+}
+
+static void try_delete_file(EFI_FILE_PROTOCOL *root, const CHAR16 *path) {
+    EFI_FILE_PROTOCOL *f = NULL;
+    EFI_STATUS st = root->Open(root, &f, path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+    if (!EFI_ERROR(st) && f) {
+        f->Delete(f); /* UEFI Delete also closes the handle */
+    }
+}
+
+/* Phase C: save validated log ONLY to loaded->DeviceHandle (never probes other disks). */
+static void save_bootlog_to_boot_volume(
+    const EFI_LOADED_IMAGE_PROTOCOL *loaded,
+    EFI_FILE_PROTOCOL *root,
+    OliveBootLogBootInfo *info
+) {
+    if (info->save_status != OLIVE_LOG_SAVE_OK && info->save_status != OLIVE_LOG_SAVE_PARTIAL) {
+        return;
+    }
+    if (g_log_file_len == 0) {
+        info->save_status = OLIVE_LOG_SAVE_NONE;
+        return;
+    }
+
+    if (!loaded || !loaded->DeviceHandle) {
+        info->save_status = OLIVE_LOG_SAVE_UNVERIFIED;
+        copy_reason(info->save_reason, "missing loaded-image DeviceHandle");
+        puts16(u"[OLIVE BOOT] Boot log NOT saved: missing DeviceHandle\r\n");
+        return;
+    }
+
+    EFI_GUID dp_guid = EFI_DEVICE_PATH_PROTOCOL_GUID;
+    void *dp = NULL;
+    EFI_STATUS st = g_bs->HandleProtocol(loaded->DeviceHandle, &dp_guid, &dp);
+    if (EFI_ERROR(st) || !dp) {
+        info->save_status = OLIVE_LOG_SAVE_UNVERIFIED;
+        info->save_efi_status = st;
+        copy_reason(info->save_reason, "DevicePath missing on boot handle");
+        puts16(u"[OLIVE BOOT] Boot log NOT saved: DevicePath missing\r\n");
+        return;
+    }
+
+    EFI_GUID bio_guid = EFI_BLOCK_IO_PROTOCOL_GUID;
+    EFI_BLOCK_IO_PROTOCOL *bio = NULL;
+    st = g_bs->HandleProtocol(loaded->DeviceHandle, &bio_guid, (void **)&bio);
+    if (EFI_ERROR(st) || !bio || !bio->Media) {
+        info->save_status = OLIVE_LOG_SAVE_UNVERIFIED;
+        info->save_efi_status = st;
+        copy_reason(info->save_reason, "BlockIo missing on boot handle");
+        puts16(u"[OLIVE BOOT] Boot log NOT saved: BlockIo missing\r\n");
+        return;
+    }
+
+    if (!bio->Media->MediaPresent) {
+        info->save_status = OLIVE_LOG_SAVE_UNVERIFIED;
+        copy_reason(info->save_reason, "boot media not present");
+        puts16(u"[OLIVE BOOT] Boot log NOT saved: media not present\r\n");
+        return;
+    }
+    if (bio->Media->ReadOnly) {
+        info->save_status = OLIVE_LOG_SAVE_READONLY;
+        copy_reason(info->save_reason, "boot volume is read-only");
+        puts16(u"[OLIVE BOOT] Boot log NOT saved: boot volume is read-only\r\n");
+        return;
+    }
+
+    if (!file_exists_ro(root, u"\\EFI\\BOOT\\BOOTX64.EFI") ||
+        !file_exists_ro(root, u"\\EFI\\OLIVE\\KERNEL.ELF")) {
+        info->save_status = OLIVE_LOG_SAVE_UNVERIFIED;
+        copy_reason(info->save_reason, "boot files not found on DeviceHandle");
+        puts16(u"[OLIVE BOOT] Boot log NOT saved: boot volume check failed\r\n");
+        return;
+    }
+
+    /* Rotate existing \LOG.TXT -> \LOG.OLD */
+    EFI_FILE_PROTOCOL *old_f = NULL;
+    st = root->Open(root, &old_f, u"\\LOG.TXT", EFI_FILE_MODE_READ, 0);
+    if (!EFI_ERROR(st) && old_f) {
+        EFI_GUID info_guid = EFI_FILE_INFO_GUID;
+        u8 info_buf[sizeof(EFI_FILE_INFO)];
+        UINTN info_sz = sizeof(info_buf);
+        u64 old_sz = 0;
+        if (!EFI_ERROR(old_f->GetInfo(old_f, &info_guid, &info_sz, info_buf))) {
+            old_sz = ((EFI_FILE_INFO *)info_buf)->FileSize;
+            if (old_sz > sizeof(g_old_log_buf)) old_sz = sizeof(g_old_log_buf);
+        }
+        UINTN read_n = (UINTN)old_sz;
+        if (read_n > 0) {
+            if (EFI_ERROR(old_f->Read(old_f, &read_n, g_old_log_buf))) {
+                read_n = 0;
+            }
+        }
+        old_f->Close(old_f);
+
+        try_delete_file(root, u"\\LOG.OLD");
+        EFI_FILE_PROTOCOL *bak_f = NULL;
+        st = root->Open(root, &bak_f, u"\\LOG.OLD",
+                        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
+        if (!EFI_ERROR(st) && bak_f) {
+            UINTN wn = read_n;
+            if (wn > 0) (void)bak_f->Write(bak_f, &wn, g_old_log_buf);
+            (void)bak_f->Flush(bak_f);
+            bak_f->Close(bak_f);
+            info->rotated_old = 1U;
+        }
+        try_delete_file(root, u"\\LOG.TXT");
+    }
+
+    /* Write fresh \LOG.TXT */
+    EFI_FILE_PROTOCOL *log_f = NULL;
+    st = root->Open(root, &log_f, u"\\LOG.TXT",
+                    EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
+    if (EFI_ERROR(st) || !log_f) {
+        info->save_status = OLIVE_LOG_SAVE_IOERR;
+        info->save_efi_status = st;
+        copy_reason(info->save_reason, "failed to create \\LOG.TXT");
+        puts16(u"[OLIVE BOOT] Boot log NOT saved: create \\LOG.TXT failed (");
+        put_hex64(st);
+        puts16(u")\r\n");
+        return;
+    }
+
+    UINTN to_write = g_log_file_len;
+    st = log_f->Write(log_f, &to_write, g_log_file_out);
+    EFI_STATUS fst = log_f->Flush(log_f);
+    log_f->Close(log_f);
+    (void)root->Flush(root);
+
+    if (EFI_ERROR(st) || to_write != g_log_file_len || EFI_ERROR(fst)) {
+        info->save_status = OLIVE_LOG_SAVE_IOERR;
+        info->save_efi_status = EFI_ERROR(st) ? st : fst;
+        copy_reason(info->save_reason, "write/flush error on \\LOG.TXT");
+        puts16(u"[OLIVE BOOT] Boot log write error (");
+        put_hex64(info->save_efi_status);
+        puts16(u")\r\n");
+        return;
+    }
+
+    /* Clear saved RAM magic so a failed early boot never re-saves the same log twice */
+    *(volatile u64 *)OLIVE_BOOTLOG_PHYS = 0;
+
+    if (info->save_status == OLIVE_LOG_SAVE_PARTIAL) {
+        copy_reason(info->save_reason, "partial log recovered and saved to \\LOG.TXT");
+        puts16(u"[OLIVE BOOT] Boot log saved (PARTIAL): \\LOG.TXT (");
+    } else {
+        copy_reason(info->save_reason, "saved to \\LOG.TXT");
+        puts16(u"[OLIVE BOOT] Boot log saved: \\LOG.TXT (");
+    }
+    put_dec(g_log_file_len);
+    puts16(u" bytes, rotated_old=");
+    put_dec(info->rotated_old);
+    puts16(u")\r\n");
 }
 
 static void puts16(const CHAR16 *s) {
@@ -583,10 +847,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
     EFI_STATUS st = g_bs->HandleProtocol(image_handle, &li_guid, (void **)&loaded);
     if (EFI_ERROR(st) || !loaded) boot_halt(u"LoadedImage protocol failed", st);
 
-    /* Probe warm-reset RAM marker slots BEFORE any allocations or filesystem activity */
-    OliveRamProbeInfo probe_info;
-    probe_warm_reset_markers(loaded, &probe_info);
+    /* Probe warm-reset boot log BEFORE any allocations or filesystem activity */
+    OliveBootLogBootInfo bootlog_info;
+    probe_and_reserve_bootlog(loaded, &bootlog_info);
 
+    /* Open SimpleFileSystem ONLY from loaded->DeviceHandle (never other disks) */
     EFI_GUID fs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
     st = g_bs->HandleProtocol(loaded->DeviceHandle, &fs_guid, (void **)&fs);
@@ -595,6 +860,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
     EFI_FILE_PROTOCOL *root = NULL;
     st = fs->OpenVolume(fs, &root);
     if (EFI_ERROR(st) || !root) boot_halt(u"OpenVolume failed", st);
+
+    /* Save previous boot's log as \LOG.TXT (rotating prior one to \LOG.OLD) on boot volume only */
+    save_bootlog_to_boot_volume(loaded, root, &bootlog_info);
 
     /* Load kernel.elf and init.elf into EfiLoaderData RAM */
     u64 kernel_file_size = 0;
@@ -813,7 +1081,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
     bi->apps_size = apps_file_size;
     bi->mmap_phys = mmap_out_phys;
     bi->mmap_count = out_count;
-    bi->ram_probe = probe_info;
+    bi->bootlog = bootlog_info;
 
     jump_to_kernel((u64)pml4, entry_virt, HHDM_BASE + boot_info_phys);
 }

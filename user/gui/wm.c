@@ -473,7 +473,7 @@ void wm_open_app(AppId id) {
     wm_open_app_with_arg(id, NULL);
 }
 
-NORETURN void wm_shutdown(bool reboot) {
+NORETURN void wm_shutdown_mode(bool reboot, u64 reboot_mode) {
     wm_show_toast(reboot ? "Rebooting — closing apps..." : "Shutting down — closing apps...");
     wm_render();
     u32 reaped = host_shutdown_all();
@@ -495,8 +495,12 @@ NORETURN void wm_shutdown(bool reboot) {
         g_has_netd = false;
         sys_cap_close(INIT_CAP_NETD);
     }
-    if (reboot) sys_reboot(INIT_CAP_SYSINFO);
+    if (reboot) sys_reboot_mode(INIT_CAP_SYSINFO, reboot_mode);
     sys_poweroff(INIT_CAP_SYSINFO);
+}
+
+NORETURN void wm_shutdown(bool reboot) {
+    wm_shutdown_mode(reboot, OLIVE_REBOOT_NORMAL);
 }
 
 void wm_close_app(AppId id) {

@@ -182,6 +182,7 @@ static void heartbeat_thread(void *arg) {
     u64 secs = 0;
     char status[40];
     for (;;) {
+        bootlog_watchdog_pet();
         (void)sched_reap_deferred();
         format_uptime(secs, status, sizeof(status));
         fb_draw_status(status);
@@ -324,6 +325,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     kassert(init_thr != NULL);
 
     kassert(thread_create_kernel("heartbeat", heartbeat_thread, NULL) != NULL);
+    bootlog_watchdog_enable(30ULL * timer_freq_hz());
     intel_hda_start_thread();
     ps2_start_poll_thread();
     xhci_start_poll_thread();

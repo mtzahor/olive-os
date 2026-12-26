@@ -3659,6 +3659,8 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
     memcpy(snonce + 20, h1, 12);
 
     wifi_derive_ptk(pmk, ap.bssid, g_rtw.mac, anonce, snonce, g_ptk);
+    /* Explicitly scrub derived PMK from stack immediately after PTK expansion */
+    for (volatile usize zi = 0; zi < sizeof(pmk); zi++) ((volatile u8 *)pmk)[zi] = 0;
 
     /* Send M2 */
     (void)rtw89_send_eapol_key(0x010AU, replay_m1, snonce, g_rsn_ie, 22, &g_ptk[0], true);

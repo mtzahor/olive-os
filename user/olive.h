@@ -165,9 +165,12 @@ static inline i64 sys_console_clear(u32 console_cap) {
 static inline i64 sys_diag_text(u32 sysinfo_cap, u32 kind, char *buf, usize max_len) {
     return syscall4(SYS_DIAG_TEXT, sysinfo_cap, kind, (u64)buf, max_len);
 }
-static inline NORETURN void sys_reboot(u32 sysinfo_cap) {
-    syscall4(SYS_REBOOT, sysinfo_cap, 0, 0, 0);
+static inline NORETURN void sys_reboot_mode(u32 sysinfo_cap, u64 mode) {
+    syscall4(SYS_REBOOT, sysinfo_cap, mode, 0, 0);
     for (;;) {}
+}
+static inline NORETURN void sys_reboot(u32 sysinfo_cap) {
+    sys_reboot_mode(sysinfo_cap, OLIVE_REBOOT_NORMAL);
 }
 static inline NORETURN void sys_poweroff(u32 sysinfo_cap) {
     syscall4(SYS_POWEROFF, sysinfo_cap, 0, 0, 0);

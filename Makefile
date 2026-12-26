@@ -246,7 +246,7 @@ QEMU_FLAGS := \
 	-drive format=raw,file=$(IMAGE_OUT) \
 	-no-reboot
 
-.PHONY: all clean run run-headless test warm-reset-test shots info fetch-fw fuzz fault-test security-audit tls-test
+.PHONY: all clean run run-headless test bootlog-test shots info fetch-fw fuzz fault-test security-audit tls-test
 
 all: $(IMAGE_OUT)
 
@@ -362,9 +362,9 @@ test: $(IMAGE_OUT)
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
 	python3 tools/test_qemu.py --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
 
-warm-reset-test: $(IMAGE_OUT)
+bootlog-test: $(IMAGE_OUT)
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
-	python3 tools/test_warm_reset.py --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
+	python3 tools/test_bootlog.py --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
 
 shots: all
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi

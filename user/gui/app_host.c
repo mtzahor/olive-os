@@ -940,6 +940,21 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
             wm_shutdown(false);
         }
         break;
+    case ACT_SAVELOG:
+        if (meta->needs_sysinfo) {
+            wm_shutdown_mode(true, OLIVE_REBOOT_SAVELOG);
+        }
+        break;
+    case ACT_BOOTLOG_TEST:
+        if (meta->needs_sysinfo) {
+            u64 mode = (u64)(u32)act->val;
+            if (mode == OLIVE_REBOOT_TEST_PANIC ||
+                mode == OLIVE_REBOOT_TEST_CORRUPT ||
+                mode == OLIVE_REBOOT_TEST_PARTIAL) {
+                wm_shutdown_mode(true, mode);
+            }
+        }
+        break;
     case ACT_KILL_APP:
         if (meta->needs_sysinfo && act->val >= 0 && act->val < APP_COUNT) {
             wm_close_app((AppId)act->val);

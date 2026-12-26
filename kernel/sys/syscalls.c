@@ -168,6 +168,7 @@ static bool copy_to_user(Process *p, u64 user_va, const void *src, usize len) {
 }
 
 static NORETURN void do_acpi_poweroff(void) {
+    bootlog_watchdog_disable();
     sched_shutdown_reap_all("poweroff");
     cli();
     apic_broadcast_halt();
@@ -224,40 +225,23 @@ static NORETURN void do_acpi_poweroff(void) {
     }
 }
 
-static NORETURN void do_acpi_reboot(void) {
+static NORETURN void do_acpi_reboot_mode(u64 mode) {
+    bootlog_watchdog_disable();
+    if (mode == OLIVE_REBOOT_TEST_PANIC) {
+        kpanic("test panic requested via savelog/testpanic");
+    }
     sched_shutdown_reap_all("reboot");
-    cli();
-    apic_broadcast_halt();
-    bootlog_prepare_warm_reset(OLIVE_BOOTLOG_FLAG_CLEAN_REBOOT);
-    /* Try warm reset via PCI Reset Control Register (0xCF9=0x06) FIRST so Intel N150
-     * preserves DRAM even if FADT RESET_REG specifies cold/full reset (0x0E). */
-    outb(0xCF9, 0x02);
-    io_wait();
-    outb(0xCF9, 0x06);
-    io_wait();
-    timer_busy_wait_us(50000);
-    const AcpiInfo *ac = acpi_info();
-    if (ac->has_reset_reg) {
-        if (ac->reset_addr_space == 1 && ac->reset_addr != 0) {
-            outb((u16)ac->reset_addr, ac->reset_value);
-            io_wait();
-        } else if (ac->reset_addr_space == 0 && ac->reset_mmio != NULL) {
-            *(volatile u8 *)ac->reset_mmio = ac->reset_value;
-        }
-        timer_busy_wait_us(50000);
+    if (mode == OLIVE_REBOOT_TEST_CORRUPT) {
+        bootlog_test_corrupt_and_reset();
     }
-    outb(0xCF9, 0x0E);
-    timer_busy_wait_us(20000);
-    /* Fallback: i8042 keyboard reset pulse */
-    outb(0x64, 0xFE);
-    timer_busy_wait_us(20000);
-    /* Final fallback: triple fault via null IDT */
-    struct { u16 limit; u64 base; } PACKED null_idtr = { 0, 0 };
-    __asm__ volatile("lidt %0; int3" :: "m"(null_idtr));
-    for (;;) {
-        cli();
-        hlt();
+    if (mode == OLIVE_REBOOT_TEST_PARTIAL) {
+        bootlog_test_partial_and_reset();
     }
+    bootlog_warm_reset(OLIVE_BOOTLOG_FLAG_CLEAN_REBOOT);
+}
+
+static NORETURN void do_acpi_reboot(void) {
+    do_acpi_reboot_mode(OLIVE_REBOOT_NORMAL);
 }
 
 static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
@@ -1350,7 +1334,8 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         CapSlot s;
         i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE, &s);
         if (rc != OLIVE_OK) return rc;
-        do_acpi_reboot();
+        if (a1 > OLIVE_REBOOT_TEST_PARTIAL) return OLIVE_ERR_INVAL;
+        do_acpi_reboot_mode(a1);
     }
 
     default:

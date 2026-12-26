@@ -86,7 +86,7 @@ typedef struct {
     u32 mmap_count;
     u32 reserved1;
 
-    OliveRamProbeInfo ram_probe;
+    OliveBootLogBootInfo bootlog;
 } OliveBootInfo;
 
 _Static_assert(sizeof(OliveBootInfo) < 4096, "OliveBootInfo must fit in one 4 KiB page");
