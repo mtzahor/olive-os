@@ -139,6 +139,14 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define RPC_FS_LIST_EX 11U
 #define RPC_FS_MKDIR   12U
 #define RPC_FS_CHMOD   13U
+#define RPC_AUDIO_CTL  14U  /* AppAudioCtlReq stored in shm->rpc_buf */
+
+typedef struct {
+    u32 op;
+    u32 pad;
+    u64 arg1;
+    u64 arg2;
+} AppAudioCtlReq;
 
 /* Compact payloads (all strictly <= OLIVE_MSG_MAX_DATA == 64 bytes) */
 typedef struct {

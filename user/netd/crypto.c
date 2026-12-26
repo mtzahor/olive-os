@@ -670,6 +670,951 @@ bool chacha20_poly1305_decrypt(const u8 key[32], const u8 nonce[12],
     return true;
 }
 
+/* ================= SHA-512 & SHA-384 (FIPS 180-4) ================= */
+
+static inline u64 rotr64(u64 x, u64 n) { return (x >> n) | (x << (64 - n)); }
+
+static u64 be64(const u8 *p) {
+    u64 v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return v;
+}
+
+static void put_be64(u8 *p, u64 v) {
+    for (int i = 0; i < 8; i++) p[i] = (u8)(v >> ((7 - i) * 8));
+}
+
+static const u64 g_k512[80] = {
+    0x428a2f98d728ae22ULL,0x7137449123ef65cdULL,0xb5c0fbcfec4d3b2fULL,0xe9b5dba58189dbbcULL,
+    0x3956c25bf348b538ULL,0x59f111f1b605d019ULL,0x923f82a4af194f9bULL,0xab1c5ed5da6d8118ULL,
+    0xd807aa98a3030242ULL,0x12835b0145706fbeULL,0x243185be4ee4b28cULL,0x550c7dc3d5ffb4e2ULL,
+    0x72be5d74f27b896fULL,0x80deb1fe3b1696b1ULL,0x9bdc06a725c71235ULL,0xc19bf174cf692694ULL,
+    0xe49b69c19ef14ad2ULL,0xefbe4786384f25e3ULL,0x0fc19dc68b8cd5b5ULL,0x240ca1cc77ac9c65ULL,
+    0x2de92c6f592b0275ULL,0x4a7484aa6ea6e483ULL,0x5cb0a9dcbd41fbd4ULL,0x76f988da831153b5ULL,
+    0x983e5152ee66dfabULL,0xa831c66d2db43210ULL,0xb00327c898fb213fULL,0xbf597fc7beef0ee4ULL,
+    0xc6e00bf33da88fc2ULL,0xd5a79147930aa725ULL,0x06ca6351e003826fULL,0x142929670a0e6e70ULL,
+    0x27b70a8546d22ffcULL,0x2e1b21385c26c926ULL,0x4d2c6dfc5ac42aedULL,0x53380d139d95b3dfULL,
+    0x650a73548baf63deULL,0x766a0abb3c77b2a8ULL,0x81c2c92e47edaee6ULL,0x92722c851482353bULL,
+    0xa2bfe8a14cf10364ULL,0xa81a664bbc423001ULL,0xc24b8b70d0f89791ULL,0xc76c51a30654be30ULL,
+    0xd192e819d6ef5218ULL,0xd69906245565a910ULL,0xf40e35855771202aULL,0x106aa07032bbd1b8ULL,
+    0x19a4c116b8d2d0c8ULL,0x1e376c085141ab53ULL,0x2748774cdf8eeb99ULL,0x34b0bcb5e19b48a8ULL,
+    0x391c0cb3c5c95a63ULL,0x4ed8aa4ae3418acbULL,0x5b9cca4f7763e373ULL,0x682e6ff3d6b2b8a3ULL,
+    0x748f82ee5defb2fcULL,0x78a5636f43172f60ULL,0x84c87814a1f0ab72ULL,0x8cc702081a6439ecULL,
+    0x90befffa23631e28ULL,0xa4506cebde82bde9ULL,0xbef9a3f7b2c67915ULL,0xc67178f2e372532bULL,
+    0xca273eceea26619cULL,0xd186b8c721c0c207ULL,0xeada7dd6cde0eb1eULL,0xf57d4f7fee6ed178ULL,
+    0x06f067aa72176fbaULL,0x0a637dc5a2c898a6ULL,0x113f9804bef90daeULL,0x1b710b35131c471bULL,
+    0x28db77f523047d84ULL,0x32caab7b40c72493ULL,0x3c9ebe0a15c9bebcULL,0x431d67c49c100d4cULL,
+    0x4cc5d4becb3e42b6ULL,0x597f299cfc657e2aULL,0x5fcb6fab3ad6faecULL,0x6c44198c4a475817ULL,
+};
+
+static void sha512_block(Sha512Ctx *ctx, const u8 b[128]) {
+    u64 w[80];
+    for (int i = 0; i < 16; i++) w[i] = be64(b + i * 8);
+    for (int i = 16; i < 80; i++) {
+        u64 s0 = rotr64(w[i - 15], 1) ^ rotr64(w[i - 15], 8) ^ (w[i - 15] >> 7);
+        u64 s1 = rotr64(w[i - 2], 19) ^ rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    u64 a = ctx->h[0], bb = ctx->h[1], c = ctx->h[2], d = ctx->h[3];
+    u64 e = ctx->h[4], f = ctx->h[5], g = ctx->h[6], h = ctx->h[7];
+    for (int i = 0; i < 80; i++) {
+        u64 S1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+        u64 ch = (e & f) ^ ((~e) & g);
+        u64 t1 = h + S1 + ch + g_k512[i] + w[i];
+        u64 S0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+        u64 maj = (a & bb) ^ (a & c) ^ (bb & c);
+        u64 t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = bb; bb = a; a = t1 + t2;
+    }
+    ctx->h[0] += a; ctx->h[1] += bb; ctx->h[2] += c; ctx->h[3] += d;
+    ctx->h[4] += e; ctx->h[5] += f;  ctx->h[6] += g; ctx->h[7] += h;
+}
+
+void sha512_init(Sha512Ctx *ctx) {
+    ctx->h[0] = 0x6a09e667f3bcc908ULL; ctx->h[1] = 0xbb67ae8584caa73bULL;
+    ctx->h[2] = 0x3c6ef372fe94f82bULL; ctx->h[3] = 0xa54ff53a5f1d36f1ULL;
+    ctx->h[4] = 0x510e527fade682d1ULL; ctx->h[5] = 0x9b05688c2b3e6c1fULL;
+    ctx->h[6] = 0x1f83d9abfb41bd6bULL; ctx->h[7] = 0x5be0cd19137e2179ULL;
+    ctx->bits_lo = 0;
+    ctx->bits_hi = 0;
+    ctx->buf_len = 0;
+}
+
+void sha512_update(Sha512Ctx *ctx, const u8 *data, usize len) {
+    u64 add_lo = (u64)len << 3;
+    u64 add_hi = (u64)len >> 61;
+    u64 new_lo = ctx->bits_lo + add_lo;
+    if (new_lo < ctx->bits_lo) ctx->bits_hi++;
+    ctx->bits_lo = new_lo;
+    ctx->bits_hi += add_hi;
+
+    while (len > 0) {
+        usize take = 128 - ctx->buf_len;
+        if (take > len) take = len;
+        n_memcpy(ctx->buf + ctx->buf_len, data, take);
+        ctx->buf_len += (u32)take;
+        data += take;
+        len -= take;
+        if (ctx->buf_len == 128) {
+            sha512_block(ctx, ctx->buf);
+            ctx->buf_len = 0;
+        }
+    }
+}
+
+void sha512_final(Sha512Ctx *ctx, u8 out[64]) {
+    ctx->buf[ctx->buf_len++] = 0x80;
+    if (ctx->buf_len > 112) {
+        while (ctx->buf_len < 128) ctx->buf[ctx->buf_len++] = 0;
+        sha512_block(ctx, ctx->buf);
+        ctx->buf_len = 0;
+    }
+    while (ctx->buf_len < 112) ctx->buf[ctx->buf_len++] = 0;
+    put_be64(ctx->buf + 112, ctx->bits_hi);
+    put_be64(ctx->buf + 120, ctx->bits_lo);
+    sha512_block(ctx, ctx->buf);
+    for (int i = 0; i < 8; i++) put_be64(out + i * 8, ctx->h[i]);
+}
+
+void sha512_oneshot(const u8 *data, usize len, u8 out[64]) {
+    Sha512Ctx ctx;
+    sha512_init(&ctx);
+    if (len > 0) sha512_update(&ctx, data, len);
+    sha512_final(&ctx, out);
+}
+
+void sha384_init(Sha512Ctx *ctx) {
+    ctx->h[0] = 0xcbbb9d5dc1059ed8ULL; ctx->h[1] = 0x629a292a367cd507ULL;
+    ctx->h[2] = 0x9159015a3070dd17ULL; ctx->h[3] = 0x152fecd8f70e5939ULL;
+    ctx->h[4] = 0x67332667ffc00b31ULL; ctx->h[5] = 0x8eb44a8768581511ULL;
+    ctx->h[6] = 0xdb0c2e0d64f98fa7ULL; ctx->h[7] = 0x47b5481dbefa4fa4ULL;
+    ctx->bits_lo = 0;
+    ctx->bits_hi = 0;
+    ctx->buf_len = 0;
+}
+
+void sha384_update(Sha512Ctx *ctx, const u8 *data, usize len) {
+    sha512_update(ctx, data, len);
+}
+
+void sha384_final(Sha512Ctx *ctx, u8 out[48]) {
+    u8 full[64];
+    sha512_final(ctx, full);
+    n_memcpy(out, full, 48);
+}
+
+void sha384_oneshot(const u8 *data, usize len, u8 out[48]) {
+    Sha512Ctx ctx;
+    sha384_init(&ctx);
+    if (len > 0) sha384_update(&ctx, data, len);
+    sha384_final(&ctx, out);
+}
+
+static usize hash_len_for_id(u32 hash_id) {
+    if (hash_id == HASH_ID_SHA256) return 32;
+    if (hash_id == HASH_ID_SHA384) return 48;
+    if (hash_id == HASH_ID_SHA512) return 64;
+    return 0;
+}
+
+static void hash_oneshot_id(u32 hash_id, const u8 *data, usize len, u8 *out) {
+    if (hash_id == HASH_ID_SHA256) sha256_oneshot(data, len, out);
+    else if (hash_id == HASH_ID_SHA384) sha384_oneshot(data, len, out);
+    else if (hash_id == HASH_ID_SHA512) sha512_oneshot(data, len, out);
+}
+
+/* ================= Big-Integer Montgomery Arithmetic (up to 4096-bit) ================= */
+
+#define BN_MAX_LIMBS 64
+typedef unsigned __int128 u128;
+
+static void bn_be_to_limbs(u64 *out, usize nlimbs, const u8 *be, usize be_len) {
+    n_memset(out, 0, nlimbs * sizeof(u64));
+    for (usize i = 0; i < be_len; i++) {
+        usize byte_pos = be_len - 1 - i;
+        usize limb = byte_pos / 8;
+        usize shift = (byte_pos & 7) * 8;
+        if (limb < nlimbs) out[limb] |= ((u64)be[i]) << shift;
+    }
+}
+
+static void bn_limbs_to_be(u8 *out, usize out_len, const u64 *in, usize nlimbs) {
+    n_memset(out, 0, out_len);
+    for (usize i = 0; i < out_len; i++) {
+        usize byte_pos = out_len - 1 - i;
+        usize limb = byte_pos / 8;
+        usize shift = (byte_pos & 7) * 8;
+        if (limb < nlimbs) out[i] = (u8)((in[limb] >> shift) & 0xFFU);
+    }
+}
+
+static int bn_cmp(const u64 *a, const u64 *b, usize nl) {
+    for (usize i = nl; i > 0; i--) {
+        if (a[i - 1] < b[i - 1]) return -1;
+        if (a[i - 1] > b[i - 1]) return 1;
+    }
+    return 0;
+}
+
+static bool bn_is_zero(const u64 *a, usize nl) {
+    u64 v = 0;
+    for (usize i = 0; i < nl; i++) v |= a[i];
+    return v == 0;
+}
+
+static u64 bn_add(u64 *r, const u64 *a, const u64 *b, usize nl) {
+    u128 carry = 0;
+    for (usize i = 0; i < nl; i++) {
+        u128 s = (u128)a[i] + (u128)b[i] + carry;
+        r[i] = (u64)s;
+        carry = s >> 64;
+    }
+    return (u64)carry;
+}
+
+static u64 bn_sub(u64 *r, const u64 *a, const u64 *b, usize nl) {
+    u128 borrow = 0;
+    for (usize i = 0; i < nl; i++) {
+        u128 sub = (u128)b[i] + borrow;
+        if ((u128)a[i] >= sub) {
+            r[i] = (u64)((u128)a[i] - sub);
+            borrow = 0;
+        } else {
+            r[i] = (u64)(((u128)1 << 64) + (u128)a[i] - sub);
+            borrow = 1;
+        }
+    }
+    return (u64)borrow;
+}
+
+static void bn_mod_add(u64 *r, const u64 *a, const u64 *b, const u64 *m, usize nl) {
+    u64 c = bn_add(r, a, b, nl);
+    if (c || bn_cmp(r, m, nl) >= 0) (void)bn_sub(r, r, m, nl);
+}
+
+static void bn_mod_sub(u64 *r, const u64 *a, const u64 *b, const u64 *m, usize nl) {
+    u64 br = bn_sub(r, a, b, nl);
+    if (br) (void)bn_add(r, r, m, nl);
+}
+
+static u64 mont_n0_inv(u64 n0) {
+    u64 inv = 1;
+    for (int i = 0; i < 6; i++) inv = inv * (2ULL - n0 * inv);
+    return (u64)(0ULL - inv);
+}
+
+static void mont_mul(u64 *out, const u64 *a, const u64 *b,
+                     const u64 *mod, u64 n0inv, usize nl) {
+    u64 t[BN_MAX_LIMBS + 2];
+    n_memset(t, 0, (nl + 2) * sizeof(u64));
+    for (usize i = 0; i < nl; i++) {
+        u128 c = 0;
+        for (usize j = 0; j < nl; j++) {
+            u128 s = (u128)t[j] + (u128)a[j] * (u128)b[i] + c;
+            t[j] = (u64)s;
+            c = s >> 64;
+        }
+        u128 s = (u128)t[nl] + c;
+        t[nl] = (u64)s;
+        t[nl + 1] = (u64)(s >> 64);
+
+        u64 m = t[0] * n0inv;
+        s = (u128)t[0] + (u128)m * (u128)mod[0];
+        c = s >> 64;
+        for (usize j = 1; j < nl; j++) {
+            s = (u128)t[j] + (u128)m * (u128)mod[j] + c;
+            t[j - 1] = (u64)s;
+            c = s >> 64;
+        }
+        s = (u128)t[nl] + c;
+        t[nl - 1] = (u64)s;
+        t[nl] = t[nl + 1] + (u64)(s >> 64);
+        t[nl + 1] = 0;
+    }
+    if (t[nl] || bn_cmp(t, mod, nl) >= 0) {
+        (void)bn_sub(out, t, mod, nl);
+    } else {
+        n_memcpy(out, t, nl * sizeof(u64));
+    }
+}
+
+static void mont_r2(u64 *r2, const u64 *mod, usize nl) {
+    n_memset(r2, 0, nl * sizeof(u64));
+    r2[0] = 1;
+    usize bits = nl * 64 * 2;
+    for (usize i = 0; i < bits; i++) {
+        bn_mod_add(r2, r2, r2, mod, nl);
+    }
+}
+
+static void mont_pow_bn(u64 *out_mont, const u64 *base_mont,
+                        const u64 *exp, usize exp_nl,
+                        const u64 *mod, u64 n0inv, usize nl) {
+    u64 acc[BN_MAX_LIMBS];
+    u64 one[BN_MAX_LIMBS];
+    n_memset(one, 0, nl * sizeof(u64));
+    one[0] = 1;
+    u64 r2[BN_MAX_LIMBS];
+    mont_r2(r2, mod, nl);
+    mont_mul(acc, one, r2, mod, n0inv, nl);
+
+    bool started = false;
+    for (usize i = exp_nl; i > 0; i--) {
+        u64 w = exp[i - 1];
+        for (int bit = 63; bit >= 0; bit--) {
+            if (started) {
+                u64 sq[BN_MAX_LIMBS];
+                mont_mul(sq, acc, acc, mod, n0inv, nl);
+                n_memcpy(acc, sq, nl * sizeof(u64));
+            }
+            if ((w >> bit) & 1ULL) {
+                if (!started) {
+                    n_memcpy(acc, base_mont, nl * sizeof(u64));
+                    started = true;
+                } else {
+                    u64 pr[BN_MAX_LIMBS];
+                    mont_mul(pr, acc, base_mont, mod, n0inv, nl);
+                    n_memcpy(acc, pr, nl * sizeof(u64));
+                }
+            }
+        }
+    }
+    n_memcpy(out_mont, acc, nl * sizeof(u64));
+}
+
+/* ================= RSA Verify (PKCS#1 v1.5 & PSS, RFC 8017) ================= */
+
+static bool rsa_modexp(const u8 *n, usize n_len, u64 e,
+                       const u8 *sig, usize sig_len, u8 *em_out) {
+    if (!n || !sig || !em_out) return false;
+    if (n_len < 256 || n_len > 512 || sig_len != n_len) return false;
+    if ((n[0] & 0x80U) == 0) return false; /* require canonical modulus MSB */
+    if ((n[n_len - 1] & 1U) == 0) return false; /* modulus must be odd */
+    if (e < 3 || (e & 1ULL) == 0) return false;
+
+    usize nl = (n_len + 7) / 8;
+    if (nl > BN_MAX_LIMBS) return false;
+    u64 mod[BN_MAX_LIMBS], s_bn[BN_MAX_LIMBS], r2[BN_MAX_LIMBS];
+    u64 s_mont[BN_MAX_LIMBS], res_mont[BN_MAX_LIMBS], res[BN_MAX_LIMBS], one[BN_MAX_LIMBS];
+    bn_be_to_limbs(mod, nl, n, n_len);
+    bn_be_to_limbs(s_bn, nl, sig, sig_len);
+    if (bn_cmp(s_bn, mod, nl) >= 0) return false;
+
+    u64 n0inv = mont_n0_inv(mod[0]);
+    mont_r2(r2, mod, nl);
+    mont_mul(s_mont, s_bn, r2, mod, n0inv, nl);
+    mont_pow_bn(res_mont, s_mont, &e, 1, mod, n0inv, nl);
+    n_memset(one, 0, nl * sizeof(u64));
+    one[0] = 1;
+    mont_mul(res, res_mont, one, mod, n0inv, nl);
+    bn_limbs_to_be(em_out, n_len, res, nl);
+    return true;
+}
+
+bool rsa_pkcs1_verify(const u8 *n, usize n_len, u64 e,
+                      const u8 *sig, usize sig_len,
+                      u32 hash_id, const u8 *digest, usize digest_len) {
+    usize hlen = hash_len_for_id(hash_id);
+    if (hlen == 0 || digest_len != hlen || !digest) return false;
+
+    static const u8 pfx_256[19] = {
+        0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20
+    };
+    static const u8 pfx_384[19] = {
+        0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30
+    };
+    static const u8 pfx_512[19] = {
+        0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40
+    };
+    const u8 *pfx = (hash_id == HASH_ID_SHA256) ? pfx_256 :
+                    (hash_id == HASH_ID_SHA384) ? pfx_384 : pfx_512;
+
+    u8 em[512];
+    if (!rsa_modexp(n, n_len, e, sig, sig_len, em)) return false;
+
+    usize t_len = 19 + hlen;
+    if (n_len < t_len + 11) return false;
+    usize ps_len = n_len - t_len - 3;
+
+    if (em[0] != 0x00 || em[1] != 0x01) return false;
+    for (usize i = 0; i < ps_len; i++) {
+        if (em[2 + i] != 0xFF) return false;
+    }
+    if (em[2 + ps_len] != 0x00) return false;
+    if (n_memcmp(em + 3 + ps_len, pfx, 19) != 0) return false;
+    if (n_memcmp(em + 3 + ps_len + 19, digest, hlen) != 0) return false;
+    return true;
+}
+
+static void mgf1(u32 hash_id, const u8 *seed, usize seed_len, u8 *out, usize out_len) {
+    usize hlen = hash_len_for_id(hash_id);
+    u8 buf[128 + 4];
+    u8 dg[64];
+    n_memcpy(buf, seed, seed_len);
+    u32 ctr = 0;
+    usize off = 0;
+    while (off < out_len) {
+        put_be32(buf + seed_len, ctr++);
+        hash_oneshot_id(hash_id, buf, seed_len + 4, dg);
+        usize take = out_len - off;
+        if (take > hlen) take = hlen;
+        n_memcpy(out + off, dg, take);
+        off += take;
+    }
+}
+
+bool rsa_pss_verify(const u8 *n, usize n_len, u64 e,
+                    const u8 *sig, usize sig_len,
+                    u32 hash_id, const u8 *digest, usize digest_len,
+                    bool strict_salt_len) {
+    usize hlen = hash_len_for_id(hash_id);
+    if (hlen == 0 || digest_len != hlen || !digest) return false;
+    if (n_len < hlen + 2) return false;
+
+    u8 em[512];
+    if (!rsa_modexp(n, n_len, e, sig, sig_len, em)) return false;
+
+    /* modBits = n_len * 8 (since n[0] & 0x80 is enforced), emBits = modBits - 1, top 1 bit must be 0 */
+    if ((em[0] & 0x80U) != 0) return false;
+    if (em[n_len - 1] != 0xBC) return false;
+
+    usize db_len = n_len - hlen - 1;
+    const u8 *h = em + db_len;
+    u8 db[512];
+    mgf1(hash_id, h, hlen, db, db_len);
+    for (usize i = 0; i < db_len; i++) db[i] ^= em[i];
+    db[0] &= 0x7FU;
+
+    usize pos = 0;
+    while (pos < db_len && db[pos] == 0x00) pos++;
+    if (pos >= db_len || db[pos] != 0x01) return false;
+    pos++;
+    usize salt_len = db_len - pos;
+    if (strict_salt_len && salt_len != hlen) return false;
+
+    /* M' = 8x0x00 || mHash || salt */
+    u8 mprime[8 + 64 + 512];
+    n_memset(mprime, 0, 8);
+    n_memcpy(mprime + 8, digest, hlen);
+    if (salt_len > 0) n_memcpy(mprime + 8 + hlen, db + pos, salt_len);
+
+    u8 hprime[64];
+    hash_oneshot_id(hash_id, mprime, 8 + hlen + salt_len, hprime);
+    return n_memcmp(hprime, h, hlen) == 0;
+}
+
+/* ================= ECDSA P-256 & P-384 (FIPS 186-4) ================= */
+
+typedef struct {
+    usize nl;          /* 4 for P-256, 6 for P-384 */
+    u64 p[6];
+    u64 p_n0inv;
+    u64 p_r2[6];
+    u64 p_one[6];      /* 1 in mont(p) */
+    u64 p_minus2[6];
+    u64 n[6];
+    u64 n_n0inv;
+    u64 n_r2[6];
+    u64 n_minus2[6];
+    u64 b_mont[6];
+    u64 gx_mont[6];
+    u64 gy_mont[6];
+    u64 three_mont[6];
+} EcCurve;
+
+typedef struct {
+    u64 x[6], y[6], z[6];
+    bool inf;
+} EcJac;
+
+static void ec_fp_add(const EcCurve *c, u64 *r, const u64 *a, const u64 *b) {
+    bn_mod_add(r, a, b, c->p, c->nl);
+}
+static void ec_fp_sub(const EcCurve *c, u64 *r, const u64 *a, const u64 *b) {
+    bn_mod_sub(r, a, b, c->p, c->nl);
+}
+static void ec_fp_mul(const EcCurve *c, u64 *r, const u64 *a, const u64 *b) {
+    mont_mul(r, a, b, c->p, c->p_n0inv, c->nl);
+}
+static void ec_fp_inv(const EcCurve *c, u64 *r, const u64 *a) {
+    mont_pow_bn(r, a, c->p_minus2, c->nl, c->p, c->p_n0inv, c->nl);
+}
+
+static void ec_jac_double(const EcCurve *c, EcJac *out, const EcJac *p) {
+    if (p->inf || bn_is_zero(p->y, c->nl)) { out->inf = true; return; }
+    usize nl = c->nl;
+    u64 delta[6], gamma[6], beta[6], alpha[6], t1[6], t2[6], x3[6], y3[6], z3[6];
+
+    ec_fp_mul(c, delta, p->z, p->z);        /* Z^2 */
+    ec_fp_mul(c, gamma, p->y, p->y);        /* Y^2 */
+    ec_fp_mul(c, beta, p->x, gamma);        /* X*Y^2 */
+
+    ec_fp_sub(c, t1, p->x, delta);          /* X - Z^2 */
+    ec_fp_add(c, t2, p->x, delta);          /* X + Z^2 */
+    ec_fp_mul(c, alpha, t1, t2);            /* X^2 - Z^4 */
+    ec_fp_mul(c, alpha, alpha, c->three_mont); /* 3*(X^2 - Z^4) */
+
+    ec_fp_add(c, t1, beta, beta);
+    ec_fp_add(c, t1, t1, t1);               /* 4*beta */
+    ec_fp_add(c, t2, t1, t1);               /* 8*beta */
+    ec_fp_mul(c, x3, alpha, alpha);         /* alpha^2 */
+    ec_fp_sub(c, x3, x3, t2);               /* alpha^2 - 8*beta */
+
+    ec_fp_add(c, z3, p->y, p->z);           /* Y + Z */
+    ec_fp_mul(c, z3, z3, z3);               /* (Y + Z)^2 */
+    ec_fp_sub(c, z3, z3, gamma);
+    ec_fp_sub(c, z3, z3, delta);            /* 2*Y*Z */
+
+    ec_fp_sub(c, t2, t1, x3);               /* 4*beta - X3 */
+    ec_fp_mul(c, y3, alpha, t2);            /* alpha*(4*beta - X3) */
+    ec_fp_mul(c, t1, gamma, gamma);         /* Y^4 */
+    ec_fp_add(c, t1, t1, t1);
+    ec_fp_add(c, t1, t1, t1);
+    ec_fp_add(c, t1, t1, t1);               /* 8*Y^4 */
+    ec_fp_sub(c, y3, y3, t1);
+
+    n_memcpy(out->x, x3, nl * sizeof(u64));
+    n_memcpy(out->y, y3, nl * sizeof(u64));
+    n_memcpy(out->z, z3, nl * sizeof(u64));
+    out->inf = false;
+}
+
+static void ec_jac_add(const EcCurve *c, EcJac *out, const EcJac *p, const EcJac *q) {
+    if (p->inf) { if (out != q) n_memcpy(out, q, sizeof(*out)); return; }
+    if (q->inf) { if (out != p) n_memcpy(out, p, sizeof(*out)); return; }
+    usize nl = c->nl;
+    u64 z1z1[6], z2z2[6], u1[6], u2[6], s1[6], s2[6], h[6], r[6];
+    u64 hh[6], hhh[6], v[6], t1[6], x3[6], y3[6], z3[6];
+
+    ec_fp_mul(c, z1z1, p->z, p->z);
+    ec_fp_mul(c, z2z2, q->z, q->z);
+    ec_fp_mul(c, u1, p->x, z2z2);
+    ec_fp_mul(c, u2, q->x, z1z1);
+    ec_fp_mul(c, s1, p->y, q->z);
+    ec_fp_mul(c, s1, s1, z2z2);
+    ec_fp_mul(c, s2, q->y, p->z);
+    ec_fp_mul(c, s2, s2, z1z1);
+
+    if (bn_cmp(u1, u2, nl) == 0) {
+        if (bn_cmp(s1, s2, nl) == 0) { ec_jac_double(c, out, p); return; }
+        out->inf = true;
+        return;
+    }
+
+    ec_fp_sub(c, h, u2, u1);
+    ec_fp_sub(c, r, s2, s1);
+    ec_fp_mul(c, hh, h, h);
+    ec_fp_mul(c, hhh, hh, h);
+    ec_fp_mul(c, v, u1, hh);
+
+    ec_fp_mul(c, x3, r, r);
+    ec_fp_sub(c, x3, x3, hhh);
+    ec_fp_add(c, t1, v, v);
+    ec_fp_sub(c, x3, x3, t1);
+
+    ec_fp_sub(c, t1, v, x3);
+    ec_fp_mul(c, y3, r, t1);
+    ec_fp_mul(c, t1, s1, hhh);
+    ec_fp_sub(c, y3, y3, t1);
+
+    ec_fp_mul(c, z3, p->z, q->z);
+    ec_fp_mul(c, z3, z3, h);
+
+    n_memcpy(out->x, x3, nl * sizeof(u64));
+    n_memcpy(out->y, y3, nl * sizeof(u64));
+    n_memcpy(out->z, z3, nl * sizeof(u64));
+    out->inf = false;
+}
+
+static void ec_jac_mul(const EcCurve *c, EcJac *out, const EcJac *base, const u64 *k) {
+    EcJac acc;
+    n_memset(&acc, 0, sizeof(acc));
+    acc.inf = true;
+    for (usize i = c->nl; i > 0; i--) {
+        u64 w = k[i - 1];
+        for (int bit = 63; bit >= 0; bit--) {
+            EcJac tmp;
+            ec_jac_double(c, &tmp, &acc);
+            n_memcpy(&acc, &tmp, sizeof(acc));
+            if ((w >> bit) & 1ULL) {
+                ec_jac_add(c, &tmp, &acc, base);
+                n_memcpy(&acc, &tmp, sizeof(acc));
+            }
+        }
+    }
+    n_memcpy(out, &acc, sizeof(*out));
+}
+
+static bool ec_parse_der_sig(const u8 *der, usize len, usize coord_bytes, u64 *r_out, u64 *s_out, usize nl) {
+    if (!der || len < 8 || der[0] != 0x30) return false;
+    usize p = 1;
+    usize seq_len = 0;
+    if (der[p] < 0x80) { seq_len = der[p++]; }
+    else if (der[p] == 0x81 && p + 2 <= len) {
+        seq_len = der[p + 1];
+        if (seq_len < 0x80) return false;
+        p += 2;
+    } else return false;
+    if (p + seq_len != len) return false;
+
+    u64 *dst[2] = { r_out, s_out };
+    for (int k = 0; k < 2; k++) {
+        if (p + 2 > len || der[p++] != 0x02) return false;
+        usize ilen = der[p++];
+        if (ilen == 0 || ilen >= 0x80 || p + ilen > len) return false;
+        /* Minimal positive DER INTEGER check */
+        if (der[p] & 0x80) return false;
+        if (ilen > 1 && der[p] == 0x00 && (der[p + 1] & 0x80) == 0) return false;
+        const u8 *bytes = der + p;
+        p += ilen;
+        if (ilen > 0 && bytes[0] == 0x00) { bytes++; ilen--; }
+        if (ilen == 0 || ilen > coord_bytes) return false;
+        bn_be_to_limbs(dst[k], nl, bytes, ilen);
+    }
+    return p == len;
+}
+
+static bool ec_verify_generic(const EcCurve *c, const u8 *pub_xy, usize coord_bytes,
+                              const u8 *digest, const u8 *der_sig, usize sig_len) {
+    usize nl = c->nl;
+    u64 qx[6], qy[6], qx_m[6], qy_m[6];
+    bn_be_to_limbs(qx, nl, pub_xy, coord_bytes);
+    bn_be_to_limbs(qy, nl, pub_xy + coord_bytes, coord_bytes);
+    if (bn_cmp(qx, c->p, nl) >= 0 || bn_cmp(qy, c->p, nl) >= 0) return false;
+
+    mont_mul(qx_m, qx, c->p_r2, c->p, c->p_n0inv, nl);
+    mont_mul(qy_m, qy, c->p_r2, c->p, c->p_n0inv, nl);
+
+    /* Validate Q is on curve: y^2 == x^3 - 3x + b mod p */
+    u64 lhs[6], rhs[6], tx[6];
+    ec_fp_mul(c, lhs, qy_m, qy_m);
+    ec_fp_mul(c, rhs, qx_m, qx_m);
+    ec_fp_mul(c, rhs, rhs, qx_m);
+    ec_fp_mul(c, tx, c->three_mont, qx_m);
+    ec_fp_sub(c, rhs, rhs, tx);
+    ec_fp_add(c, rhs, rhs, c->b_mont);
+    if (bn_cmp(lhs, rhs, nl) != 0) return false;
+
+    u64 r[6], s[6];
+    if (!ec_parse_der_sig(der_sig, sig_len, coord_bytes, r, s, nl)) return false;
+    if (bn_is_zero(r, nl) || bn_cmp(r, c->n, nl) >= 0) return false;
+    if (bn_is_zero(s, nl) || bn_cmp(s, c->n, nl) >= 0) return false;
+
+    u64 z[6];
+    bn_be_to_limbs(z, nl, digest, coord_bytes);
+    if (bn_cmp(z, c->n, nl) >= 0) (void)bn_sub(z, z, c->n, nl);
+
+    u64 s_m[6], w_m[6], z_m[6], r_m[6], u1_m[6], u2_m[6], u1[6], u2[6], one[6];
+    n_memset(one, 0, sizeof(one)); one[0] = 1;
+    mont_mul(s_m, s, c->n_r2, c->n, c->n_n0inv, nl);
+    mont_pow_bn(w_m, s_m, c->n_minus2, nl, c->n, c->n_n0inv, nl);
+    mont_mul(z_m, z, c->n_r2, c->n, c->n_n0inv, nl);
+    mont_mul(r_m, r, c->n_r2, c->n, c->n_n0inv, nl);
+    mont_mul(u1_m, z_m, w_m, c->n, c->n_n0inv, nl);
+    mont_mul(u2_m, r_m, w_m, c->n, c->n_n0inv, nl);
+    mont_mul(u1, u1_m, one, c->n, c->n_n0inv, nl);
+    mont_mul(u2, u2_m, one, c->n, c->n_n0inv, nl);
+
+    EcJac G, Q, P1, P2, R;
+    n_memset(&G, 0, sizeof(G)); n_memset(&Q, 0, sizeof(Q));
+    n_memcpy(G.x, c->gx_mont, nl * sizeof(u64));
+    n_memcpy(G.y, c->gy_mont, nl * sizeof(u64));
+    n_memcpy(G.z, c->p_one, nl * sizeof(u64));
+    n_memcpy(Q.x, qx_m, nl * sizeof(u64));
+    n_memcpy(Q.y, qy_m, nl * sizeof(u64));
+    n_memcpy(Q.z, c->p_one, nl * sizeof(u64));
+
+    ec_jac_mul(c, &P1, &G, u1);
+    ec_jac_mul(c, &P2, &Q, u2);
+    ec_jac_add(c, &R, &P1, &P2);
+    if (R.inf || bn_is_zero(R.z, nl)) return false;
+
+    u64 zinv[6], zinv2[6], rx_m[6], rx[6];
+    ec_fp_inv(c, zinv, R.z);
+    ec_fp_mul(c, zinv2, zinv, zinv);
+    ec_fp_mul(c, rx_m, R.x, zinv2);
+    mont_mul(rx, rx_m, one, c->p, c->p_n0inv, nl);
+    if (bn_cmp(rx, c->n, nl) >= 0) (void)bn_sub(rx, rx, c->n, nl);
+    return bn_cmp(rx, r, nl) == 0;
+}
+
+static void ec_init_curve(EcCurve *c, usize nl,
+                          const u64 *p, const u64 *n,
+                          const u64 *b, const u64 *gx, const u64 *gy) {
+    n_memset(c, 0, sizeof(*c));
+    c->nl = nl;
+    n_memcpy(c->p, p, nl * sizeof(u64));
+    n_memcpy(c->n, n, nl * sizeof(u64));
+    c->p_n0inv = mont_n0_inv(p[0]);
+    c->n_n0inv = mont_n0_inv(n[0]);
+    mont_r2(c->p_r2, c->p, nl);
+    mont_r2(c->n_r2, c->n, nl);
+
+    u64 one[6] = { 1, 0, 0, 0, 0, 0 };
+    u64 two[6] = { 2, 0, 0, 0, 0, 0 };
+    u64 three[6] = { 3, 0, 0, 0, 0, 0 };
+    mont_mul(c->p_one, one, c->p_r2, c->p, c->p_n0inv, nl);
+    (void)bn_sub(c->p_minus2, c->p, two, nl);
+    (void)bn_sub(c->n_minus2, c->n, two, nl);
+    mont_mul(c->b_mont, b, c->p_r2, c->p, c->p_n0inv, nl);
+    mont_mul(c->gx_mont, gx, c->p_r2, c->p, c->p_n0inv, nl);
+    mont_mul(c->gy_mont, gy, c->p_r2, c->p, c->p_n0inv, nl);
+    mont_mul(c->three_mont, three, c->p_r2, c->p, c->p_n0inv, nl);
+}
+
+bool ecdsa_p256_verify(const u8 pub_xy[64], const u8 digest[32],
+                       const u8 *der_sig, usize sig_len) {
+    static bool s_inited = false;
+    static EcCurve s_p256;
+    if (!s_inited) {
+        static const u64 P[4]  = { 0xffffffffffffffffULL, 0x00000000ffffffffULL, 0x0000000000000000ULL, 0xffffffff00000001ULL };
+        static const u64 N[4]  = { 0xf3b9cac2fc632551ULL, 0xbce6faada7179e84ULL, 0xffffffffffffffffULL, 0xffffffff00000000ULL };
+        static const u64 B[4]  = { 0x3bce3c3e27d2604bULL, 0x651d06b0cc53b0f6ULL, 0xb3ebbd55769886bcULL, 0x5ac635d8aa3a93e7ULL };
+        static const u64 GX[4] = { 0xf4a13945d898c296ULL, 0x77037d812deb33a0ULL, 0xf8bce6e563a440f2ULL, 0x6b17d1f2e12c4247ULL };
+        static const u64 GY[4] = { 0xcbb6406837bf51f5ULL, 0x2bce33576b315eceULL, 0x8ee7eb4a7c0f9e16ULL, 0x4fe342e2fe1a7f9bULL };
+        ec_init_curve(&s_p256, 4, P, N, B, GX, GY);
+        s_inited = true;
+    }
+    return ec_verify_generic(&s_p256, pub_xy, 32, digest, der_sig, sig_len);
+}
+
+bool ecdsa_p384_verify(const u8 pub_xy[96], const u8 digest[48],
+                       const u8 *der_sig, usize sig_len) {
+    static bool s_inited = false;
+    static EcCurve s_p384;
+    if (!s_inited) {
+        static const u64 P[6]  = {
+            0x00000000ffffffffULL, 0xffffffff00000000ULL, 0xfffffffffffffffeULL,
+            0xffffffffffffffffULL, 0xffffffffffffffffULL, 0xffffffffffffffffULL
+        };
+        static const u64 N[6]  = {
+            0xecec196accc52973ULL, 0x581a0db248b0a77aULL, 0xc7634d81f4372ddfULL,
+            0xffffffffffffffffULL, 0xffffffffffffffffULL, 0xffffffffffffffffULL
+        };
+        static const u64 B[6]  = {
+            0x2a85c8edd3ec2aefULL, 0xc656398d8a2ed19dULL, 0x0314088f5013875aULL,
+            0x181d9c6efe814112ULL, 0x988e056be3f82d19ULL, 0xb3312fa7e23ee7e4ULL
+        };
+        static const u64 GX[6] = {
+            0x3a545e3872760ab7ULL, 0x5502f25dbf55296cULL, 0x59f741e082542a38ULL,
+            0x6e1d3b628ba79b98ULL, 0x8eb1c71ef320ad74ULL, 0xaa87ca22be8b0537ULL
+        };
+        static const u64 GY[6] = {
+            0x7a431d7c90ea0e5fULL, 0x0a60b1ce1d7e819dULL, 0xe9da3113b5f0b8c0ULL,
+            0xf8f41dbd289a147cULL, 0x5d9e98bf9292dc29ULL, 0x3617de4a96262c6fULL
+        };
+        ec_init_curve(&s_p384, 6, P, N, B, GX, GY);
+        s_inited = true;
+    }
+    return ec_verify_generic(&s_p384, pub_xy, 48, digest, der_sig, sig_len);
+}
+
+/* ================= Ed25519 Verify (RFC 8032) ================= */
+
+static const gf g_ed_d = {
+    0x78a3,0x1359,0x4dca,0x75eb,0xd8ab,0x4141,0x0a4d,0x0070,
+    0xe898,0x7779,0x4079,0x8cc7,0xfe73,0x2b6f,0x6cee,0x5203
+};
+static const gf g_ed_d2 = {
+    0xf159,0x26b2,0x9b94,0xebd6,0xb156,0x8283,0x149a,0x00e0,
+    0xd130,0xeef3,0x80f2,0x198e,0xfce7,0x56df,0xd9dc,0x2406
+};
+static const gf g_ed_I = {
+    0xa0b0,0x4a0e,0x1b27,0xc4ee,0xe478,0xad2f,0x1806,0x2f43,
+    0xd7a7,0x3dfb,0x0099,0x2b4d,0xdf0b,0x4fc1,0x2480,0x2b83
+};
+static const gf g_ed_bx = {
+    0xd51a,0x8f25,0x2d60,0xc956,0xa7b2,0x9525,0xc760,0x692c,
+    0xdc5c,0xfdd6,0xe231,0xc0a4,0x53fe,0xcd6e,0x36d3,0x2169
+};
+static const gf g_ed_by = {
+    0x6658,0x6666,0x6666,0x6666,0x6666,0x6666,0x6666,0x6666,
+    0x6666,0x6666,0x6666,0x6666,0x6666,0x6666,0x6666,0x6666
+};
+static const gf g_ed_0 = { 0 };
+static const gf g_ed_1 = { 1 };
+
+static const u64 g_ed_L[4] = {
+    0x5812631a5cf5d3edULL, 0x14def9dea2f79cd6ULL,
+    0x0000000000000000ULL, 0x1000000000000000ULL
+};
+
+static const u64 g_ed_p[4] = {
+    0xffffffffffffffedULL, 0xffffffffffffffffULL,
+    0xffffffffffffffffULL, 0x7fffffffffffffffULL
+};
+
+static void ed_pow2523(gf o, const gf i) {
+    gf c;
+    for (int a = 0; a < 16; a++) c[a] = i[a];
+    for (int a = 250; a >= 0; a--) {
+        gf_sq(c, c);
+        if (a != 1) gf_mul(c, c, i);
+    }
+    for (int a = 0; a < 16; a++) o[a] = c[a];
+}
+
+static bool ed_eq(const gf a, const gf b) {
+    u8 c[32], d[32];
+    pack25519(c, a);
+    pack25519(d, b);
+    return n_memcmp(c, d, 32) == 0;
+}
+
+static void ed_add(gf p[4], const gf q[4]) {
+    gf a, b, c, d, t, e, f, g, h;
+    gf_sub(a, p[1], p[0]); gf_sub(t, q[1], q[0]); gf_mul(a, a, t);
+    gf_add(b, p[0], p[1]); gf_add(t, q[0], q[1]); gf_mul(b, b, t);
+    gf_mul(c, p[3], q[3]); gf_mul(c, c, g_ed_d2);
+    gf_mul(d, p[2], q[2]); gf_add(d, d, d);
+    gf_sub(e, b, a); gf_sub(f, d, c); gf_add(g, d, c); gf_add(h, b, a);
+    gf_mul(p[0], e, f); gf_mul(p[1], h, g);
+    gf_mul(p[2], g, f); gf_mul(p[3], e, h);
+}
+
+static void ed_cswap(gf p[4], gf q[4], int b) {
+    for (int i = 0; i < 4; i++) sel25519(p[i], q[i], b);
+}
+
+static void ed_scalarmult(gf p[4], const gf q[4], const u8 s[32]) {
+    gf t[4];
+    for (int i = 0; i < 4; i++) n_memcpy(t[i], q[i], sizeof(gf));
+    n_memcpy(p[0], g_ed_0, sizeof(gf));
+    n_memcpy(p[1], g_ed_1, sizeof(gf));
+    n_memcpy(p[2], g_ed_1, sizeof(gf));
+    n_memcpy(p[3], g_ed_0, sizeof(gf));
+    for (int i = 255; i >= 0; i--) {
+        int b = (s[i >> 3] >> (i & 7)) & 1;
+        ed_cswap(p, t, b);
+        ed_add(t, p);
+        ed_add(p, p);
+        ed_cswap(p, t, b);
+    }
+}
+
+static void ed_scalarbase(gf p[4], const u8 s[32]) {
+    gf q[4];
+    n_memcpy(q[0], g_ed_bx, sizeof(gf));
+    n_memcpy(q[1], g_ed_by, sizeof(gf));
+    n_memcpy(q[2], g_ed_1, sizeof(gf));
+    gf_mul(q[3], g_ed_bx, g_ed_by);
+    ed_scalarmult(p, q, s);
+}
+
+static bool ed_unpackneg(gf r[4], const u8 p[32]) {
+    /* Reject non-canonical y >= 2^255 - 19 */
+    u64 yl[4];
+    n_memset(yl, 0, sizeof(yl));
+    for (int i = 0; i < 32; i++) {
+        u8 byte = (i == 31) ? (u8)(p[i] & 0x7FU) : p[i];
+        yl[i >> 3] |= ((u64)byte) << ((i & 7) * 8);
+    }
+    if (bn_cmp(yl, g_ed_p, 4) >= 0) return false;
+
+    gf t, chk, num, den, den2, den4, den6;
+    n_memcpy(r[2], g_ed_1, sizeof(gf));
+    unpack25519(r[1], p);
+    gf_sq(num, r[1]);
+    gf_mul(den, num, g_ed_d);
+    gf_sub(num, num, r[2]);
+    gf_add(den, r[2], den);
+    gf_sq(den2, den);
+    gf_sq(den4, den2);
+    gf_mul(den6, den4, den2);
+    gf_mul(t, den6, num);
+    gf_mul(t, t, den);
+    ed_pow2523(t, t);
+    gf_mul(t, t, num);
+    gf_mul(t, t, den);
+    gf_mul(t, t, den);
+    gf_mul(r[0], t, den);
+
+    gf_sq(chk, r[0]);
+    gf_mul(chk, chk, den);
+    if (!ed_eq(chk, num)) gf_mul(r[0], r[0], g_ed_I);
+    gf_sq(chk, r[0]);
+    gf_mul(chk, chk, den);
+    if (!ed_eq(chk, num)) return false;
+
+    u8 xpack[32];
+    pack25519(xpack, r[0]);
+    int sign = p[31] >> 7;
+    if (ed_eq(r[0], g_ed_0) && sign) return false;
+    if ((xpack[0] & 1) == sign) gf_sub(r[0], g_ed_0, r[0]);
+    gf_mul(r[3], r[0], r[1]);
+    return true;
+}
+
+static void ed_modL(u8 r[32], const u8 h[64]) {
+    i64 x[64];
+    for (int i = 0; i < 64; i++) x[i] = h[i];
+    static const i64 Lbytes[32] = {
+        0xed,0xd3,0xf5,0x5c,0x1a,0x63,0x12,0x58,
+        0xd6,0x9c,0xf7,0xa2,0xde,0xf9,0xde,0x14,
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x10
+    };
+    for (int i = 63; i >= 32; i--) {
+        i64 carry = 0;
+        for (int j = i - 32; j < i - 12; j++) {
+            x[j] += carry - 16 * x[i] * Lbytes[j - (i - 32)];
+            carry = (x[j] + 128) >> 8;
+            x[j] -= carry * 256;
+        }
+        x[i - 12] += carry;
+        x[i] = 0;
+    }
+    i64 carry = 0;
+    for (int j = 0; j < 32; j++) {
+        x[j] += carry - (x[31] >> 4) * Lbytes[j];
+        carry = x[j] >> 8;
+        x[j] &= 255;
+    }
+    for (int j = 0; j < 32; j++) x[j] -= carry * Lbytes[j];
+    for (int i = 0; i < 32; i++) {
+        x[i + 1] += x[i] >> 8;
+        r[i] = (u8)(x[i] & 255);
+    }
+}
+
+bool ed25519_verify(const u8 pub[32], const u8 *msg, usize msg_len,
+                    const u8 sig[64]) {
+    if (!pub || !sig || (msg_len > 0 && !msg)) return false;
+
+    /* Enforce canonical 0 <= S < L */
+    u64 sl[4];
+    n_memset(sl, 0, sizeof(sl));
+    for (int i = 0; i < 32; i++) sl[i >> 3] |= ((u64)sig[32 + i]) << ((i & 7) * 8);
+    if (bn_cmp(sl, g_ed_L, 4) >= 0) return false;
+
+    gf q[4];
+    if (!ed_unpackneg(q, pub)) return false;
+
+    Sha512Ctx sc;
+    sha512_init(&sc);
+    sha512_update(&sc, sig, 32);
+    sha512_update(&sc, pub, 32);
+    if (msg_len > 0) sha512_update(&sc, msg, msg_len);
+    u8 h[64], k[32];
+    sha512_final(&sc, h);
+    ed_modL(k, h);
+
+    gf p[4], t[4];
+    ed_scalarmult(p, q, k);
+    ed_scalarbase(t, sig + 32);
+    ed_add(p, t);
+
+    gf tx, ty;
+    gf_inv(t[2], p[2]);
+    gf_mul(tx, p[0], t[2]);
+    gf_mul(ty, p[1], t[2]);
+    u8 x_out[32], y_out[32];
+    pack25519(x_out, tx);
+    pack25519(y_out, ty);
+    y_out[31] ^= (u8)((x_out[0] & 1) << 7);
+    return n_memcmp(y_out, sig, 32) == 0;
+}
+
 /* ================= Startup Crypto Self-Tests ================= */
 
 bool crypto_selftest(void) {
@@ -678,9 +1623,27 @@ bool crypto_selftest(void) {
         0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
         0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad,
     };
-    u8 out[32];
+    u8 out[64];
     sha256_oneshot((const u8 *)"abc", 3, out);
     if (n_memcmp(out, exp_sha, 32) != 0) return false;
+
+    /* 1b. SHA-384("abc") & SHA-512("abc") */
+    static const u8 exp_sha384[48] = {
+        0xcb,0x00,0x75,0x3f,0x45,0xa3,0x5e,0x8b,0xb5,0xa0,0x3d,0x69,0x9a,0xc6,0x50,0x07,
+        0x27,0x2c,0x32,0xab,0x0e,0xde,0xd1,0x63,0x1a,0x8b,0x60,0x5a,0x43,0xff,0x5b,0xed,
+        0x80,0x86,0x07,0x2b,0xa1,0xe7,0xcc,0x23,0x58,0xba,0xec,0xa1,0x34,0xc8,0x25,0xa7,
+    };
+    sha384_oneshot((const u8 *)"abc", 3, out);
+    if (n_memcmp(out, exp_sha384, 48) != 0) return false;
+
+    static const u8 exp_sha512[64] = {
+        0xdd,0xaf,0x35,0xa1,0x93,0x61,0x7a,0xba,0xcc,0x41,0x73,0x49,0xae,0x20,0x41,0x31,
+        0x12,0xe6,0xfa,0x4e,0x89,0xa9,0x7e,0xa2,0x0a,0x9e,0xee,0xe6,0x4b,0x55,0xd3,0x9a,
+        0x21,0x92,0x99,0x2a,0x27,0x4f,0xc1,0xa8,0x36,0xba,0x3c,0x23,0xa3,0xfe,0xeb,0xbd,
+        0x45,0x4d,0x44,0x23,0x64,0x3c,0xe8,0x0e,0x2a,0x9a,0xc9,0x4f,0xa5,0x4c,0xa4,0x9f,
+    };
+    sha512_oneshot((const u8 *)"abc", 3, out);
+    if (n_memcmp(out, exp_sha512, 64) != 0) return false;
 
     /* 2. X25519 RFC 7748 Section 6.1 vector */
     static const u8 sk[32] = {
@@ -717,6 +1680,23 @@ bool crypto_selftest(void) {
     if (n_memcmp(pt, msg, mlen) != 0) return false;
     tag[15] ^= 0x80;
     if (chacha20_poly1305_decrypt(k32, n12, (const u8 *)"aad", 3, ct, mlen, tag, pt)) return false;
+
+    /* 5. Ed25519 RFC 8032 Section 7.1 TEST 1 (empty message) + tamper reject */
+    static const u8 ed_pub[32] = {
+        0xd7,0x5a,0x98,0x01,0x82,0xb1,0x0a,0xb7,0xd5,0x4b,0xfe,0xd3,0xc9,0x64,0x07,0x3a,
+        0x0e,0xe1,0x72,0xf3,0xda,0xa6,0x23,0x25,0xaf,0x02,0x1a,0x68,0xf7,0x07,0x51,0x1a,
+    };
+    static u8 ed_sig[64] = {
+        0xe5,0x56,0x43,0x00,0xc3,0x60,0xac,0x72,0x90,0x86,0xe2,0xcc,0x80,0x6e,0x82,0x8a,
+        0x84,0x87,0x7f,0x1e,0xb8,0xe5,0xd9,0x74,0xd8,0x73,0xe0,0x65,0x22,0x49,0x01,0x55,
+        0x5f,0xb8,0x82,0x15,0x90,0xa3,0x3b,0xac,0xc6,0x1e,0x39,0x70,0x1c,0xf9,0xb4,0x6b,
+        0xd2,0x5b,0xf5,0xf0,0x59,0x5b,0xbe,0x24,0x65,0x51,0x41,0x43,0x8e,0x7a,0x10,0x0b,
+    };
+    if (!ed25519_verify(ed_pub, NULL, 0, ed_sig)) return false;
+    ed_sig[0] ^= 1;
+    bool bad_ok = ed25519_verify(ed_pub, NULL, 0, ed_sig);
+    ed_sig[0] ^= 1;
+    if (bad_ok) return false;
 
     return true;
 }

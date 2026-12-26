@@ -897,6 +897,19 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
         }
         break;
 
+    case RPC_AUDIO_CTL:
+        if (!meta->needs_sysinfo) break;
+        {
+            AppAudioCtlReq areq;
+            g_memcpy(&areq, a->shm->rpc_buf, sizeof(areq));
+            if (areq.op == OLIVE_AUDIO_OP_WRITE_PCM) {
+                rep.status = OLIVE_ERR_INVAL;
+                break;
+            }
+            rep.status = (i32)sys_audio_ctl(INIT_CAP_SYSINFO, areq.op, areq.arg1, areq.arg2);
+        }
+        break;
+
     default:
         rep.status = OLIVE_ERR_INVAL;
         break;

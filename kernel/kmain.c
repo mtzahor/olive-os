@@ -302,7 +302,8 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     kassert(cap_table_insert_at(&init_proc->caps, INIT_CAP_CONSOLE, &g_cap_console,
                                 RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_GRANT));
     kassert(cap_table_insert_at(&init_proc->caps, INIT_CAP_SYSINFO, &g_cap_sysinfo,
-                                RIGHT_READ | RIGHT_DUPLICATE | RIGHT_GRANT));
+                                RIGHT_READ | RIGHT_WRITE | RIGHT_SEND | RIGHT_RECV |
+                                RIGHT_MAP | RIGHT_DUPLICATE | RIGHT_GRANT));
     cap_obj_ref(&init_proc->header);
     kassert(cap_table_insert_at(&init_proc->caps, INIT_CAP_SELF, &init_proc->header,
                                 RIGHT_READ | RIGHT_DUPLICATE));

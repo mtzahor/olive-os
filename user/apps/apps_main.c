@@ -290,6 +290,15 @@ i64 rpc_wifi_ctl(OliveWifiCtl *ctl) {
     return rep.status;
 }
 
+i64 rpc_audio_ctl(u32 op, u64 arg1, u64 arg2) {
+    AppAudioCtlReq req = { .op = op, .pad = 0, .arg1 = arg1, .arg2 = arg2 };
+    a_memcpy(g_shm->rpc_buf, &req, sizeof(req));
+    g_shm->rpc_len = sizeof(req);
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_AUDIO_CTL, NULL, sizeof(req), 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
 static void dispatch_wm_msg(const OliveMsg *m) {
     switch (m->tag) {
     case WM_EV_INIT:

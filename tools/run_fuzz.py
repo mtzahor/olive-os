@@ -43,7 +43,7 @@ TARGETS = {
     },
     "http_tls": {
         "harness": "tests/fuzz/fuzz_http_tls.c",
-        "sources": ["user/netd/http.c", "user/netd/tls13.c", "user/netd/crypto.c"],
+        "sources": ["user/netd/http.c", "user/netd/tls13.c", "user/netd/x509.c", "user/netd/crypto.c"],
         "includes": ["include", "user/netd", "tests/fuzz/mocks"],
     },
     "wp_codec": {

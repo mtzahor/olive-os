@@ -133,6 +133,7 @@ static MmioCapObj *mmio_cap_create(u64 phys, usize size) {
     size = ALIGN_UP(size, PAGE_SIZE);
     if ((phys & ~PTE_ADDR_MASK) != 0) return NULL;
     if (size > (PTE_ADDR_MASK + PAGE_SIZE) - phys) return NULL;
+    if (pmm_overlaps_ram(phys, size) || !pci_is_valid_mmio_bar(phys, size)) return NULL;
     MmioCapObj *m = (MmioCapObj *)kzalloc(sizeof(MmioCapObj));
     if (!m) return NULL;
     cap_obj_init(&m->header, CAP_MMIO, mmio_cap_destroy);
@@ -821,7 +822,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_IRQ_BIND: {
         CapSlot sys_s, ntf_s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &sys_s);
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE, &sys_s);
         if (rc != OLIVE_OK) return rc;
         rc = cap_table_lookup_ref(&proc->caps, (u32)a3, CAP_NOTIFICATION, RIGHT_SIGNAL, &ntf_s);
         if (rc != OLIVE_OK) return rc;
@@ -848,7 +849,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_MMIO_CREATE: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE | RIGHT_MAP, &s);
         if (rc != OLIVE_OK) return rc;
         MmioCapObj *m = mmio_cap_create(a1, (usize)a2);
         if (!m) return OLIVE_ERR_INVAL;
@@ -918,7 +919,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_FB_MAP: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE | RIGHT_MAP, &s);
         if (rc != OLIVE_OK) return rc;
         if (g_fb_snapshot.phys_base == 0 || g_fb_snapshot.size_bytes == 0 ||
             g_fb_snapshot.width < 320 || g_fb_snapshot.height < 200) {
@@ -961,7 +962,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_FB_SET_GUI: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE, &s);
         if (rc != OLIVE_OK) return rc;
         fb_set_gui_active(a1 != 0);
         return OLIVE_OK;
@@ -995,7 +996,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_NET_TX: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_SEND, &s);
         if (rc != OLIVE_OK) return rc;
         if (a2 < 14 || a2 > OLIVE_NET_MAX_FRAME) return OLIVE_ERR_INVAL;
         u8 kframe[OLIVE_NET_MAX_FRAME];
@@ -1006,7 +1007,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_NET_RX: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_RECV, &s);
         if (rc != OLIVE_OK) return rc;
         if (a2 == 0) return 0;
         if (a2 > OLIVE_NET_MAX_FRAME) a2 = OLIVE_NET_MAX_FRAME;
@@ -1034,7 +1035,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_WIFI_CTL: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE, &s);
         if (rc != OLIVE_OK) return rc;
         OliveWifiCtl ctl;
         if (!copy_from_user(proc, &ctl, a1, sizeof(ctl))) return OLIVE_ERR_FAULT;
@@ -1070,7 +1071,29 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_GPU_CTL: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        u32 req_rights = RIGHT_WRITE;
+        switch ((u32)a1) {
+        case OLIVE_GPU_OP_WAIT_VBLANK:
+        case OLIVE_GPU_OP_BLIT_BENCH:
+            req_rights = RIGHT_READ;
+            break;
+        case OLIVE_GPU_OP_MAP_FLIP_BUF:
+            req_rights = RIGHT_WRITE | RIGHT_MAP;
+            break;
+        case OLIVE_GPU_OP_FLIP:
+        case OLIVE_GPU_OP_CURSOR_IMG:
+        case OLIVE_GPU_OP_CURSOR_POS:
+        case OLIVE_GPU_OP_CURSOR_ENABLE:
+        case OLIVE_GPU_OP_SET_BRIGHTNESS:
+        case OLIVE_GPU_OP_BLIT_FILL:
+        case OLIVE_GPU_OP_BLIT_COPY:
+            req_rights = RIGHT_WRITE;
+            break;
+        default:
+            req_rights = RIGHT_READ;
+            break;
+        }
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, req_rights, &s);
         if (rc != OLIVE_OK) return rc;
         switch ((u32)a1) {
         case OLIVE_GPU_OP_WAIT_VBLANK:
@@ -1170,7 +1193,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_AUDIO_CTL: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE, &s);
         if (rc != OLIVE_OK) return rc;
         u32 op = (u32)a1;
         if (op == OLIVE_AUDIO_OP_WRITE_PCM) {
@@ -1258,9 +1281,18 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_ACPI_CTL: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
-        if (rc != OLIVE_OK) return rc;
         u32 op = (u32)a1;
+        u32 req_rights = RIGHT_WRITE;
+        if (op == OLIVE_ACPI_OP_READ_TABLE ||
+            op == OLIVE_ACPI_OP_TELEMETRY ||
+            op == OLIVE_ACPI_OP_EC_READ) {
+            req_rights = RIGHT_READ;
+        } else if (op != OLIVE_ACPI_OP_CLEAR_PM1_STS &&
+                   op != OLIVE_ACPI_OP_POWER_ACTION) {
+            req_rights = RIGHT_READ;
+        }
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, req_rights, &s);
+        if (rc != OLIVE_OK) return rc;
         switch (op) {
         case OLIVE_ACPI_OP_READ_TABLE: {
             OliveAcpiReadReq req;
@@ -1305,14 +1337,14 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_POWEROFF: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE, &s);
         if (rc != OLIVE_OK) return rc;
         do_acpi_poweroff();
     }
 
     case SYS_REBOOT: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE, &s);
         if (rc != OLIVE_OK) return rc;
         do_acpi_reboot();
     }

@@ -206,6 +206,7 @@ APPS_OBJS := \
 NETD_SRCS := \
 	user/netd/crypto.c \
 	user/netd/net_stack.c \
+	user/netd/x509.c \
 	user/netd/tls13.c \
 	user/netd/http.c \
 	user/netd/netd_main.c
@@ -244,7 +245,7 @@ QEMU_FLAGS := \
 	-drive format=raw,file=$(IMAGE_OUT) \
 	-no-reboot
 
-.PHONY: all clean run run-headless test shots info fetch-fw fuzz fault-test security-audit
+.PHONY: all clean run run-headless test shots info fetch-fw fuzz fault-test security-audit tls-test
 
 all: $(IMAGE_OUT)
 
@@ -291,7 +292,7 @@ $(BUILD)/user/apps/%.o: user/apps/%.c user/apps/app_sdk.h user/lib/posix_sh.h us
 	@mkdir -p $(dir $@)
 	$(CC) $(APPS_CFLAGS) -c $< -o $@
 
-$(BUILD)/user/netd/%.o: user/netd/%.c user/netd/netd.h user/olive.h include/olive/syscall.h include/olive/net.h include/olive/types.h
+$(BUILD)/user/netd/%.o: user/netd/%.c user/netd/netd.h user/netd/trust_store.h user/olive.h include/olive/syscall.h include/olive/net.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(NETD_CFLAGS) -c $< -o $@
 
@@ -370,6 +371,16 @@ fuzz:
 fault-test: $(IMAGE_OUT)
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
 	python3 tools/fault_inject_qemu.py --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
+
+tls-test:
+	@mkdir -p $(BUILD)/tests
+	sed 's|#include "../olive.h"|#include "olive.h"|' user/netd/tls13.c > $(BUILD)/tests/tls13_host.c
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-Iinclude -Iuser/netd -Itests -Itests/fuzz/mocks \
+		tests/test_tls_x509.c $(BUILD)/tests/tls13_host.c user/netd/x509.c user/netd/crypto.c \
+		-o $(BUILD)/tests/test_tls_x509
+	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
+		$(BUILD)/tests/test_tls_x509
 
 security-audit: $(IMAGE_OUT)
 	python3 tools/security_audit.py --sarif $(BUILD)/security-audit.sarif

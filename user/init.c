@@ -123,6 +123,22 @@ int main(void) {
     check(sys_cap_close(ch_a) == OLIVE_OK && sys_cap_close(ch_b) == OLIVE_OK, "close channels");
     u_print("[INIT] PASS: Channel IPC + capability transfer\n");
 
+    /* 3b. Test CAP_SYSINFO least-privilege rights + physical RAM exclusion */
+    {
+        i64 ro_sys = sys_cap_dup(INIT_CAP_SYSINFO, RIGHT_READ);
+        check(ro_sys > 0, "cap_dup attenuate sysinfo to RO");
+        check(sys_mmio_create((u32)ro_sys, 0x200000ULL, 4096) == OLIVE_ERR_ACCESS,
+              "RO sysinfo denied mmio_create");
+        check(syscall4(SYS_POWEROFF, (u32)ro_sys, 0, 0, 0) == OLIVE_ERR_ACCESS,
+              "RO sysinfo denied poweroff");
+        check(syscall4(SYS_REBOOT, (u32)ro_sys, 0, 0, 0) == OLIVE_ERR_ACCESS,
+              "RO sysinfo denied reboot");
+        check(sys_cap_close((u32)ro_sys) == OLIVE_OK, "close ro_sys");
+        check(sys_mmio_create(INIT_CAP_SYSINFO, 0x200000ULL, 4096) == OLIVE_ERR_INVAL,
+              "full sysinfo still denied mapping physical RAM");
+        u_print("[INIT] PASS: SYSINFO rights enforcement & physical RAM exclusion\n");
+    }
+
     /* 4. Test Notification + child Ring 3 thread + sleep + join */
     i64 nc = sys_notify_create();
     check(nc > 0, "notify_create");
@@ -276,7 +292,7 @@ int main(void) {
         check(sys_proc_grant_cap(netd_proc, INIT_CAP_CONSOLE, INIT_CAP_CONSOLE,
                                  RIGHT_WRITE) == OLIVE_OK, "grant console to netd");
         check(sys_proc_grant_cap(netd_proc, INIT_CAP_SYSINFO, INIT_CAP_SYSINFO,
-                                 RIGHT_READ | RIGHT_DUPLICATE) == OLIVE_OK, "grant sysinfo to netd");
+                                 RIGHT_READ | RIGHT_SEND | RIGHT_RECV) == OLIVE_OK, "grant sysinfo to netd");
         check(sys_proc_grant_cap(netd_proc, net_srv_ch, INIT_CAP_NETD,
                                  RIGHT_SEND | RIGHT_RECV) == OLIVE_OK, "grant net channel to netd");
         check(sys_proc_start(netd_proc, n_entry, 0, &netd_thr) == OLIVE_OK, "proc_start netd");
@@ -312,7 +328,7 @@ int main(void) {
                                  RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_GRANT) == OLIVE_OK,
               "grant console to desktop");
         check(sys_proc_grant_cap(g_proc, INIT_CAP_SYSINFO, INIT_CAP_SYSINFO,
-                                 RIGHT_READ | RIGHT_DUPLICATE | RIGHT_GRANT) == OLIVE_OK,
+                                 RIGHT_READ | RIGHT_WRITE | RIGHT_MAP | RIGHT_DUPLICATE | RIGHT_GRANT) == OLIVE_OK,
               "grant sysinfo to desktop");
         check(sys_proc_grant_cap(g_proc, fs_cli_ch, INIT_CAP_RAMFS,
                                  RIGHT_SEND | RIGHT_RECV) == OLIVE_OK,
@@ -361,7 +377,7 @@ int main(void) {
                                  RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE) == OLIVE_OK,
               "grant console to shell");
         check(sys_proc_grant_cap(sh_proc, INIT_CAP_SYSINFO, INIT_CAP_SYSINFO,
-                                 RIGHT_READ | RIGHT_DUPLICATE) == OLIVE_OK,
+                                 RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE) == OLIVE_OK,
               "grant sysinfo to shell");
         check(sys_proc_grant_cap(sh_proc, fs_cli_ch, INIT_CAP_RAMFS,
                                  RIGHT_SEND | RIGHT_RECV) == OLIVE_OK,

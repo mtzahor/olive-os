@@ -30,7 +30,7 @@ static inline void put_le64(u8 *p, u64 v) {
     for (int i = 0; i < 8; i++) p[i] = (u8)(v >> (i * 8));
 }
 
-/* ---- Crypto (SHA-256, HMAC, HKDF, X25519, AES-128-GCM, ChaCha20-Poly1305) ---- */
+/* ---- Crypto (SHA-256/384/512, HMAC, HKDF, X25519, AES-128-GCM, ChaCha20-Poly1305, RSA, ECDSA, Ed25519) ---- */
 typedef struct {
     u32 h[8];
     u64 bits;
@@ -38,10 +38,32 @@ typedef struct {
     u32 buf_len;
 } Sha256Ctx;
 
+typedef struct {
+    u64 h[8];
+    u64 bits_lo;
+    u64 bits_hi;
+    u8  buf[128];
+    u32 buf_len;
+} Sha512Ctx;
+
+#define HASH_ID_SHA256 1U
+#define HASH_ID_SHA384 2U
+#define HASH_ID_SHA512 3U
+
 void sha256_init(Sha256Ctx *ctx);
 void sha256_update(Sha256Ctx *ctx, const u8 *data, usize len);
 void sha256_final(Sha256Ctx *ctx, u8 out[32]);
 void sha256_oneshot(const u8 *data, usize len, u8 out[32]);
+
+void sha512_init(Sha512Ctx *ctx);
+void sha512_update(Sha512Ctx *ctx, const u8 *data, usize len);
+void sha512_final(Sha512Ctx *ctx, u8 out[64]);
+void sha512_oneshot(const u8 *data, usize len, u8 out[64]);
+
+void sha384_init(Sha512Ctx *ctx);
+void sha384_update(Sha512Ctx *ctx, const u8 *data, usize len);
+void sha384_final(Sha512Ctx *ctx, u8 out[48]);
+void sha384_oneshot(const u8 *data, usize len, u8 out[48]);
 
 void hmac_sha256(const u8 *key, usize key_len, const u8 *msg, usize msg_len, u8 out[32]);
 void hkdf_extract(const u8 salt[32], const u8 *ikm, usize ikm_len, u8 prk[32]);
@@ -71,6 +93,20 @@ bool chacha20_poly1305_decrypt(const u8 key[32], const u8 nonce[12],
                                const u8 *aad, usize aad_len,
                                const u8 *ct, usize ct_len,
                                const u8 tag[16], u8 *pt);
+
+bool rsa_pkcs1_verify(const u8 *n, usize n_len, u64 e,
+                      const u8 *sig, usize sig_len,
+                      u32 hash_id, const u8 *digest, usize digest_len);
+bool rsa_pss_verify(const u8 *n, usize n_len, u64 e,
+                    const u8 *sig, usize sig_len,
+                    u32 hash_id, const u8 *digest, usize digest_len,
+                    bool strict_salt_len);
+bool ecdsa_p256_verify(const u8 pub_xy[64], const u8 digest[32],
+                       const u8 *der_sig, usize sig_len);
+bool ecdsa_p384_verify(const u8 pub_xy[96], const u8 digest[48],
+                       const u8 *der_sig, usize sig_len);
+bool ed25519_verify(const u8 pub[32], const u8 *msg, usize msg_len,
+                    const u8 sig[64]);
 
 bool crypto_selftest(void);
 
@@ -136,6 +172,92 @@ i64  tcp_send(TcpConn *c, const u8 *data, usize len);
 i64  tcp_recv(TcpConn *c, u8 *out, usize max_len, u32 timeout_ms);
 void tcp_close(TcpConn *c);
 
+/* ---- X.509 v3 / TLS 1.3 Certificate Verification ---- */
+#define X509_KEY_NONE    0U
+#define X509_KEY_RSA     1U
+#define X509_KEY_P256    2U
+#define X509_KEY_P384    3U
+#define X509_KEY_ED25519 4U
+
+#define X509_SIG_NONE           0U
+#define X509_SIG_RSA_PKCS1_256  1U
+#define X509_SIG_RSA_PKCS1_384  2U
+#define X509_SIG_RSA_PKCS1_512  3U
+#define X509_SIG_ECDSA_256      4U
+#define X509_SIG_ECDSA_384      5U
+#define X509_SIG_ED25519        6U
+#define X509_SIG_RSA_PSS_256    7U
+#define X509_SIG_RSA_PSS_384    8U
+#define X509_SIG_RSA_PSS_512    9U
+
+#define X509_MAX_SAN_DNS 32
+#define X509_MAX_SAN_IP  8
+
+typedef struct {
+    u8    type;          /* X509_KEY_* */
+    u8    rsa_e_len;
+    u64   rsa_e;
+    u16   key_len;       /* RSA modulus bytes, 64 for P-256, 96 for P-384, 32 for Ed25519 */
+    u8    key_data[512]; /* RSA modulus BE, or EC X||Y BE, or Ed25519 pub */
+} X509PubKey;
+
+typedef struct {
+    const u8 *raw_der;
+    usize     raw_len;
+    const u8 *tbs_der;
+    usize     tbs_len;
+    const u8 *issuer_dn;
+    usize     issuer_dn_len;
+    const u8 *subject_dn;
+    usize     subject_dn_len;
+    char      cn[64];
+    u64       not_before;
+    u64       not_after;
+    u8        sig_alg;
+    const u8 *sig_bytes;
+    usize     sig_len;
+    X509PubKey pubkey;
+    bool      is_v3;
+    bool      has_bc;
+    bool      is_ca;
+    bool      has_pathlen;
+    u32       pathlen;
+    bool      has_ku;
+    bool      ku_digital_sig;
+    bool      ku_key_cert_sign;
+    bool      has_eku;
+    bool      eku_server_auth;
+    u32       san_dns_count;
+    const char *san_dns[X509_MAX_SAN_DNS];
+    u16       san_dns_len[X509_MAX_SAN_DNS];
+    u32       san_ip_count;
+    u32       san_ip[X509_MAX_SAN_IP];
+} X509Cert;
+
+typedef struct {
+    const char *name;
+    const u8   *subject_dn;
+    usize       subject_dn_len;
+    const u8   *spki;
+    usize       spki_len;
+} TlsTrustAnchor;
+
+bool x509_parse_cert(const u8 *der, usize len, X509Cert *out);
+bool x509_parse_spki(const u8 *der, usize len, X509PubKey *out);
+bool x509_verify_hostname(const X509Cert *leaf, const char *host);
+bool x509_verify_cert_sig(const X509Cert *cert, const X509PubKey *issuer_key);
+bool tls_verify_cert_chain(const u8 *cert_msg_body, usize body_len,
+                           const char *host,
+                           const TlsTrustAnchor *anchors, usize anchor_count,
+                           u64 now_epoch,
+                           X509PubKey *out_leaf_key,
+                           char *cn_out, usize cn_cap,
+                           char *err_out, usize err_cap);
+bool tls_verify_cert_verify(const u8 *cv_body, usize cv_len,
+                            const u8 transcript_hash[32],
+                            const X509PubKey *leaf_key,
+                            char *err_out, usize err_cap);
+
 /* ---- TLS 1.3 Client ---- */
 typedef struct {
     TcpConn *tcp;
@@ -154,6 +276,9 @@ typedef struct {
 } TlsConn;
 
 bool tls_connect(TlsConn *tls, TcpConn *tcp, const char *sni_host, char *err_out, usize err_cap);
+bool tls_connect_ex(TlsConn *tls, TcpConn *tcp, const char *sni_host,
+                    const TlsTrustAnchor *anchors, usize anchor_count,
+                    u64 now_epoch, char *err_out, usize err_cap);
 i64  tls_send(TlsConn *tls, const u8 *data, usize len);
 i64  tls_recv(TlsConn *tls, u8 *out, usize max_len, u32 timeout_ms);
 void tls_close(TlsConn *tls);

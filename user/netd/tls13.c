@@ -1,4 +1,5 @@
 #include "netd.h"
+#include "trust_store.h"
 #include "../olive.h"
 
 /* Static BSS record scratch buffers (keeps stack tiny) */
@@ -105,14 +106,11 @@ static bool tls_read_encrypted(TcpConn *tcp, u16 cipher, const u8 *key, const u8
     }
 }
 
-/* Extract X.509 leaf certificate Subject Common Name (OID 2.5.4.3 = 55 04 03).
- * Issuer precedes Subject in X.509, so scan the leaf cert and keep the last match. */
+/* Extract X.509 leaf certificate Subject Common Name via strict DER parser. */
 void tls_extract_cert_cn(const u8 *cert_der, usize len, char *cn_out, usize cn_cap) {
-    static const u8 oid_cn[5] = { 0x06, 0x03, 0x55, 0x04, 0x03 };
     if (!cn_out || cn_cap == 0) return;
     cn_out[0] = 0;
     if (!cert_der || len < 9) return;
-    /* If called with TLS 1.3 Certificate payload (1B ctx_len + 3B list_len + 3B leaf_len), bound to leaf cert */
     const u8 *scan = cert_der;
     usize scan_len = len;
     if (len >= 8) {
@@ -131,23 +129,28 @@ void tls_extract_cert_cn(const u8 *cert_der, usize len, char *cn_out, usize cn_c
             }
         }
     }
-    for (usize i = 0; i + 8 < scan_len; i++) {
-        if (n_memcmp(scan + i, oid_cn, 5) == 0) {
-            u8 tag = scan[i + 5];
-            u8 str_len = scan[i + 6];
-            if ((tag == 0x0C || tag == 0x13 || tag == 0x16) &&
-                str_len > 0 && str_len < 0x80 &&
-                i + 7 + str_len <= scan_len && str_len < cn_cap) {
-                n_memcpy(cn_out, scan + i + 7, str_len);
-                cn_out[str_len] = 0;
-            }
-        }
+    static X509Cert s_cn_cert;
+    if (x509_parse_cert(scan, scan_len, &s_cn_cert) && s_cn_cert.cn[0]) {
+        n_strcpy_lim(cn_out, s_cn_cert.cn, cn_cap);
     }
 }
 
 bool tls_connect(TlsConn *tls, TcpConn *tcp, const char *sni_host, char *err_out, usize err_cap) {
+    return tls_connect_ex(tls, tcp, sni_host,
+                          tls_default_trust_anchors(),
+                          tls_default_trust_anchor_count(),
+                          0, err_out, err_cap);
+}
+
+bool tls_connect_ex(TlsConn *tls, TcpConn *tcp, const char *sni_host,
+                    const TlsTrustAnchor *anchors, usize anchor_count,
+                    u64 now_epoch, char *err_out, usize err_cap) {
     n_memset(tls, 0, sizeof(*tls));
     tls->tcp = tcp;
+    if (!sni_host || !sni_host[0]) {
+        n_strcpy_lim(err_out, "Missing hostname for TLS verification", err_cap);
+        return false;
+    }
 
     /* 1. Generate ephemeral X25519 key pair & client random */
     u8 client_random[32], eph_sk[32], eph_pk[32];
@@ -198,16 +201,28 @@ bool tls_connect(TlsConn *tls, TcpConn *tcp, const char *sni_host, char *err_out
     put_be16(g_ch_buf + p, 2); p += 2;
     put_be16(g_ch_buf + p, 0x001D); p += 2;
 
-    /* signature_algorithms (0x000D): ed25519, ecdsa_p256/p384, rsa_pss_rsae_256/384, rsa_pkcs1_256 */
+    /* signature_algorithms (0x000D): strictly TLS 1.3 verified schemes */
     put_be16(g_ch_buf + p, 0x000D); p += 2;
-    put_be16(g_ch_buf + p, 14); p += 2;
     put_be16(g_ch_buf + p, 12); p += 2;
+    put_be16(g_ch_buf + p, 10); p += 2;
+    put_be16(g_ch_buf + p, 0x0807); p += 2; /* ed25519 */
+    put_be16(g_ch_buf + p, 0x0403); p += 2; /* ecdsa_secp256r1_sha256 */
+    put_be16(g_ch_buf + p, 0x0503); p += 2; /* ecdsa_secp384r1_sha384 */
+    put_be16(g_ch_buf + p, 0x0804); p += 2; /* rsa_pss_rsae_sha256 */
+    put_be16(g_ch_buf + p, 0x0805); p += 2; /* rsa_pss_rsae_sha384 */
+
+    /* signature_algorithms_cert (0x0032): allow PKCS#1 v1.5 inside X.509 cert chains */
+    put_be16(g_ch_buf + p, 0x0032); p += 2;
+    put_be16(g_ch_buf + p, 18); p += 2;
+    put_be16(g_ch_buf + p, 16); p += 2;
     put_be16(g_ch_buf + p, 0x0807); p += 2;
     put_be16(g_ch_buf + p, 0x0403); p += 2;
     put_be16(g_ch_buf + p, 0x0503); p += 2;
     put_be16(g_ch_buf + p, 0x0804); p += 2;
     put_be16(g_ch_buf + p, 0x0805); p += 2;
     put_be16(g_ch_buf + p, 0x0401); p += 2;
+    put_be16(g_ch_buf + p, 0x0501); p += 2;
+    put_be16(g_ch_buf + p, 0x0601); p += 2;
 
     /* key_share (0x0033): x25519 ephemeral pubkey */
     put_be16(g_ch_buf + p, 0x0033); p += 2;
@@ -291,6 +306,12 @@ bool tls_connect(TlsConn *tls, TcpConn *tcp, const char *sni_host, char *err_out
     n_memset(zero32, 0, 32);
     sha256_oneshot(NULL, 0, empty_hash);
     x25519_scalarmult(shared, eph_sk, srv_pk);
+    u8 ss_or = 0;
+    for (int i = 0; i < 32; i++) ss_or |= shared[i];
+    if (ss_or == 0) {
+        n_strcpy_lim(err_out, "Invalid low-order X25519 peer key", err_cap);
+        return false;
+    }
 
     hkdf_extract(zero32, zero32, 32, early_sec);
     tls_derive_secret(early_sec, "derived", empty_hash, derived);
@@ -311,11 +332,16 @@ bool tls_connect(TlsConn *tls, TcpConn *tcp, const char *sni_host, char *err_out
 
     u64 c_hs_seq = 0, s_hs_seq = 0;
 
-    /* 5. Receive & parse encrypted server handshake messages through Finished */
+    /* 5. Receive & strictly verify EncryptedExtensions -> Certificate -> CertificateVerify -> Finished */
     usize hs_len = 0;
+    bool got_ee = false;
+    bool got_cert = false;
+    bool got_cv = false;
     bool got_srv_fin = false;
     u8 pre_fin_hash[32];
     u8 srv_fin_verify[32];
+    static X509PubKey s_leaf_key;
+    n_memset(&s_leaf_key, 0, sizeof(s_leaf_key));
 
     while (!got_srv_fin) {
         u8 inner = 0;
@@ -342,14 +368,69 @@ bool tls_connect(TlsConn *tls, TcpConn *tcp, const char *sni_host, char *err_out
             usize ml = ((usize)g_hs_buf[off + 1] << 16) | ((usize)g_hs_buf[off + 2] << 8) | g_hs_buf[off + 3];
             if (off + 4 + ml > hs_len) break;
             const u8 *msg = g_hs_buf + off;
-            if (ht == 11 && ml > 10) { /* Certificate */
-                tls_extract_cert_cn(msg + 4, ml, tls->cert_cn, sizeof(tls->cert_cn));
-            }
-            if (ht == 20 && ml == 32) { /* Finished */
+            if (ht == 8) { /* EncryptedExtensions */
+                if (got_ee || got_cert || got_cv) {
+                    u8 al[2] = { 2, 10 };
+                    (void)tls_write_encrypted(tcp, cipher, c_hs_key, c_hs_iv, &c_hs_seq, 21, al, 2);
+                    n_strcpy_lim(err_out, "Unexpected EncryptedExtensions", err_cap);
+                    return false;
+                }
+                got_ee = true;
+            } else if (ht == 11) { /* Certificate */
+                if (!got_ee || got_cert) {
+                    u8 al[2] = { 2, 10 };
+                    (void)tls_write_encrypted(tcp, cipher, c_hs_key, c_hs_iv, &c_hs_seq, 21, al, 2);
+                    n_strcpy_lim(err_out, "Unexpected Certificate message", err_cap);
+                    return false;
+                }
+                if (!tls_verify_cert_chain(msg + 4, ml, sni_host, anchors, anchor_count,
+                                           now_epoch, &s_leaf_key,
+                                           tls->cert_cn, sizeof(tls->cert_cn),
+                                           err_out, err_cap)) {
+                    u8 al[2] = { 2, 42 }; /* fatal bad_certificate */
+                    (void)tls_write_encrypted(tcp, cipher, c_hs_key, c_hs_iv, &c_hs_seq, 21, al, 2);
+                    return false;
+                }
+                got_cert = true;
+            } else if (ht == 15) { /* CertificateVerify */
+                if (!got_cert || got_cv) {
+                    u8 al[2] = { 2, 10 };
+                    (void)tls_write_encrypted(tcp, cipher, c_hs_key, c_hs_iv, &c_hs_seq, 21, al, 2);
+                    n_strcpy_lim(err_out, "Unexpected CertificateVerify", err_cap);
+                    return false;
+                }
+                Sha256Ctx pre_cv = transcript;
+                u8 pre_cv_hash[32];
+                sha256_final(&pre_cv, pre_cv_hash);
+                if (!tls_verify_cert_verify(msg + 4, ml, pre_cv_hash, &s_leaf_key, err_out, err_cap)) {
+                    u8 al[2] = { 2, 51 }; /* fatal decrypt_error */
+                    (void)tls_write_encrypted(tcp, cipher, c_hs_key, c_hs_iv, &c_hs_seq, 21, al, 2);
+                    return false;
+                }
+                got_cv = true;
+            } else if (ht == 20 && ml == 32) { /* Finished */
+                if (!got_ee || !got_cert || !got_cv) {
+                    u8 al[2] = { 2, 10 }; /* fatal unexpected_message */
+                    (void)tls_write_encrypted(tcp, cipher, c_hs_key, c_hs_iv, &c_hs_seq, 21, al, 2);
+                    n_strcpy_lim(err_out, "Incomplete TLS certificate handshake", err_cap);
+                    return false;
+                }
                 Sha256Ctx pf = transcript;
                 sha256_final(&pf, pre_fin_hash);
                 n_memcpy(srv_fin_verify, msg + 4, 32);
                 got_srv_fin = true;
+            } else if (ht == 13) { /* CertificateRequest (optional, ignore) */
+                if (!got_ee || got_cert) {
+                    u8 al[2] = { 2, 10 };
+                    (void)tls_write_encrypted(tcp, cipher, c_hs_key, c_hs_iv, &c_hs_seq, 21, al, 2);
+                    n_strcpy_lim(err_out, "Unexpected CertificateRequest", err_cap);
+                    return false;
+                }
+            } else {
+                u8 al[2] = { 2, 10 };
+                (void)tls_write_encrypted(tcp, cipher, c_hs_key, c_hs_iv, &c_hs_seq, 21, al, 2);
+                n_strcpy_lim(err_out, "Unexpected TLS handshake message", err_cap);
+                return false;
             }
             sha256_update(&transcript, msg, 4 + ml);
             off += 4 + ml;
@@ -397,7 +478,6 @@ bool tls_connect(TlsConn *tls, TcpConn *tcp, const char *sni_host, char *err_out
 
     tls->cipher = cipher;
     tls->open = true;
-    if (tls->cert_cn[0] == 0 && sni_host) n_strcpy_lim(tls->cert_cn, sni_host, sizeof(tls->cert_cn));
     return true;
 }
 

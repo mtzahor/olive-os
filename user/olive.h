@@ -18,6 +18,17 @@ static inline i64 syscall4(u64 num, u64 a0, u64 a1, u64 a2, u64 a3) {
     return ret;
 }
 
+static inline i64 syscall5(u64 num, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4) {
+    i64 ret;
+    register u64 r10 __asm__("r10") = a3;
+    register u64 r8  __asm__("r8")  = a4;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(num), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
 static inline usize u_strlen(const char *s) {
     usize n = 0;
     while (s[n]) n++;
@@ -209,6 +220,15 @@ static inline i64 sys_acpi_info(u32 sysinfo_cap, OliveAcpiInfo *out) {
 }
 static inline i64 sys_acpi_ctl(u32 sysinfo_cap, u32 op, u64 arg1, u64 arg2) {
     return syscall4(SYS_ACPI_CTL, sysinfo_cap, op, arg1, arg2);
+}
+static inline i64 sys_mmio_create(u32 sysinfo_cap, u64 phys_addr, usize size_bytes) {
+    return syscall4(SYS_MMIO_CREATE, sysinfo_cap, phys_addr, size_bytes, 0);
+}
+static inline i64 sys_mmio_map(u32 mmio_cap, u64 hint_va, u64 *out_va) {
+    return syscall4(SYS_MMIO_MAP, mmio_cap, hint_va, (u64)out_va, 0);
+}
+static inline i64 sys_irq_bind(u32 sysinfo_cap, u32 gsi, u8 vector, u32 notify_cap, u64 bit) {
+    return syscall5(SYS_IRQ_BIND, sysinfo_cap, gsi, vector, notify_cap, bit);
 }
 
 static inline int u_strcmp(const char *a, const char *b) {

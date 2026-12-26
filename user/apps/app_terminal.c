@@ -371,19 +371,19 @@ static void cmd_volume(const char *arg) {
         return;
     }
     if (u_strcmp(s, "mute") == 0) {
-        sys_audio_ctl(APP_CAP_SYSINFO, OLIVE_AUDIO_OP_SET_MUTE, 1, 0);
+        rpc_audio_ctl(OLIVE_AUDIO_OP_SET_MUTE, 1, 0);
         term_println_c("  audio muted", 1);
         return;
     }
     if (u_strcmp(s, "unmute") == 0) {
-        sys_audio_ctl(APP_CAP_SYSINFO, OLIVE_AUDIO_OP_SET_MUTE, 0, 0);
+        rpc_audio_ctl(OLIVE_AUDIO_OP_SET_MUTE, 0, 0);
         term_println_c("  audio unmuted", 1);
         return;
     }
     bool ok = false;
     u32 pct = parse_u32_tok(&s, &ok);
     if (!ok || pct > 100U) { term_println_c("  usage: volume [0..100|mute|unmute]", 4); return; }
-    sys_audio_ctl(APP_CAP_SYSINFO, OLIVE_AUDIO_OP_SET_VOLUME, pct, 0);
+    rpc_audio_ctl(OLIVE_AUDIO_OP_SET_VOLUME, pct, 0);
     char line[48]; usize p = 0;
     a_append(line, &p, sizeof(line), "  volume set to ");
     p += a_fmt_u64(line + p, sizeof(line) - p, pct);
@@ -399,7 +399,7 @@ static void cmd_beep(const char *arg) {
     u32 ms = parse_u32_tok(&s, &ok2);
     if (!ok1) freq = 440U;
     if (!ok2) ms = 220U;
-    i64 rc = sys_audio_ctl(APP_CAP_SYSINFO, OLIVE_AUDIO_OP_PLAY_TONE, freq, ms);
+    i64 rc = rpc_audio_ctl(OLIVE_AUDIO_OP_PLAY_TONE, freq, ms);
     term_println_c(rc == OLIVE_OK ? "  playing tone" : "  audio unavailable", rc == OLIVE_OK ? 1 : 4);
 }
 
@@ -763,6 +763,68 @@ static void cmd_sectest(void) {
                    "acpi_ctl rejects kernel destination buffer", &fails);
         sec_expect(sys_acpi_ctl(APP_CAP_SYSINFO, 999, 0, 0) == OLIVE_ERR_INVAL,
                    "acpi_ctl rejects unknown op", &fails);
+
+        /* 4b. Read-only CAP_SYSINFO must NOT allow mapping physical RAM */
+        i64 ro_sys = sys_cap_dup(APP_CAP_SYSINFO, RIGHT_READ);
+        if (sec_expect(ro_sys > 0, "cap_dup creates read-only SYSINFO", &fails)) {
+            i64 mmio = sys_mmio_create((u32)ro_sys, 0x200000ULL, 4096);
+            if (mmio > 0) {
+                u64 mva = 0;
+                i64 mrc = sys_mmio_map((u32)mmio, 0, &mva);
+                char leak[128]; usize lp = 0;
+                a_append(leak, &lp, sizeof(leak), "  [LEAK] RO SYSINFO mapped phys 0x200000 -> rc=");
+                lp += a_fmt_i64(leak + lp, sizeof(leak) - lp, mrc);
+                if (mrc == OLIVE_OK && mva != 0) {
+                    u64 word = *(volatile u64 *)mva;
+                    a_append(leak, &lp, sizeof(leak), " va=0x");
+                    lp += a_fmt_hex(leak + lp, sizeof(leak) - lp, mva, 16);
+                    a_append(leak, &lp, sizeof(leak), " qword=0x");
+                    lp += a_fmt_hex(leak + lp, sizeof(leak) - lp, word, 16);
+                    sys_vmo_unmap(mva, 4096);
+                }
+                term_println_c(leak, 5);
+                sys_cap_close((u32)mmio);
+            }
+            sec_expect(mmio == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects mapping physical RAM via mmio_create", &fails);
+            sec_expect(sys_mmio_create((u32)ro_sys, 0x0ULL, 4096) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects mmio_create at 0x0", &fails);
+            sec_expect(syscall4(SYS_POWEROFF, (u32)ro_sys, 0, 0, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects poweroff", &fails);
+            sec_expect(syscall4(SYS_REBOOT, (u32)ro_sys, 0, 0, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects reboot", &fails);
+            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_POWER_ACTION, OLIVE_ACPI_ACT_POWEROFF, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects acpi_ctl power action", &fails);
+            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_CLEAR_PM1_STS, 0, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects acpi_ctl clear_pm1_sts", &fails);
+            OliveFbMapInfo fb_dummy; a_memset(&fb_dummy, 0, sizeof(fb_dummy));
+            sec_expect(sys_fb_map((u32)ro_sys, &fb_dummy) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects fb_map", &fails);
+            sec_expect(sys_fb_set_gui((u32)ro_sys, false) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects fb_set_gui", &fails);
+            i64 ntf = sys_notify_create();
+            if (ntf > 0) {
+                sec_expect(sys_irq_bind((u32)ro_sys, 1, 0x40, (u32)ntf, 1) == OLIVE_ERR_ACCESS,
+                           "RO sysinfo rejects irq_bind", &fails);
+                sys_cap_close((u32)ntf);
+            }
+            u8 pkt_dummy[64]; a_memset(pkt_dummy, 0, sizeof(pkt_dummy));
+            sec_expect(sys_net_tx((u32)ro_sys, pkt_dummy, sizeof(pkt_dummy)) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects net_tx", &fails);
+            sec_expect(sys_net_rx((u32)ro_sys, pkt_dummy, sizeof(pkt_dummy), 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects net_rx", &fails);
+            OliveWifiCtl wctl; a_memset(&wctl, 0, sizeof(wctl));
+            sec_expect(sys_wifi_ctl((u32)ro_sys, &wctl) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects wifi_ctl", &fails);
+            u64 flip_dummy = 0;
+            sec_expect(sys_gpu_ctl((u32)ro_sys, OLIVE_GPU_OP_SET_BRIGHTNESS, 50, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects gpu_ctl set_brightness", &fails);
+            sec_expect(sys_gpu_ctl((u32)ro_sys, OLIVE_GPU_OP_MAP_FLIP_BUF, (u64)&flip_dummy, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects gpu_ctl map_flip_buf", &fails);
+            sec_expect(sys_audio_ctl((u32)ro_sys, OLIVE_AUDIO_OP_SET_MUTE, 1, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects audio_ctl set_mute", &fails);
+            sys_cap_close((u32)ro_sys);
+        }
     }
 
     /* 5. VMO UAF survival, hint_va clobber, W^X, arbitrary unmap, SMP TLB shootdown */
@@ -1236,7 +1298,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
     }
     else if (u_strcmp(c, "audio") == 0) print_diag(OLIVE_DIAG_AUDIO, "Audio (Intel HDA):");
     else if (u_strcmp(c, "chime") == 0) {
-        i64 rc = sys_audio_ctl(APP_CAP_SYSINFO, OLIVE_AUDIO_OP_PLAY_CHIME, 0, 0);
+        i64 rc = rpc_audio_ctl(OLIVE_AUDIO_OP_PLAY_CHIME, 0, 0);
         term_println_c(rc == OLIVE_OK ? "  playing Olive chime" : "  audio unavailable", rc == OLIVE_OK ? 1 : 4);
     }
     else if (u_strcmp(c, "lsblk") == 0) print_diag(OLIVE_DIAG_STORAGE, "Storage (UFS / NVMe / USB):");

@@ -14,6 +14,7 @@ void pmm_free_contiguous(u64 phys, usize frame_count);
 u64  pmm_total_bytes(void);
 u64  pmm_free_bytes(void);
 u64  pmm_max_phys(void);
+bool pmm_overlaps_ram(u64 phys, usize size);
 
 static inline void *phys_to_virt(u64 phys) {
     return (void *)(phys + HHDM_BASE);

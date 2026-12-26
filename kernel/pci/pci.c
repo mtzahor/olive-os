@@ -493,6 +493,21 @@ const PciDevice *pci_find_class(u8 class_code, u8 subclass, u8 prog_if) {
     return NULL;
 }
 
+bool pci_is_valid_mmio_bar(u64 phys, usize size) {
+    if (size == 0 || size > (~0ULL) - phys) return false;
+    u64 end = phys + size;
+    for (u32 i = 0; i < g_dev_count; i++) {
+        const PciDevice *d = &g_devs[i];
+        for (int b = 0; b < 6; b++) {
+            if (d->bar_is_io[b] || d->bar[b] == 0 || d->bar_size[b] == 0) continue;
+            if (d->bar_size[b] > (~0ULL) - d->bar[b]) continue;
+            u64 b_end = d->bar[b] + d->bar_size[b];
+            if (phys >= d->bar[b] && end <= b_end) return true;
+        }
+    }
+    return false;
+}
+
 static usize p_str(char *dst, usize pos, usize cap, const char *s) {
     while (*s && pos + 1 < cap) dst[pos++] = *s++;
     return pos;
