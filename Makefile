@@ -157,6 +157,7 @@ SHELL_OBJS := \
 	$(BUILD)/user/lib/posix_cmds.o \
 	$(BUILD)/user/lib/man_pages.o \
 	$(BUILD)/user/lib/vi_editor.o \
+	$(BUILD)/user/lib/occ.o \
 	$(BUILD)/user/shell.o
 
 RAMFS_OBJS := \
@@ -199,6 +200,7 @@ APPS_OBJS := \
 	$(BUILD)/user/lib/posix_cmds.o \
 	$(BUILD)/user/lib/man_pages.o \
 	$(BUILD)/user/lib/vi_editor.o \
+	$(BUILD)/user/lib/occ.o \
 	$(patsubst user/apps/%.c,$(BUILD)/user/apps/%.o,$(APPS_SRCS))
 
 NETD_SRCS := \
@@ -273,11 +275,11 @@ $(KERNEL_OUT): $(KERNEL_OBJS) kernel/linker.ld
 	@mkdir -p $(dir $@)
 	$(LD) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS)
 
-$(BUILD)/user/shell.o: user/shell.c user/olive.h user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h include/olive/ramfs.h include/olive/syscall.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/acpi.h include/olive/types.h
+$(BUILD)/user/shell.o: user/shell.c user/olive.h user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h include/olive/ramfs.h include/olive/syscall.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/acpi.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -c $< -o $@
 
-$(BUILD)/user/lib/%.o: user/lib/%.c user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/olive.h include/olive/ramfs.h include/olive/acpi.h include/olive/syscall.h include/olive/types.h
+$(BUILD)/user/lib/%.o: user/lib/%.c user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h user/olive.h include/olive/ramfs.h include/olive/acpi.h include/olive/syscall.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
@@ -285,7 +287,7 @@ $(BUILD)/user/gui/%.o: user/gui/%.c user/gui/gui.h user/gui/themes_data.h user/g
 	@mkdir -p $(dir $@)
 	$(CC) $(GUI_CFLAGS) -c $< -o $@
 
-$(BUILD)/user/apps/%.o: user/apps/%.c user/apps/app_sdk.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h include/olive/ramfs.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/types.h
+$(BUILD)/user/apps/%.o: user/apps/%.c user/apps/app_sdk.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h include/olive/ramfs.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(APPS_CFLAGS) -c $< -o $@
 

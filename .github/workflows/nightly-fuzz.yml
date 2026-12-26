@@ -32,6 +32,7 @@ jobs:
           - aml
           - posix_sh
           - vi_man
+          - occ
     steps:
       - name: Checkout
         uses: actions/checkout@v4

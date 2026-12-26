@@ -999,6 +999,74 @@ static i64 term_sh_diag(void *ctx, u32 kind, char *buf, usize cap) {
 static u64  term_sh_time(void *ctx) { (void)ctx; return sys_get_time_ns(); }
 static void term_sh_sleep(void *ctx, u64 ms) { (void)ctx; sys_sleep_ms(ms); }
 static u32  term_sh_pid(void *ctx) { (void)ctx; return g_shm ? g_shm->app_pid : 0; }
+static i32 term_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_len,
+                         PshBuf *out, PshBuf *err) {
+    (void)ctx;
+    u32 parent_ch = 0, child_ch = 0;
+    if (sys_chan_create(&parent_ch, &child_ch) != OLIVE_OK) {
+        psh_buf_puts(err, "exec: chan_create failed\n");
+        return 1;
+    }
+    u32 proc_cap = 0;
+    char pname[28]; psh_copy_lim(pname, name ? name : "a.out", sizeof(pname));
+    i64 pid = sys_proc_create(pname, &proc_cap);
+    if (pid <= 1 || proc_cap == 0) {
+        sys_cap_close(parent_ch); sys_cap_close(child_ch);
+        psh_buf_puts(err, "exec: proc_create failed\n");
+        return 1;
+    }
+    u64 entry = 0;
+    if (sys_proc_load_elf(proc_cap, elf, elf_len, &entry) != OLIVE_OK) {
+        sys_cap_close(proc_cap); sys_cap_close(parent_ch); sys_cap_close(child_ch);
+        psh_buf_puts(err, "exec: ELF load failed (W^X or invalid binary)\n");
+        return 1;
+    }
+    sys_proc_grant_cap(proc_cap, child_ch, 1, RIGHT_SEND);
+    sys_cap_close(child_ch);
+
+    u32 thr_cap = 0;
+    if (sys_proc_start(proc_cap, entry, 0, &thr_cap) != OLIVE_OK) {
+        sys_cap_close(proc_cap); sys_cap_close(parent_ch);
+        psh_buf_puts(err, "exec: proc_start failed\n");
+        return 1;
+    }
+
+    u64 t0 = sys_get_time_ns();
+    for (;;) {
+        OliveMsg m;
+        i64 rc = sys_chan_try_recv(parent_ch, &m);
+        if (rc == OLIVE_OK) {
+            if (m.tag == 1 && m.data_len > 0) {
+                usize dl = m.data_len <= OLIVE_MSG_MAX_DATA ? m.data_len : OLIVE_MSG_MAX_DATA;
+                psh_buf_putn(out, (const char *)m.data, dl);
+            }
+            continue;
+        }
+        if (rc == OLIVE_ERR_CLOSED) break;
+        if (sys_get_time_ns() - t0 > 5000000000ULL) {
+            sys_proc_kill(proc_cap, -15);
+            psh_buf_puts(err, "[TIMEOUT] process killed after 5s\n");
+            break;
+        }
+        sys_sleep_ms(2);
+    }
+
+    i64 exit_code = sys_thread_join(thr_cap);
+    OliveProcStatus pst; a_memset(&pst, 0, sizeof(pst));
+    i64 src = sys_proc_status(proc_cap, &pst);
+    sys_cap_close(thr_cap);
+    sys_cap_close(proc_cap);
+    sys_cap_close(parent_ch);
+
+    if (src == OLIVE_OK && pst.crashed) {
+        psh_buf_puts(err, "[FAULT] "); psh_buf_puts(err, pname);
+        psh_buf_puts(err, " crashed (vec="); psh_buf_put_u64(err, pst.fault_vec);
+        psh_buf_puts(err, ")\n");
+        return (i32)(128 + pst.fault_vec);
+    }
+    return (i32)exit_code;
+}
+
 static i32 term_launch_vi(void *ctx, const char *path, bool readonly) {
     (void)ctx;
     vi_init(&g_vi, &g_sh, readonly);
@@ -1031,6 +1099,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
             term_println_c("POSIX Builtins:  : true false echo printf cd pwd export unset env set shift alias unalias read", 3);
             term_println_c("                 test [ expr eval . source sh type which command history clear sleep time exit", 3);
             term_println_c("Editor & Docs:   vi view ex  man [sec] <topic>  apropos <kw>  whatis <topic>", 1);
+            term_println_c("Compiler:        cc/occ <file.c> [-o <out>] | -run <file.c> | -S <file.c>", 1);
             term_println_c("Files & Dirs:    ls mkdir rmdir touch cp mv rm cat stat chmod basename dirname realpath", 0);
             term_println_c("                 find tree du df cmp diff cksum   (unified / RAMFS + /mnt/volN RO FAT32)", 0);
             term_println_c("Text & Streams:  head tail wc grep egrep fgrep sed cut tr sort uniq tee nl rev tac fold", 0);
@@ -1039,7 +1108,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
             term_println_c("Syntax:          |  >  >>  <  <<<  2>  2>&1  ;  &&  ||  '...'  \"...\"  $VAR  ${VAR:-d}", 1);
             term_println_c("                 $((expr))  $(cmd)  `cmd`  * ? [...]  if/elif/else/fi  for/while/until  case", 1);
         } else {
-            term_println_c("Core:     help [posix]  man <topic>  apropos  whatis  vi [file]  view  uname  ps  caps", 0);
+            term_println_c("Core:     help [posix]  man <topic>  vi [file]  cc <file.c>  uname  ps  caps", 0);
             term_println_c("POSIX:    sh  ls  cd  pwd  mkdir  cp  mv  rm  cat  grep  sed  awk  sort  wc  find  base64", 1);
             term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  audio  volume  beep  chime  acpi", 0);
             term_println_c("Storage:  lsblk  diskls [vol] [path]  diskcat <vol> <path>  (/mnt/vol0 in POSIX)", 0);
@@ -1194,6 +1263,7 @@ static void term_init(void) {
     ops.get_pid = term_sh_pid;
     ops.power_action = term_sh_power;
     ops.launch_vi = term_launch_vi;
+    ops.exec_elf = term_exec_elf;
     ops.native_hook = term_native_hook;
     psh_init(&g_sh, &ops);
 

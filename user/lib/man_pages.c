@@ -6,6 +6,26 @@
 static const ManPage g_man_pages[] = {
     /* ---------- Section 1: Editors & Documentation ---------- */
     {
+        "cc", "occ", 1,
+        "minimalist native x86_64 ELF64 C compiler",
+        "cc <file.c> [-o <out>]\ncc -run <file.c>\ncc -S <file.c>",
+        "Compiles freestanding C source directly into a W^X-compliant x86_64\n"
+        "ELF64 executable stored in RAMFS (or runs it immediately with -run).\n"
+        "Supports integers, pointers, 1D arrays, globals, typedef, enum, #define,\n"
+        "#include \"file.h\", recursion, if/else, while, do-while, for, break,\n"
+        "continue, return, and built-in runtime (printf, puts, putchar,\n"
+        "print_int, print_hex, strlen, strcmp, exit, time_ns, sleep_ms, syscall3).\n"
+        "Compiled binaries run in isolated Ring 3 processes with stdout piped\n"
+        "into POSIX commands.",
+        "-o path  Write ELF64 binary to path (default a.out)\n"
+        "-run     Compile and execute immediately in an isolated Ring 3 process\n"
+        "-S       Print ELF64 section sizes without writing or executing",
+        "cc /home/hello.c -o /tmp/hello && /tmp/hello\n"
+        "/tmp/hello | grep fib\n"
+        "cc -run /home/hello.c",
+        "vi(1), sh(1), man(1)"
+    },
+    {
         "vi", "view ex", 1,
         "modal screen-oriented text editor",
         "vi [-R] [-c cmd]... [file]\nview [file]\nex [-c cmd]... [file]",

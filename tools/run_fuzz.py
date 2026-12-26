@@ -58,12 +58,17 @@ TARGETS = {
     },
     "posix_sh": {
         "harness": "tests/fuzz/fuzz_posix_sh.c",
-        "sources": ["user/lib/posix_sh.c", "user/lib/posix_cmds.c", "user/lib/man_pages.c", "user/lib/vi_editor.c"],
+        "sources": ["user/lib/posix_sh.c", "user/lib/posix_cmds.c", "user/lib/man_pages.c", "user/lib/vi_editor.c", "user/lib/occ.c"],
         "includes": ["include", "user/lib", "tests/fuzz/mocks"],
     },
     "vi_man": {
         "harness": "tests/fuzz/fuzz_vi_man.c",
-        "sources": ["user/lib/posix_sh.c", "user/lib/posix_cmds.c", "user/lib/man_pages.c", "user/lib/vi_editor.c"],
+        "sources": ["user/lib/posix_sh.c", "user/lib/posix_cmds.c", "user/lib/man_pages.c", "user/lib/vi_editor.c", "user/lib/occ.c"],
+        "includes": ["include", "user/lib", "tests/fuzz/mocks"],
+    },
+    "occ": {
+        "harness": "tests/fuzz/fuzz_occ.c",
+        "sources": ["user/lib/occ.c", "user/lib/posix_sh.c", "user/lib/posix_cmds.c", "user/lib/man_pages.c", "user/lib/vi_editor.c"],
         "includes": ["include", "user/lib", "tests/fuzz/mocks"],
     },
 }
@@ -222,6 +227,18 @@ def ensure_seeds(name: str) -> Path:
         )
         (sdir / "keys.bin").write_bytes(
             b"\x00ihello world\x080dw:%s/world/olive/g\n:u\n"
+        )
+    elif name == "occ":
+        (sdir / "fib.c").write_bytes(
+            b"#define N 10\n"
+            b"int fib(int n){if(n<=1)return n;return fib(n-1)+fib(n-2);}\n"
+            b"int g = 42;\n"
+            b"int main(void){\n"
+            b"  int a[4]; int *p = a;\n"
+            b"  for(int i=0;i<4;i++) p[i] = i * 2;\n"
+            b"  printf(\"fib=%d g=%d\\n\", fib(N), g + a[3]);\n"
+            b"  return 0;\n"
+            b"}\n"
         )
     return sdir
 

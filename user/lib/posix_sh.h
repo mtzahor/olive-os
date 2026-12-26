@@ -138,6 +138,10 @@ typedef struct {
     /* Optional interactive editor callback (vi / view / ex) */
     i32 (*launch_vi)(void *ctx, const char *path, bool readonly);
 
+    /* Optional isolated Ring 3 ELF64 executor (for occ/cc binaries) */
+    i32 (*exec_elf)(void *ctx, const char *name, const u8 *elf, usize elf_len,
+                    PshBuf *out, PshBuf *err);
+
     /* Optional Olive OS native command hook (returns >=0 exit code if handled, -1 if not) */
     i32 (*native_hook)(void *ctx, const char *raw_cmd, int argc, char **argv,
                        const PshBuf *stdin_buf, PshBuf *stdout_buf, PshBuf *stderr_buf);

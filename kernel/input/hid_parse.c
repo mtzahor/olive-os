@@ -157,19 +157,21 @@ bool hid_parse_descriptor_ex(const u8 *desc, usize len, HidPointerLayout *primar
                 cand->report_id = gs.report_id;
             }
 
+            u32 count = gs.report_count > 256U ? 256U : gs.report_count;
+            u32 size_bits = gs.report_size > 256U ? 256U : gs.report_size;
             if (!is_const && cand && gs.report_size > 0 && gs.report_size <= 32) {
                 bool is_signed = (gs.log_min < 0);
                 /* Button range (Usage Page 0x09) */
                 if (gs.usage_page == 0x09) {
-                    if (seen_digitizer_page && gs.report_count == 1 && !cand->click_btn.present) {
+                    if (seen_digitizer_page && count == 1 && !cand->click_btn.present) {
                         cand->click_btn = (HidField){ true, false, *bpos, (u8)gs.report_size, gs.log_min, gs.log_max };
                     } else if (!cand->buttons.present) {
-                        u32 bsz = gs.report_size * gs.report_count;
+                        u32 bsz = gs.report_size * count;
                         if (bsz > 8) bsz = 8;
                         cand->buttons = (HidField){ true, false, *bpos, (u8)bsz, gs.log_min, gs.log_max };
                     }
                 } else {
-                    for (u32 idx = 0; idx < gs.report_count; idx++) {
+                    for (u32 idx = 0; idx < count; idx++) {
                         u32 u = 0;
                         if (local_cnt > 0) {
                             u = local_usages[idx < local_cnt ? idx : (local_cnt - 1)];
@@ -200,7 +202,9 @@ bool hid_parse_descriptor_ex(const u8 *desc, usize len, HidPointerLayout *primar
                     }
                 }
             }
-            *bpos = (u16)(*bpos + gs.report_size * gs.report_count);
+            u32 in_inc = size_bits * count;
+            if ((u32)(*bpos) + in_inc > 0xFFFFU) *bpos = 0xFFFFU;
+            else *bpos = (u16)(*bpos + in_inc);
             local_cnt = 0;
             has_urange = false;
             break;
@@ -208,16 +212,20 @@ bool hid_parse_descriptor_ex(const u8 *desc, usize len, HidPointerLayout *primar
 
         case 0xB0: { /* Feature */
             u16 *fpos = get_bit_off(feat_bits, &feat_cnt, gs.report_id);
+            u32 fcount = gs.report_count > 256U ? 256U : gs.report_count;
+            u32 fsize_bits = gs.report_size > 256U ? 256U : gs.report_size;
+            u32 feat_inc = fsize_bits * fcount;
             if (gs.usage_page == 0x0D) {
                 for (u32 idx = 0; idx < local_cnt; idx++) {
                     if (local_usages[idx] == 0x52) { /* Input Mode */
                         input_mode_rid = gs.report_id;
-                        u32 total_bytes = ((u32)(*fpos) + gs.report_size * gs.report_count + 7) / 8;
-                        input_mode_len = (u8)(total_bytes > 0 ? total_bytes : 1);
+                        u32 total_bytes = ((u32)(*fpos) + feat_inc + 7) / 8;
+                        input_mode_len = (u8)(total_bytes > 0 ? (total_bytes > 255U ? 255U : total_bytes) : 1);
                     }
                 }
             }
-            *fpos = (u16)(*fpos + gs.report_size * gs.report_count);
+            if ((u32)(*fpos) + feat_inc > 0xFFFFU) *fpos = 0xFFFFU;
+            else *fpos = (u16)(*fpos + feat_inc);
             local_cnt = 0;
             has_urange = false;
             break;

@@ -98,6 +98,11 @@ REQUIRED_MARKERS = [
     "Custom roff page",
     "hello vi-editor",
     "Read-only file system",
+    "CC(1)",
+    "Hello from Olive C compiler!",
+    "sum(1..10)=55 fib(10)=55",
+    "SUM(1..10)=55 FIB(10)=55",
+    "arr=50",
     "Shutting down...",
 ]
 
@@ -183,6 +188,13 @@ def main() -> int:
         "cat /tmp/vitest.txt",
         "rm -f /tmp/vitest.txt",
         "vi -c \"wq\" /mnt/vol0/README.TXT",
+        "man cc | head -n 6",
+        "cc /home/hello.c -o /tmp/hello",
+        "/tmp/hello",
+        "/tmp/hello | grep fib | tr a-z A-Z",
+        "printf 'int main(){int a[4];int *p=a;int i=0;while(i<4){p[i]=(i+1)*10;i++;}printf(\"arr=%%d\\\\n\",a[0]+a[3]);return 0;}\\n' > /tmp/arr.c",
+        "cc -run /tmp/arr.c",
+        "rm -f /tmp/hello /tmp/arr.c",
         "shutdown",
     ]
     cmd_idx = 0

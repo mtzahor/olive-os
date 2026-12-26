@@ -320,6 +320,66 @@ static void serial_vi_render(const ViEditor *ed) {
     u_print("\x1b["); u_print_u64((u64)sr); u_print(";"); u_print_u64((u64)sc); u_print("H");
 }
 
+static i32 shell_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_len,
+                          PshBuf *out, PshBuf *err) {
+    (void)ctx;
+    u32 parent_ch = 0, child_ch = 0;
+    if (sys_chan_create(&parent_ch, &child_ch) != OLIVE_OK) return 1;
+    u32 proc_cap = 0;
+    char pname[28]; psh_copy_lim(pname, name ? name : "a.out", sizeof(pname));
+    i64 pid = sys_proc_create(pname, &proc_cap);
+    if (pid <= 1 || proc_cap == 0) {
+        sys_cap_close(parent_ch); sys_cap_close(child_ch);
+        psh_buf_puts(err, "exec: proc_create failed\n");
+        return 1;
+    }
+    u64 entry = 0;
+    if (sys_proc_load_elf(proc_cap, elf, elf_len, &entry) != OLIVE_OK) {
+        sys_cap_close(proc_cap); sys_cap_close(parent_ch); sys_cap_close(child_ch);
+        psh_buf_puts(err, "exec: ELF load failed\n");
+        return 1;
+    }
+    sys_proc_grant_cap(proc_cap, child_ch, 1, RIGHT_SEND);
+    sys_cap_close(child_ch);
+    u32 thr_cap = 0;
+    if (sys_proc_start(proc_cap, entry, 0, &thr_cap) != OLIVE_OK) {
+        sys_cap_close(proc_cap); sys_cap_close(parent_ch);
+        return 1;
+    }
+    u64 t0 = sys_get_time_ns();
+    for (;;) {
+        OliveMsg m;
+        i64 rc = sys_chan_try_recv(parent_ch, &m);
+        if (rc == OLIVE_OK) {
+            if (m.tag == 1 && m.data_len > 0) {
+                usize dl = m.data_len <= OLIVE_MSG_MAX_DATA ? m.data_len : OLIVE_MSG_MAX_DATA;
+                psh_buf_putn(out, (const char *)m.data, dl);
+            }
+            continue;
+        }
+        if (rc == OLIVE_ERR_CLOSED) break;
+        if (sys_get_time_ns() - t0 > 5000000000ULL) {
+            sys_proc_kill(proc_cap, -15);
+            psh_buf_puts(err, "[TIMEOUT] process killed after 5s\n");
+            break;
+        }
+        sys_sleep_ms(2);
+    }
+    i64 exit_code = sys_thread_join(thr_cap);
+    OliveProcStatus pst; sh_zero(&pst, sizeof(pst));
+    i64 src = sys_proc_status(proc_cap, &pst);
+    sys_cap_close(thr_cap);
+    sys_cap_close(proc_cap);
+    sys_cap_close(parent_ch);
+    if (src == OLIVE_OK && pst.crashed) {
+        psh_buf_puts(err, "[FAULT] crashed (vec=");
+        psh_buf_put_u64(err, pst.fault_vec);
+        psh_buf_puts(err, ")\n");
+        return (i32)(128 + pst.fault_vec);
+    }
+    return (i32)exit_code;
+}
+
 static i32 shell_launch_vi(void *ctx, const char *path, bool readonly) {
     (void)ctx;
     vi_init(&g_vi, &g_sh, readonly);
@@ -376,7 +436,7 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
 
     if (u_strcmp(c, "help") == 0) {
         sout("  Olive: help sysinfo mem cpus lspci usb acpi caps ps klog write ipcbench fputest reboot shutdown\n");
-        sout("  Docs:  man [sec] <topic>  apropos <kw>  whatis <topic>  vi/view/ex [file]\n");
+        sout("  Docs:  man [sec] <topic>  apropos <kw>  whatis <topic>  vi/view/ex [file]  cc/occ <file.c>\n");
         sout("  POSIX: sh ls cd pwd mkdir rmdir touch cp mv rm cat grep sed awk cut tr sort uniq wc head tail\n");
         sout("         find tree df du stat chmod echo printf test [ expr env export alias unalias history base64\n");
     } else if (u_strcmp(c, "acpi") == 0) {
@@ -450,6 +510,7 @@ int main(void) {
     ops.get_pid = sh_pid;
     ops.power_action = sh_power;
     ops.launch_vi = shell_launch_vi;
+    ops.exec_elf = shell_exec_elf;
     ops.native_hook = shell_native_hook;
     psh_init(&g_sh, &ops);
 

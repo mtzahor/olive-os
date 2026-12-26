@@ -36,6 +36,7 @@ ANALYZER_TARGETS = [
     ("user/lib/posix_cmds.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/man_pages.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/vi_editor.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/lib/occ.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
 ]
 
 PT_LOAD = 1

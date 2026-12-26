@@ -1,6 +1,7 @@
 #include "posix_sh.h"
 #include "man_pages.h"
 #include "vi_editor.h"
+#include "occ.h"
 
 /* Freestanding pure-integer POSIX builtins & core utilities.
  * Zero libc, zero malloc, zero float/SSE, zero unsafe C APIs. */
@@ -1883,7 +1884,7 @@ bool psh_is_builtin_or_util(const char *name) {
         "strings", "seq", "yes", "xargs", "awk", "base64",
         "uname", "hostname", "whoami", "id", "nproc", "free", "uptime", "date",
         "dmesg", "reboot", "poweroff", "shutdown",
-        "man", "apropos", "whatis", "vi", "view", "ex",
+        "man", "apropos", "whatis", "vi", "view", "ex", "cc", "occ",
         NULL
     };
     for (int i = 0; k_cmds[i]; i++) {
@@ -2171,6 +2172,27 @@ i32 psh_dispatch_cmd(PosixShell *sh, const char *raw_cmd, int argc, char **argv,
             return vi_cmd_batch(sh, argc, argv, out, err);
         }
         return sh->ops.launch_vi(sh->ops.ctx, file, ro);
+    }
+
+    if (psh_strcmp(c, "cc") == 0 || psh_strcmp(c, "occ") == 0) {
+        return occ_cmd_cc(sh, argc, argv, out, err);
+    }
+
+    /* Direct execution of compiled ELF64 binaries stored in VFS (e.g. /tmp/hello or ./a.out) */
+    if (sh->ops.exec_elf) {
+        char abs_p[PSH_MAX_PATH];
+        psh_resolve_path(sh, c, abs_p, sizeof(abs_p));
+        PshVfsEntry st;
+        if (psh_vfs_stat(sh, abs_p, &st) && !st.is_dir && st.size >= 64) {
+            i64 got = psh_vfs_read(sh, abs_p, sh->cmd_tmp_c.data, PSH_IO_CAP);
+            if (got >= 64 &&
+                (u8)sh->cmd_tmp_c.data[0] == 0x7F &&
+                sh->cmd_tmp_c.data[1] == 'E' &&
+                sh->cmd_tmp_c.data[2] == 'L' &&
+                sh->cmd_tmp_c.data[3] == 'F') {
+                return sh->ops.exec_elf(sh->ops.ctx, c, (const u8 *)sh->cmd_tmp_c.data, (usize)got, out, err);
+            }
+        }
     }
 
     psh_buf_puts(err, c);

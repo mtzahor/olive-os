@@ -320,6 +320,19 @@ int main(void) {
                    "  sum=$((sum + n))\n"
                    "done\n"
                    "echo \"demo-script sum=$sum\"\n", 0755);
+    seed_file_mode("home/hello.c",
+                   "#include <stdio.h>\n\n"
+                   "int fib(int n) {\n"
+                   "    if (n <= 1) return n;\n"
+                   "    return fib(n - 1) + fib(n - 2);\n"
+                   "}\n\n"
+                   "int main(void) {\n"
+                   "    int sum = 0;\n"
+                   "    for (int i = 1; i <= 10; i++) sum += i;\n"
+                   "    printf(\"Hello from Olive C compiler!\\n\");\n"
+                   "    printf(\"sum(1..10)=%d fib(10)=%d\\n\", sum, fib(10));\n"
+                   "    return 0;\n"
+                   "}\n", 0644);
 
     u_print("[RAMFS] Isolated Ring 3 RAMFS server online (write-only console + channel)\n");
 

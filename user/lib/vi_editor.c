@@ -305,15 +305,16 @@ bool vi_cell_selected(const ViEditor *ed, i32 row, i32 col) {
 
 /* ==================== Line & Char Edit Helpers ==================== */
 
-static void vi_ins_char_at(ViEditor *ed, i32 row, i32 col, char ch) {
+static bool vi_ins_char_at(ViEditor *ed, i32 row, i32 col, char ch) {
     char *s = ed->lines[row];
     i32 len = (i32)psh_strlen(s);
-    if (len + 1 >= VI_MAX_LINE_LEN) return;
+    if (len + 1 >= VI_MAX_LINE_LEN) return false;
     if (col < 0) col = 0;
     if (col > len) col = len;
     for (i32 i = len; i >= col; i--) s[i + 1] = s[i];
     s[col] = ch;
     ed->dirty = true;
+    return true;
 }
 
 static void vi_del_char_at(ViEditor *ed, i32 row, i32 col) {
@@ -700,6 +701,7 @@ bool vi_exec_ex(ViEditor *ed, const char *raw) {
         if (!vi_check_writable(ed)) return false;
         if (r0 < 0) { r0 = r1 = ed->cur_row; }
         i32 hits = vi_subst_range(ed, r0, r1, arg);
+        vi_clamp_cursor(ed);
         vi_set_status_fmt(ed, "Substituted ", hits, hits == 1 ? " match" : " matches", false);
         return true;
     }
@@ -712,23 +714,29 @@ bool vi_exec_ex(ViEditor *ed, const char *raw) {
             ed->cur_row = 0;
         } else {
             i32 at = (r0 >= 0 ? r0 : ed->cur_row) + 1;
+            if (at < 0) at = 0;
+            if (at > ed->line_count) at = ed->line_count;
             if (vi_insert_line_raw(ed, at, arg)) {
                 vi_undo_push(ed, VI_UNDO_INSERT_LINE, at, arg);
                 ed->cur_row = at;
             }
         }
         ed->dirty = true;
+        vi_clamp_cursor(ed);
         return true;
     }
     if (psh_strcmp(verb, "i") == 0) {
         if (!vi_check_writable(ed)) return false;
         vi_undo_new_group(ed);
         i32 at = (r0 >= 0 ? r0 : ed->cur_row);
+        if (at < 0) at = 0;
+        if (at > ed->line_count) at = ed->line_count;
         if (vi_insert_line_raw(ed, at, arg)) {
             vi_undo_push(ed, VI_UNDO_INSERT_LINE, at, arg);
             ed->cur_row = at;
             ed->dirty = true;
         }
+        vi_clamp_cursor(ed);
         return true;
     }
     if (psh_strcmp(verb, "r") == 0 && arg[0]) {
@@ -832,7 +840,7 @@ static void handle_insert_key(ViEditor *ed, u32 key) {
     }
     if (key == '\t') {
         for (i32 i = 0; i < ed->tabstop; i++) {
-            vi_ins_char_at(ed, ed->cur_row, ed->cur_col++, ' ');
+            if (vi_ins_char_at(ed, ed->cur_row, ed->cur_col, ' ')) ed->cur_col++;
         }
         return;
     }
@@ -841,7 +849,7 @@ static void handle_insert_key(ViEditor *ed, u32 key) {
             ed->lines[ed->cur_row][ed->cur_col++] = (char)key;
             ed->dirty = true;
         } else {
-            vi_ins_char_at(ed, ed->cur_row, ed->cur_col++, (char)key);
+            if (vi_ins_char_at(ed, ed->cur_row, ed->cur_col, (char)key)) ed->cur_col++;
         }
     }
 }
@@ -902,11 +910,13 @@ void vi_handle_key(ViEditor *ed, u32 key, u32 mods) {
     if (!ed) return;
     if (ed->mode == VI_MODE_INSERT || ed->mode == VI_MODE_REPLACE) {
         handle_insert_key(ed, key);
+        vi_clamp_cursor(ed);
         vi_ensure_visible(ed, ed->view_rows);
         return;
     }
     if (ed->mode == VI_MODE_COMMAND || ed->mode == VI_MODE_SEARCH) {
         handle_cmd_key(ed, key);
+        vi_clamp_cursor(ed);
         vi_ensure_visible(ed, ed->view_rows);
         return;
     }
@@ -1018,8 +1028,8 @@ void vi_handle_key(ViEditor *ed, u32 key, u32 mods) {
             for (i32 k = ed->cur_col; k < e; k++) vi_del_char_at(ed, ed->cur_row, ed->cur_col);
             ed->mode = VI_MODE_INSERT; return;
         }
-        if (op == '>' && key == '>') { vi_undo_new_group(ed); for (i32 k = 0; k < cnt && ed->cur_row + k < ed->line_count; k++) vi_shift_line(ed, ed->cur_row + k, true); return; }
-        if (op == '<' && key == '<') { vi_undo_new_group(ed); for (i32 k = 0; k < cnt && ed->cur_row + k < ed->line_count; k++) vi_shift_line(ed, ed->cur_row + k, false); return; }
+        if (op == '>' && key == '>') { vi_undo_new_group(ed); for (i32 k = 0; k < cnt && ed->cur_row + k < ed->line_count; k++) vi_shift_line(ed, ed->cur_row + k, true); vi_clamp_cursor(ed); return; }
+        if (op == '<' && key == '<') { vi_undo_new_group(ed); for (i32 k = 0; k < cnt && ed->cur_row + k < ed->line_count; k++) vi_shift_line(ed, ed->cur_row + k, false); vi_clamp_cursor(ed); return; }
         return;
     }
 
