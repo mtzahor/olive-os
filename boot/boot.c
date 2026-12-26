@@ -18,6 +18,138 @@ void *memcpy(void *dst, const void *src, usize n) {
 
 static EFI_SYSTEM_TABLE *g_st = NULL;
 static EFI_BOOT_SERVICES *g_bs = NULL;
+static u8 g_early_mmap[65536];
+
+static void puts16(const CHAR16 *s);
+static void put_hex64(u64 val);
+static void put_dec(u64 val);
+
+static bool ranges_overlap(u64 a, u64 a_sz, u64 b, u64 b_sz) {
+    if (a_sz == 0 || b_sz == 0) return false;
+    u64 a_end = (a_sz > (~0ULL) - a) ? (~0ULL) : (a + a_sz);
+    u64 b_end = (b_sz > (~0ULL) - b) ? (~0ULL) : (b + b_sz);
+    return a < b_end && b < a_end;
+}
+
+static bool is_ram_efi_type(u32 efi_type) {
+    return efi_type == EfiConventionalMemory ||
+           efi_type == EfiBootServicesData ||
+           efi_type == EfiLoaderData ||
+           efi_type == EfiPersistentMemory;
+}
+
+/* Probe fixed RAM marker slots BEFORE any file reads or page allocations.
+ * Step 1: read-only check + reserve eligible slots as EfiLoaderData; NO disk writes. */
+static void probe_warm_reset_markers(const EFI_LOADED_IMAGE_PROTOCOL *loaded, OliveRamProbeInfo *out) {
+    memset(out, 0, sizeof(*out));
+    out->slot_count = OLIVE_BOOTLOG_SLOT_COUNT;
+
+    UINTN mmap_sz = sizeof(g_early_mmap);
+    UINTN map_key = 0;
+    UINTN desc_sz = 0;
+    u32 desc_ver = 0;
+    EFI_STATUS st = g_bs->GetMemoryMap(&mmap_sz, (EFI_MEMORY_DESCRIPTOR *)g_early_mmap,
+                                       &map_key, &desc_sz, &desc_ver);
+    if (EFI_ERROR(st) || desc_sz == 0) {
+        puts16(u"[OLIVE BOOT] RAM probe: GetMemoryMap failed (");
+        put_hex64(st);
+        puts16(u")\r\n");
+        return;
+    }
+
+    u64 img_base = (u64)loaded->ImageBase;
+    u64 img_size = loaded->ImageSize;
+    u64 best_seq = 0;
+    u64 best_boot_id = 0;
+
+    /* Phase A: read-only inspection (zero UEFI allocations) */
+    for (u32 i = 0; i < OLIVE_BOOTLOG_SLOT_COUNT; i++) {
+        OliveRamProbeSlot *slot = &out->slots[i];
+        u64 phys = olive_bootlog_slot_addr(i);
+        u32 size = olive_bootlog_slot_size(i);
+        slot->phys_addr = phys;
+        slot->size_bytes = size;
+        slot->efi_mem_type = 0xFFFFFFFFU;
+        slot->status = OLIVE_PROBE_UNAVAIL;
+
+        if (ranges_overlap(phys, size, img_base, img_size)) continue;
+        if ((u64)size > (~0ULL) - phys) continue;
+        u64 end = phys + size;
+
+        for (UINTN off = 0; off + desc_sz <= mmap_sz; off += desc_sz) {
+            const EFI_MEMORY_DESCRIPTOR *d = (const EFI_MEMORY_DESCRIPTOR *)(g_early_mmap + off);
+            if (d->NumberOfPages > (~0ULL) / PAGE_SIZE) continue;
+            u64 d_len = d->NumberOfPages * PAGE_SIZE;
+            if (d_len > (~0ULL) - d->PhysicalStart) continue;
+            u64 d_end = d->PhysicalStart + d_len;
+            if (d->PhysicalStart <= phys && end <= d_end) {
+                slot->efi_mem_type = d->Type;
+                break;
+            }
+        }
+
+        if (!is_ram_efi_type(slot->efi_mem_type)) continue;
+
+        slot->observed_qword0 = *(const volatile u64 *)phys;
+        OliveBootLogHeader hdr;
+        memcpy(&hdr, (const void *)phys, sizeof(hdr));
+        if (hdr.magic == OLIVE_BOOTLOG_MAGIC) {
+            u32 max_cap = size - (u32)sizeof(hdr);
+            bool ok = (hdr.rev == OLIVE_BOOTLOG_FMT_REV) &&
+                      (hdr.phys_addr == phys) &&
+                      (olive_bootlog_hdr_crc(&hdr) == hdr.hdr_crc32) &&
+                      (hdr.data_cap <= max_cap) &&
+                      (hdr.data_len <= hdr.data_cap) &&
+                      (olive_crc32((const u8 *)phys + sizeof(hdr), hdr.data_len) == hdr.data_crc32);
+            if (ok) {
+                slot->status = OLIVE_PROBE_SURVIVED;
+                slot->prev_boot_id = hdr.boot_id;
+                slot->prev_seq = hdr.seq;
+                slot->prev_flags = hdr.flags;
+                slot->prev_data_len = hdr.data_len;
+                out->survived_count++;
+                if (hdr.seq >= best_seq) {
+                    best_seq = hdr.seq;
+                    best_boot_id = hdr.boot_id;
+                }
+            } else {
+                slot->status = OLIVE_PROBE_CORRUPT;
+            }
+        } else {
+            slot->status = OLIVE_PROBE_ABSENT;
+        }
+    }
+
+    /* Phase B: reserve eligible conventional RAM slots as EfiLoaderData */
+    for (u32 i = 0; i < OLIVE_BOOTLOG_SLOT_COUNT; i++) {
+        OliveRamProbeSlot *slot = &out->slots[i];
+        if (slot->efi_mem_type != EfiConventionalMemory) continue;
+        if (ranges_overlap(slot->phys_addr, slot->size_bytes, img_base, img_size)) continue;
+        EFI_PHYSICAL_ADDRESS addr = slot->phys_addr;
+        EFI_STATUS ast = g_bs->AllocatePages(AllocateAddress, EfiLoaderData,
+                                             slot->size_bytes / PAGE_SIZE, &addr);
+        if (!EFI_ERROR(ast) && addr == slot->phys_addr) {
+            slot->reserved_ok = 1U;
+            out->eligible_count++;
+        }
+    }
+
+    if (out->survived_count > 0) {
+        puts16(u"[OLIVE BOOT] RAM probe: SURVIVED (");
+        put_dec(out->survived_count);
+        puts16(u"/");
+        put_dec(out->eligible_count);
+        puts16(u" slots) prev_seq=");
+        put_dec(best_seq);
+        puts16(u" prev_boot_id=");
+        put_hex64(best_boot_id);
+        puts16(u"\r\n");
+    } else {
+        puts16(u"[OLIVE BOOT] RAM probe: COLD/ABSENT (0/");
+        put_dec(out->eligible_count);
+        puts16(u" slots)\r\n");
+    }
+}
 
 static void puts16(const CHAR16 *s) {
     if (g_st && g_st->ConOut && g_st->ConOut->OutputString) {
@@ -445,11 +577,15 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
     }
     puts16(u"Olive Microkernel UEFI Bootloader\r\n");
 
-    /* Locate loaded image + root FAT32 volume */
+    /* Locate loaded image BEFORE any file reads or allocations so we can probe RAM markers cleanly */
     EFI_GUID li_guid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
     EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL;
     EFI_STATUS st = g_bs->HandleProtocol(image_handle, &li_guid, (void **)&loaded);
     if (EFI_ERROR(st) || !loaded) boot_halt(u"LoadedImage protocol failed", st);
+
+    /* Probe warm-reset RAM marker slots BEFORE any allocations or filesystem activity */
+    OliveRamProbeInfo probe_info;
+    probe_warm_reset_markers(loaded, &probe_info);
 
     EFI_GUID fs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
@@ -677,6 +813,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
     bi->apps_size = apps_file_size;
     bi->mmap_phys = mmap_out_phys;
     bi->mmap_count = out_count;
+    bi->ram_probe = probe_info;
 
     jump_to_kernel((u64)pml4, entry_virt, HHDM_BASE + boot_info_phys);
 }

@@ -88,6 +88,18 @@ static inline void cpu_pause(void) {
     __asm__ volatile("pause" ::: "memory");
 }
 
+static inline void clflush(const void *p) {
+    __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
+}
+
+static inline void mfence(void) {
+    __asm__ volatile("mfence" ::: "memory");
+}
+
+static inline void wbinvd(void) {
+    __asm__ volatile("wbinvd" ::: "memory");
+}
+
 static inline u64 read_rflags(void) {
     u64 flags;
     __asm__ volatile("pushfq; pop %0" : "=r"(flags));

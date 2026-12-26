@@ -3,6 +3,7 @@
 #include "console/serial.h"
 #include "console/fb.h"
 #include "console/bootsplash.h"
+#include "console/bootlog.h"
 #include "console/kprintf.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/gdt.h"
@@ -140,6 +141,7 @@ static void format_uptime(u64 secs, char *buf, usize cap) {
 static void halt_ipi_handler(InterruptFrame *frame) {
     (void)frame;
     apic_eoi();
+    wbinvd();
     for (;;) {
         cli();
         hlt();
@@ -229,6 +231,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     pmm_init(bi);
     vmm_init();
     heap_init();
+    bootlog_init(bi);
     if (bi->fb.virt_base != 0 && bi->fb.size_bytes != 0) {
         vmm_upgrade_fb_wc(bi->fb.virt_base, bi->fb.size_bytes);
     }

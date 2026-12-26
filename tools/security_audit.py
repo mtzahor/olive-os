@@ -30,6 +30,7 @@ ANALYZER_TARGETS = [
     ("kernel/storage/fat32.c", ["-Iinclude", "-Ikernel"]),
     ("kernel/input/hid_parse.c", ["-Iinclude", "-Ikernel"]),
     ("kernel/acpi/acpi.c", ["-Iinclude", "-Ikernel"]),
+    ("kernel/console/bootlog.c", ["-Iinclude", "-Ikernel"]),
     ("user/netd/http.c", ["-Iinclude", "-Iuser", "-Iuser/netd"]),
     ("user/netd/x509.c", ["-Iinclude", "-Iuser", "-Iuser/netd"]),
     ("user/lib/acpi_user.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),

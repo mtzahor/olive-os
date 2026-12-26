@@ -1,6 +1,7 @@
 #pragma once
 
 #include <olive/types.h>
+#include <olive/bootlog.h>
 
 #define OLIVE_BOOT_MAGIC 0x4F4C495645424F54ULL /* "OLIVEBOT" */
 #define OLIVE_BOOT_VERSION 1
@@ -84,4 +85,8 @@ typedef struct {
     u64 mmap_phys; /* Physical address of OliveMemRegion[] */
     u32 mmap_count;
     u32 reserved1;
+
+    OliveRamProbeInfo ram_probe;
 } OliveBootInfo;
+
+_Static_assert(sizeof(OliveBootInfo) < 4096, "OliveBootInfo must fit in one 4 KiB page");

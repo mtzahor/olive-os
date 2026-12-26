@@ -19,6 +19,7 @@
 #include "mm/heap.h"
 #include "arch/x86_64/cpu.h"
 #include "console/kprintf.h"
+#include "console/bootlog.h"
 #include "console/fb.h"
 #include "input/kbd.h"
 #include "input/pointer.h"
@@ -227,6 +228,14 @@ static NORETURN void do_acpi_reboot(void) {
     sched_shutdown_reap_all("reboot");
     cli();
     apic_broadcast_halt();
+    bootlog_prepare_warm_reset(OLIVE_BOOTLOG_FLAG_CLEAN_REBOOT);
+    /* Try warm reset via PCI Reset Control Register (0xCF9=0x06) FIRST so Intel N150
+     * preserves DRAM even if FADT RESET_REG specifies cold/full reset (0x0E). */
+    outb(0xCF9, 0x02);
+    io_wait();
+    outb(0xCF9, 0x06);
+    io_wait();
+    timer_busy_wait_us(50000);
     const AcpiInfo *ac = acpi_info();
     if (ac->has_reset_reg) {
         if (ac->reset_addr_space == 1 && ac->reset_addr != 0) {
@@ -237,12 +246,6 @@ static NORETURN void do_acpi_reboot(void) {
         }
         timer_busy_wait_us(50000);
     }
-    /* PCI Reset Control Register (Intel N150 & QEMU q35) */
-    outb(0xCF9, 0x02);
-    io_wait();
-    outb(0xCF9, 0x06);
-    io_wait();
-    timer_busy_wait_us(20000);
     outb(0xCF9, 0x0E);
     timer_busy_wait_us(20000);
     /* Fallback: i8042 keyboard reset pulse */
@@ -810,6 +813,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         case OLIVE_DIAG_AUDIO:     n = intel_hda_status_text(tmp, (usize)a3); break;
         case OLIVE_DIAG_STORAGE:   n = blk_status_text(tmp, (usize)a3); break;
         case OLIVE_DIAG_ACPI:      n = acpi_status_text(tmp, (usize)a3); break;
+        case OLIVE_DIAG_BOOTLOG:   n = bootlog_status_text(tmp, (usize)a3); break;
         default:
             kfree(tmp);
             return OLIVE_ERR_INVAL;

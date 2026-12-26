@@ -95,6 +95,7 @@ KERNEL_C_SRCS := \
 	kernel/console/serial.c \
 	kernel/console/fb.c \
 	kernel/console/bootsplash.c \
+	kernel/console/bootlog.c \
 	kernel/console/kprintf.c \
 	kernel/arch/x86_64/cpu.c \
 	kernel/arch/x86_64/gdt.c \
@@ -245,7 +246,7 @@ QEMU_FLAGS := \
 	-drive format=raw,file=$(IMAGE_OUT) \
 	-no-reboot
 
-.PHONY: all clean run run-headless test shots info fetch-fw fuzz fault-test security-audit tls-test
+.PHONY: all clean run run-headless test warm-reset-test shots info fetch-fw fuzz fault-test security-audit tls-test
 
 all: $(IMAGE_OUT)
 
@@ -256,7 +257,7 @@ info:
 	@echo "QEMU:      $(QEMU)"
 	@echo "OVMF_CODE: $(OVMF_CODE)"
 
-$(BUILD)/boot/boot.obj: boot/boot.c boot/uefi.h boot/elf.h include/olive/bootinfo.h include/olive/types.h
+$(BUILD)/boot/boot.obj: boot/boot.c boot/uefi.h boot/elf.h include/olive/bootinfo.h include/olive/bootlog.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(EFI_CFLAGS) -c $< -o $@
 
@@ -360,6 +361,10 @@ run-headless: $(IMAGE_OUT)
 test: $(IMAGE_OUT)
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
 	python3 tools/test_qemu.py --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
+
+warm-reset-test: $(IMAGE_OUT)
+	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
+	python3 tools/test_warm_reset.py --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
 
 shots: all
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi

@@ -30,6 +30,9 @@ jobs:
       - name: Build and run QEMU end-to-end test
         run: make clean && make test
 
+      - name: Run QEMU warm-reset RAM marker persistence test
+        run: make warm-reset-test
+
       - name: Upload built image
         if: success()
         uses: actions/upload-artifact@v4

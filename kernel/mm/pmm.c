@@ -115,6 +115,11 @@ void pmm_init(const OliveBootInfo *bi) {
     }
     record_ram_range(bi->mmap_phys, ALIGN_UP((u64)bi->mmap_count * (u64)sizeof(OliveMemRegion), PAGE_SIZE));
     record_ram_range((u64)bi - HHDM_BASE, PAGE_SIZE);
+    for (u32 i = 0; i < bi->ram_probe.slot_count && i < OLIVE_BOOTLOG_SLOT_COUNT; i++) {
+        if (bi->ram_probe.slots[i].reserved_ok) {
+            record_ram_range(bi->ram_probe.slots[i].phys_addr, bi->ram_probe.slots[i].size_bytes);
+        }
+    }
     g_max_phys = ALIGN_UP(max_addr, PAGE_SIZE);
     g_total_frames = g_max_phys / PAGE_SIZE;
     g_bitmap_bytes = ALIGN_UP((g_total_frames + 7) / 8, PAGE_SIZE);
@@ -174,6 +179,11 @@ void pmm_init(const OliveBootInfo *bi) {
     mark_range_used(bi->mmap_phys, mmap_bytes);
     mark_range_used((u64)bi - HHDM_BASE, PAGE_SIZE);
     mark_range_used(0, 0x100000ULL);
+    for (u32 i = 0; i < bi->ram_probe.slot_count && i < OLIVE_BOOTLOG_SLOT_COUNT; i++) {
+        if (bi->ram_probe.slots[i].reserved_ok) {
+            mark_range_used(bi->ram_probe.slots[i].phys_addr, bi->ram_probe.slots[i].size_bytes);
+        }
+    }
     if (bi->fb.phys_base != 0 && bi->fb.size_bytes != 0) {
         mark_range_used(bi->fb.phys_base, bi->fb.size_bytes);
     }

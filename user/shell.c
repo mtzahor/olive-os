@@ -491,7 +491,7 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
     g_hook_out = out; g_hook_err = err;
 
     if (u_strcmp(c, "help") == 0) {
-        sout("  Olive: help sysinfo mem cpus lspci usb acpi caps ps klog write ipcbench fputest reboot shutdown\n");
+        sout("  Olive: help sysinfo mem cpus lspci usb acpi caps ps klog ramprobe write ipcbench fputest reboot shutdown\n");
         sout("  Docs:  man [sec] <topic>  apropos <kw>  whatis <topic>  vi/view/ex [file]  cc/occ <file.c>\n");
         sout("  POSIX: sh ls cd pwd mkdir rmdir touch cp mv rm cat grep sed awk cut tr sort uniq wc head tail\n");
         sout("         find tree df du stat chmod echo printf test [ expr env export alias unalias history base64\n");
@@ -516,6 +516,7 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
     else if (u_strcmp(c, "caps") == 0) print_diag(OLIVE_DIAG_CAPS);
     else if (u_strcmp(c, "ps") == 0) print_diag(OLIVE_DIAG_PROCS);
     else if (u_strcmp(c, "klog") == 0) print_diag(OLIVE_DIAG_KLOG);
+    else if (u_strcmp(c, "ramprobe") == 0) print_diag(OLIVE_DIAG_BOOTLOG);
     else if (u_strcmp(c, "write") == 0) {
         if (argc < 3) { sout("  usage: write <file> <text>\n"); }
         else {

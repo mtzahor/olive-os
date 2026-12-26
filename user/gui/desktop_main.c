@@ -79,6 +79,24 @@ int main(void) {
 
     /* Wait for out-of-process Terminal to render its first frame */
     host_wait_ready(APP_TERMINAL, 800);
+    {
+        char pbuf[256];
+        g_memset(pbuf, 0, sizeof(pbuf));
+        i64 pn = sys_diag_text(INIT_CAP_SYSINFO, OLIVE_DIAG_BOOTLOG, pbuf, sizeof(pbuf) - 1);
+        if (pn > 0) {
+            const char *needle = "PASS - SURVIVED";
+            for (i64 i = 0; i + 15 <= pn; i++) {
+                bool match = true;
+                for (i64 j = 0; j < 15; j++) {
+                    if (pbuf[i + j] != needle[j]) { match = false; break; }
+                }
+                if (match) {
+                    wm_show_toast("RAM marker SURVIVED warm reset!");
+                    break;
+                }
+            }
+        }
+    }
     wm_request_redraw();
     wm_render();
 

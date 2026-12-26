@@ -135,6 +135,7 @@ typedef enum {
 #define OLIVE_DIAG_AUDIO     10
 #define OLIVE_DIAG_STORAGE   11
 #define OLIVE_DIAG_ACPI      12
+#define OLIVE_DIAG_BOOTLOG   13
 
 /* Boot module indices */
 #define OLIVE_MOD_SHELL      0

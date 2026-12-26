@@ -1243,7 +1243,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
             term_println_c("POSIX:    sh  ls  cd  pwd  mkdir  cp  mv  rm  cat  grep  sed  awk  sort  wc  find  base64", 1);
             term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  audio  volume  beep  chime  acpi", 0);
             term_println_c("Storage:  lsblk  diskls [vol] [path]  diskcat <vol> <path>  (/mnt/vol0 in POSIX)", 0);
-            term_println_c("Diag:     input  klog  ipcbench  fputest  sectest  faultstorm", 0);
+            term_println_c("Diag:     input  klog  ramprobe  ipcbench  fputest  sectest  faultstorm", 0);
             term_println_c("Apps:     open <name>  kill <name>  crash [pf|div0|ud]", 0);
             term_println_c("Desktop:  theme <0-3>  wallpaper <0-8>  bootsplash  fps  clear", 0);
             term_println_c("Network:  net  wifi [scan|connect|disconnect]  ping  nslookup  curl", 0);
@@ -1307,6 +1307,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
     else if (u_strcmp(c, "ps") == 0) print_diag(OLIVE_DIAG_PROCS, "Threads:");
     else if (u_strcmp(c, "caps") == 0) print_diag(OLIVE_DIAG_CAPS, "Capabilities (isolated app-terminal):");
     else if (u_strcmp(c, "klog") == 0) print_diag(OLIVE_DIAG_KLOG, "Kernel Log:");
+    else if (u_strcmp(c, "ramprobe") == 0) print_diag(OLIVE_DIAG_BOOTLOG, "Warm-Reset RAM Marker Probe:");
     else if (u_strcmp(c, "ipcbench") == 0) cmd_ipcbench();
     else if (u_strcmp(c, "fputest") == 0) cmd_fputest();
     else if (u_strcmp(c, "sectest") == 0) cmd_sectest();
@@ -1380,6 +1381,15 @@ static void exec_cmd(const char *raw) {
     if (suppress_klog_serial) g_mirror_serial = true;
 }
 
+static bool term_has(const char *hay, const char *needle) {
+    usize nlen = u_strlen(needle);
+    if (nlen == 0) return true;
+    for (usize i = 0; hay[i]; i++) {
+        if (u_strncmp(hay + i, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
 static void term_init(void) {
     g_line_count = 0;
     g_scroll = 0;
@@ -1412,6 +1422,36 @@ static void term_init(void) {
     push_line("Olive Desktop Terminal  //  Isolated Ring 3 POSIX Shell", 1);
     push_line("Own CR3 + CapTable + Crash Shield  |  Unified / RAMFS + /mnt/volN (RO)", 2);
     push_line("Type 'help', 'man vi', 'vi /home/demo.sh', or 'sh /home/demo.sh'.", 3);
+    if (g_shm->has_sysinfo) {
+        char pbuf[1024];
+        a_memset(pbuf, 0, sizeof(pbuf));
+        i64 pn = sys_diag_text(APP_CAP_SYSINFO, OLIVE_DIAG_BOOTLOG, pbuf, sizeof(pbuf) - 1);
+        if (pn > 0) {
+            push_line("", 0);
+            char ln[TERM_MAX_COLS];
+            usize lp = 0;
+            for (i64 i = 0; i < pn; i++) {
+                char ch = pbuf[i];
+                if (ch == '\n' || lp + 1 >= TERM_MAX_COLS) {
+                    ln[lp] = 0;
+                    u8 col = 0;
+                    if (term_has(ln, "PASS - SURVIVED")) col = 1;
+                    else if (term_has(ln, "CORRUPT")) col = 5;
+                    else if (term_has(ln, "COLD BOOT")) col = 3;
+                    else if (term_has(ln, "Next step:")) col = 4;
+                    push_line(ln, col);
+                    lp = 0;
+                    if (ch != '\n') ln[lp++] = ch;
+                } else if (ch != '\r') {
+                    ln[lp++] = ch;
+                }
+            }
+            if (lp > 0) {
+                ln[lp] = 0;
+                push_line(ln, 0);
+            }
+        }
+    }
     push_line("", 0);
     app_set_tick(500);
 }
