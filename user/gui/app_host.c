@@ -862,6 +862,7 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
             rep.status = OLIVE_ERR_INVAL;
             break;
         }
+        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
         {
             u32 vmo_cap = msg->caps[0];
             OliveMsg tx, rx;
@@ -886,6 +887,7 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
         {
             OliveWifiCtl ctl;
             g_memcpy(&ctl, a->shm->rpc_buf, sizeof(ctl));
+            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
             i64 rc = sys_wifi_ctl(INIT_CAP_SYSINFO, &ctl);
             g_memset(ctl.pass, 0, sizeof(ctl.pass));
             g_memcpy(a->shm->rpc_buf, &ctl, sizeof(ctl));
@@ -948,6 +950,13 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
     case ACT_BOOTLOG_TEST:
         if (meta->needs_sysinfo) {
             u64 mode = (u64)(u32)act->val;
+            if (mode == OLIVE_REBOOT_TEST_DESKTOP_FREEZE) {
+                u_print("[DESKTOP] Test freeze requested — stalling desktop loop only (kernel stays alive)\n");
+                sys_watchdog_pet(INIT_CAP_SYSINFO, 5000ULL);
+                for (;;) {
+                    sys_sleep_ms(500);
+                }
+            }
             if (mode == OLIVE_REBOOT_TEST_PANIC ||
                 mode == OLIVE_REBOOT_TEST_CORRUPT ||
                 mode == OLIVE_REBOOT_TEST_PARTIAL) {

@@ -160,6 +160,25 @@ typedef struct {
 } EFI_BOOT_SERVICES;
 
 typedef struct {
+    u16 Year;
+    u8  Month;
+    u8  Day;
+    u8  Hour;
+    u8  Minute;
+    u8  Second;
+    u8  Pad1;
+    u32 Nanosecond;
+    i16 TimeZone;
+    u8  Daylight;
+    u8  Pad2;
+} EFI_TIME;
+
+typedef struct {
+    EFI_TABLE_HEADER Hdr;
+    EFI_STATUS (EFIAPI *GetTime)(EFI_TIME *Time, void *Capabilities);
+} EFI_RUNTIME_SERVICES;
+
+typedef struct {
     EFI_TABLE_HEADER                 Hdr;
     CHAR16                          *FirmwareVendor;
     u32                              FirmwareRevision;
@@ -169,7 +188,7 @@ typedef struct {
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *ConOut;
     EFI_HANDLE                       StandardErrorHandle;
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *StdErr;
-    void                            *RuntimeServices;
+    EFI_RUNTIME_SERVICES            *RuntimeServices;
     EFI_BOOT_SERVICES               *BootServices;
     UINTN                            NumberOfTableEntries;
     EFI_CONFIGURATION_TABLE         *ConfigurationTable;

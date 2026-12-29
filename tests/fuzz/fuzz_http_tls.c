@@ -8,6 +8,7 @@
 
 /* Minimal network/syscall stubs so http.c and tls13.c link unmodified */
 u64  sys_get_time_ns(void) { return 0; }
+u64  sys_get_wall_time_sec(void) { return 1798200000ULL; }
 i64  sys_entropy(u8 *buf, usize len) { memset(buf, 0x42, len); return (i64)len; }
 bool net_dns_resolve(const char *host, u32 *out_ip) { (void)host; (void)out_ip; return false; }
 bool net_parse_ipv4(const char *s, u32 *out_ip) { (void)s; (void)out_ip; return false; }

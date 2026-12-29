@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
 #include <olive/types.h>
 #include "netd.h"
 #include "tls_test_vectors.h"
@@ -32,6 +33,9 @@ typedef struct {
 static MockSrv g_srv;
 
 static void mock_srv_respond_to_client_hello(void);
+
+static u64 g_test_wall_sec = 1800000000ULL;
+u64 sys_get_wall_time_sec(void) { return g_test_wall_sec; }
 
 u64 sys_get_time_ns(void) {
     static u64 t = 1000000ULL;
@@ -416,10 +420,11 @@ static usize build_cert_msg(u8 *out, const u8 **certs, const usize *lens, usize 
     return p;
 }
 
-static bool run_hs(const char *host, const TlsTrustAnchor *anchors, usize acnt,
-                   const u8 *leaf, usize leaf_len, const u8 *seed,
-                   bool omit_cert, bool omit_cv, bool tamper_cv,
-                   TlsConn *tls_out, char *err, usize err_cap) {
+static bool run_hs_at(const char *host, const TlsTrustAnchor *anchors, usize acnt,
+                      const u8 *leaf, usize leaf_len, const u8 *seed,
+                      bool omit_cert, bool omit_cv, bool tamper_cv,
+                      u64 now_epoch,
+                      TlsConn *tls_out, char *err, usize err_cap) {
     memset(g_c2s_buf, 0, sizeof(g_c2s_buf)); g_c2s_len = 0;
     memset(g_s2c_buf, 0, sizeof(g_s2c_buf)); g_s2c_pos = 0; g_s2c_len = 0;
     memset(&g_srv, 0, sizeof(g_srv));
@@ -427,7 +432,16 @@ static bool run_hs(const char *host, const TlsTrustAnchor *anchors, usize acnt,
     g_srv.leaf_der = leaf; g_srv.leaf_len = leaf_len; g_srv.leaf_seed = seed;
     g_srv.omit_cert = omit_cert; g_srv.omit_cv = omit_cv; g_srv.tamper_cv = tamper_cv;
     TcpConn dummy; memset(&dummy, 0, sizeof(dummy));
-    return tls_connect_ex(tls_out, &dummy, host, anchors, acnt, 1800000000ULL /* 2027-01-15 UTC */, err, err_cap);
+    return tls_connect_ex(tls_out, &dummy, host, anchors, acnt, now_epoch, err, err_cap);
+}
+
+static bool run_hs(const char *host, const TlsTrustAnchor *anchors, usize acnt,
+                   const u8 *leaf, usize leaf_len, const u8 *seed,
+                   bool omit_cert, bool omit_cv, bool tamper_cv,
+                   TlsConn *tls_out, char *err, usize err_cap) {
+    return run_hs_at(host, anchors, acnt, leaf, leaf_len, seed,
+                     omit_cert, omit_cv, tamper_cv, 1800000000ULL /* 2027-01-15 UTC */,
+                     tls_out, err, err_cap);
 }
 
 int main(void) {
@@ -610,6 +624,39 @@ int main(void) {
                     g_tv_ed_leaf_der, sizeof(g_tv_ed_leaf_der), g_tv_ed_leaf_seed,
                     true, false, false, &tls, err, sizeof(err));
         expect(!ok && !tls.open, "tls_connect_ex fails closed on missing Certificate");
+
+        /* Real-time / missing-time fail-closed & expired-cert handshake tests */
+        const u8 *ed_ok[1] = { g_tv_ed_leaf_der };
+        const usize ed_ok_l[1] = { sizeof(g_tv_ed_leaf_der) };
+        expect(!tls_verify_cert_chain(msg, build_cert_msg(msg, ed_ok, ed_ok_l, 1),
+                                      "ed.olive.test", anchors, 3, 0, NULL, NULL, 0, err, sizeof(err)),
+               "tls_verify_cert_chain fails closed without wall-clock time (0)");
+        expect(!tls_verify_cert_chain(msg, build_cert_msg(msg, ed_ok, ed_ok_l, 1),
+                                      "ed.olive.test", anchors, 3, 946684800ULL /* 2000-01-01 */, NULL, NULL, 0, err, sizeof(err)),
+               "tls_verify_cert_chain fails closed on implausible old time (2000-01-01)");
+
+        ok = run_hs_at("ed.olive.test", anchors, 3,
+                       g_tv_ed_leaf_der, sizeof(g_tv_ed_leaf_der), g_tv_ed_leaf_seed,
+                       false, false, false, 0, &tls, err, sizeof(err));
+        expect(!ok && !tls.open, "tls_connect_ex fails closed without wall-clock time (0)");
+
+        u64 real_now = (u64)time(NULL);
+        ok = run_hs_at("ed.olive.test", anchors, 3,
+                       g_tv_expired_der, sizeof(g_tv_expired_der), g_tv_ed_leaf_seed,
+                       false, false, false, real_now, &tls, err, sizeof(err));
+        expect(!ok && !tls.open, "tls_connect_ex fails closed on expired cert (real host time)");
+
+        ok = run_hs_at("ed.olive.test", anchors, 3,
+                       g_tv_future_der, sizeof(g_tv_future_der), g_tv_ed_leaf_seed,
+                       false, false, false, 1800000000ULL, &tls, err, sizeof(err));
+        expect(!ok && !tls.open, "tls_connect_ex fails closed on not-yet-valid cert");
+
+        TcpConn dummy_tcp;
+        memset(&dummy_tcp, 0, sizeof(dummy_tcp));
+        g_test_wall_sec = 0;
+        ok = tls_connect(&tls, &dummy_tcp, "ed.olive.test", err, sizeof(err));
+        expect(!ok && !tls.open, "tls_connect fails closed when sys_get_wall_time_sec()==0");
+        g_test_wall_sec = 1800000000ULL;
     }
 
     printf("=== TLS/X.509 Summary: %d passed, %d failed ===\n", g_passes, g_fails);

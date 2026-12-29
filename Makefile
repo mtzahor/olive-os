@@ -29,6 +29,10 @@ OVMF_CODE ?= $(shell for p in \
 	[ -f "$$p" ] && echo "$$p" && break; done)
 
 BUILD := build
+GIT_COMMIT   := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+GIT_DIRTY    := $(shell git status --porcelain 2>/dev/null | grep -q . && echo -dirty || true)
+BUILD_COMMIT := $(GIT_COMMIT)$(GIT_DIRTY)
+SYMBOLS_DIR  := symbols/$(BUILD_COMMIT)
 
 EFI_OUT    := $(BUILD)/BOOTX64.EFI
 KERNEL_OUT := $(BUILD)/kernel.elf
@@ -65,6 +69,7 @@ KERNEL_CFLAGS := \
 	-ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
 	-mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mno-80387 \
 	-mcmodel=kernel \
+	-DOLIVE_BUILD_COMMIT=\"$(BUILD_COMMIT)\" \
 	$(COMMON_INC) -Ikernel
 
 KERNEL_ASFLAGS := \
@@ -247,7 +252,7 @@ QEMU_FLAGS := \
 	-drive format=raw,file=$(IMAGE_OUT) \
 	-no-reboot
 
-.PHONY: all clean run run-headless test bootlog-test shots info fetch-fw fuzz fault-test security-audit tls-test
+.PHONY: all clean clean-symbols run run-headless test bootlog-test shots info fetch-fw fuzz fault-test security-audit tls-test commit-stamp
 
 all: $(IMAGE_OUT)
 
@@ -265,6 +270,14 @@ $(BUILD)/boot/boot.obj: boot/boot.c boot/uefi.h boot/elf.h include/olive/bootinf
 $(EFI_OUT): $(BUILD)/boot/boot.obj
 	@mkdir -p $(dir $@)
 	$(LLD_LINK) $(EFI_LDFLAGS) /out:$@ $<
+
+$(BUILD)/build_commit.stamp: commit-stamp
+	@mkdir -p $(dir $@)
+	@if [ ! -f $@ ] || [ "$$(cat $@ 2>/dev/null)" != "$(BUILD_COMMIT)" ]; then printf '%s' "$(BUILD_COMMIT)" > $@; fi
+
+$(BUILD)/kernel/kmain.o: $(BUILD)/build_commit.stamp
+$(BUILD)/kernel/arch/x86_64/idt.o: $(BUILD)/build_commit.stamp
+$(BUILD)/kernel/console/bootlog.o: $(BUILD)/build_commit.stamp
 
 $(BUILD)/kernel/%.o: kernel/%.c
 	@mkdir -p $(dir $@)
@@ -337,7 +350,10 @@ fetch-fw:
 	@mkdir -p firmware
 	curl -fL -o $(RTW_FW) https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8851b_fw.bin
 
-$(IMAGE_OUT): $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(DESKTOP_OUT) $(APPS_OUT) $(NETD_OUT) $(wildcard $(RTW_FW)) $(wildcard $(WP_PAK)) tools/mkimage.py
+$(BUILD)/BUILDID.TXT: $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(DESKTOP_OUT) $(APPS_OUT) $(NETD_OUT) $(BUILD)/build_commit.stamp
+	@python3 -c 'import hashlib, pathlib; b=pathlib.Path("$(BUILD)"); files=["BOOTX64.EFI","kernel.elf","init.elf","shell.elf","ramfs.elf","desktop.elf","apps.elf","netd.elf"]; lines=["commit=$(BUILD_COMMIT)"]; [lines.append(hashlib.sha256((b/f).read_bytes()).hexdigest()+"  "+f) for f in files]; (b/"BUILDID.TXT").write_text("\n".join(lines)+"\n", encoding="utf-8")'
+
+$(IMAGE_OUT): $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(DESKTOP_OUT) $(APPS_OUT) $(NETD_OUT) $(BUILD)/BUILDID.TXT $(wildcard $(RTW_FW)) $(wildcard $(WP_PAK)) tools/mkimage.py
 	python3 tools/mkimage.py -o $@ \
 		EFI/BOOT/BOOTX64.EFI=$(EFI_OUT) \
 		EFI/OLIVE/KERNEL.ELF=$(KERNEL_OUT) \
@@ -347,9 +363,14 @@ $(IMAGE_OUT): $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(D
 		EFI/OLIVE/DESKTOP.ELF=$(DESKTOP_OUT) \
 		EFI/OLIVE/APPS.ELF=$(APPS_OUT) \
 		EFI/OLIVE/NETD.ELF=$(NETD_OUT) \
+		EFI/OLIVE/BUILDID.TXT=$(BUILD)/BUILDID.TXT \
 		README.TXT=README.md \
 		$(if $(wildcard $(RTW_FW)),EFI/OLIVE/RTW8851B.BIN=$(RTW_FW),) \
 		$(if $(wildcard $(WP_PAK)),EFI/OLIVE/WALLPAPR.PAK=$(WP_PAK),)
+	@mkdir -p $(SYMBOLS_DIR)
+	@cp -f $(EFI_OUT) $(KERNEL_OUT) $(INIT_OUT) $(SHELL_OUT) $(RAMFS_OUT) $(DESKTOP_OUT) $(APPS_OUT) $(NETD_OUT) $(BUILD)/BUILDID.TXT $(SYMBOLS_DIR)/
+	@python3 -c 'import hashlib, pathlib; p=pathlib.Path("$(IMAGE_OUT)"); pathlib.Path("$(SYMBOLS_DIR)/IMAGE.SHA256").write_text(hashlib.sha256(p.read_bytes()).hexdigest()+"  olive-esp.img\n", encoding="utf-8")'
+	@ln -sfn "$(BUILD_COMMIT)" symbols/latest
 
 run: $(IMAGE_OUT)
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
@@ -393,3 +414,6 @@ security-audit: $(IMAGE_OUT)
 
 clean:
 	rm -rf $(BUILD)
+
+clean-symbols:
+	rm -rf symbols

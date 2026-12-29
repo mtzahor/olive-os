@@ -654,7 +654,11 @@ bool tls_verify_cert_chain(const u8 *body, usize body_len,
     const X509Cert *leaf = &g_chain_certs[0];
     if (cn_out && cn_cap) n_strcpy_lim(cn_out, leaf->cn, cn_cap);
 
-    if (now_epoch != 0 && (now_epoch < leaf->not_before || now_epoch > leaf->not_after)) {
+    if (now_epoch < TLS_MIN_VALID_EPOCH) {
+        n_strcpy_lim(err_out, "Missing or invalid wall-clock time for TLS", err_cap);
+        return false;
+    }
+    if (now_epoch < leaf->not_before || now_epoch > leaf->not_after) {
         n_strcpy_lim(err_out, "Certificate expired or not yet valid", err_cap);
         return false;
     }
@@ -706,7 +710,7 @@ bool tls_verify_cert_chain(const u8 *body, usize body_len,
             if (!cand->is_ca) continue;
             if (cand->has_pathlen && depth > cand->pathlen) continue;
             if (cand->has_ku && !cand->ku_key_cert_sign) continue;
-            if (now_epoch != 0 && (now_epoch < cand->not_before || now_epoch > cand->not_after)) continue;
+            if (now_epoch < cand->not_before || now_epoch > cand->not_after) continue;
             if (x509_verify_cert_sig(cur, &cand->pubkey)) {
                 visited[i] = true;
                 next = cand;

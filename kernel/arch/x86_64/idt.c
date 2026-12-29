@@ -5,7 +5,12 @@
 #include "sched/sched.h"
 #include "sched/thread.h"
 #include "proc/process.h"
+#include "proc/elf_load.h"
 #include "lib/string.h"
+
+#ifndef OLIVE_BUILD_COMMIT
+#define OLIVE_BUILD_COMMIT "unknown"
+#endif
 
 typedef struct {
     u16 offset_lo;
@@ -87,21 +92,29 @@ void isr_dispatch(InterruptFrame *frame) {
         if (from_user) {
             Thread *cur = sched_current();
             Process *p = cur ? cur->proc : NULL;
-            kprintf("\n[FAULT] pid=%u (%s) tid=%u %s (vec=%u err=0x%lx) RIP=%p CR2=0x%lx RSP=%p — terminating process\n",
+            char sym[96];
+            u64 sym_off = 0;
+            bool has_sym = elf_resolve_proc_symbol(p, frame->rip, sym, sizeof(sym), &sym_off);
+            kprintf("\n[FAULT] pid=%u (%s) tid=%u %s (vec=%u err=0x%lx) RIP=%p (%s+0x%lx) CR2=0x%lx RSP=%p commit=%s — terminating process\n",
                     p ? p->pid : 0U, p ? p->name : "?", cur ? cur->tid : 0U,
                     g_exc_names[vec], (u32)vec, frame->err_code,
-                    (void *)frame->rip, cr2, (void *)frame->rsp);
+                    (void *)frame->rip, has_sym ? sym : "<unknown>", has_sym ? sym_off : 0ULL,
+                    cr2, (void *)frame->rsp, OLIVE_BUILD_COMMIT);
             if (p) {
                 process_fault_current(p, (u32)vec, frame->rip, cr2);
             } else {
                 thread_exit_current(-(i64)(128U + vec));
             }
         }
+        char ksym[96];
+        u64 ksym_off = 0;
+        bool has_ksym = elf_resolve_kernel_symbol(frame->rip, ksym, sizeof(ksym), &ksym_off);
         u64 pml4_e = ((u64 *)((cr3 & 0x000FFFFFFFFFF000ULL) + HHDM_BASE))[(cr2 >> 39) & 0x1FF];
-        kprintf("\n[EXCEPTION] %s (vec=%u err=0x%lx cr2=0x%lx cr3=0x%lx pml4e=0x%lx user=%u)\n",
-                g_exc_names[vec], (u32)vec, frame->err_code, cr2, cr3, pml4_e, 0U);
-        kprintf("  RIP=%p CS=0x%lx RFLAGS=0x%lx RSP=%p SS=0x%lx\n",
-                (void *)frame->rip, frame->cs, frame->rflags, (void *)frame->rsp, frame->ss);
+        kprintf("\n[EXCEPTION] %s (vec=%u err=0x%lx cr2=0x%lx cr3=0x%lx pml4e=0x%lx user=%u commit=%s)\n",
+                g_exc_names[vec], (u32)vec, frame->err_code, cr2, cr3, pml4_e, 0U, OLIVE_BUILD_COMMIT);
+        kprintf("  RIP=%p (%s+0x%lx) CS=0x%lx RFLAGS=0x%lx RSP=%p SS=0x%lx\n",
+                (void *)frame->rip, has_ksym ? ksym : "<unknown>", has_ksym ? ksym_off : 0ULL,
+                frame->cs, frame->rflags, (void *)frame->rsp, frame->ss);
         kprintf("  RAX=%p RBX=%p RCX=%p RDX=%p\n",
                 (void *)frame->rax, (void *)frame->rbx, (void *)frame->rcx, (void *)frame->rdx);
         kprintf("  RSI=%p RDI=%p RBP=%p\n",

@@ -163,3 +163,123 @@ void timer_busy_wait_us(u64 us) {
     u64 target = timer_now_ns() + us * 1000ULL;
     while (timer_now_ns() < target) cpu_pause();
 }
+
+/* ==================== Wall-Clock Time (UEFI + CMOS RTC fallback) ==================== */
+
+#define WALL_MIN_VALID_EPOCH 1704067200ULL /* 2024-01-01T00:00:00Z */
+
+static u64 g_wall_boot_sec = 0;
+static u64 g_wall_base_ns  = 0;
+static const char *g_wall_src = "UNAVAILABLE";
+
+static bool is_leap_year(u32 y) {
+    return (y % 4U == 0U && y % 100U != 0U) || (y % 400U == 0U);
+}
+
+static bool civil_to_unix(u32 y, u32 m, u32 d, u32 hr, u32 mn, u32 sec, u64 *out_sec) {
+    static const u8 dim[12] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
+    if (y < 2024U || y > 2199U || m < 1U || m > 12U) return false;
+    u32 mdays = dim[m - 1U];
+    if (m == 2U && is_leap_year(y)) mdays = 29U;
+    if (d < 1U || d > mdays || hr > 23U || mn > 59U || sec > 59U) return false;
+    u64 days = 0;
+    for (u32 yr = 1970U; yr < y; yr++) days += is_leap_year(yr) ? 366ULL : 365ULL;
+    for (u32 mo = 1U; mo < m; mo++) {
+        days += dim[mo - 1U];
+        if (mo == 2U && is_leap_year(y)) days++;
+    }
+    days += (u64)(d - 1U);
+    u64 ep = days * 86400ULL + (u64)hr * 3600ULL + (u64)mn * 60ULL + (u64)sec;
+    if (ep < WALL_MIN_VALID_EPOCH) return false;
+    *out_sec = ep;
+    return true;
+}
+
+static u8 cmos_read_reg(u8 reg) {
+    outb(0x70, (u8)(reg & 0x7FU));
+    io_wait();
+    return inb(0x71);
+}
+
+static u8 bcd_to_bin(u8 v) {
+    return (u8)((v & 0x0FU) + ((v >> 4) * 10U));
+}
+
+static bool cmos_read_unix(u64 *out_sec) {
+    u8 s1, m1, h1, d1, mo1, y1, c1;
+    u8 s2, m2, h2, d2, mo2, y2, c2;
+    u8 regb = 0;
+    for (int tries = 0; tries < 8; tries++) {
+        u32 spin = 0;
+        while ((cmos_read_reg(0x0A) & 0x80U) != 0U && spin < 100000U) spin++;
+        s1  = cmos_read_reg(0x00);
+        m1  = cmos_read_reg(0x02);
+        h1  = cmos_read_reg(0x04);
+        d1  = cmos_read_reg(0x07);
+        mo1 = cmos_read_reg(0x08);
+        y1  = cmos_read_reg(0x09);
+        c1  = cmos_read_reg(0x32);
+
+        spin = 0;
+        while ((cmos_read_reg(0x0A) & 0x80U) != 0U && spin < 100000U) spin++;
+        s2  = cmos_read_reg(0x00);
+        m2  = cmos_read_reg(0x02);
+        h2  = cmos_read_reg(0x04);
+        d2  = cmos_read_reg(0x07);
+        mo2 = cmos_read_reg(0x08);
+        y2  = cmos_read_reg(0x09);
+        c2  = cmos_read_reg(0x32);
+        if (s1 == s2 && m1 == m2 && h1 == h2 && d1 == d2 && mo1 == mo2 && y1 == y2 && c1 == c2) {
+            regb = cmos_read_reg(0x0B);
+            bool pm = (h1 & 0x80U) != 0U;
+            h1 &= 0x7FU;
+            if ((regb & 0x04U) == 0U) {
+                s1  = bcd_to_bin(s1);
+                m1  = bcd_to_bin(m1);
+                h1  = bcd_to_bin(h1);
+                d1  = bcd_to_bin(d1);
+                mo1 = bcd_to_bin(mo1);
+                y1  = bcd_to_bin(y1);
+                c1  = bcd_to_bin(c1);
+            }
+            if ((regb & 0x02U) == 0U) {
+                if (pm && h1 < 12U) h1 = (u8)(h1 + 12U);
+                else if (!pm && h1 == 12U) h1 = 0U;
+            }
+            u32 cent = (c1 >= 20U && c1 <= 21U) ? (u32)c1 : 20U;
+            u32 year = cent * 100U + (u32)y1;
+            return civil_to_unix(year, mo1, d1, h1, m1, s1, out_sec);
+        }
+    }
+    return false;
+}
+
+void timer_init_wall_clock(const OliveBootInfo *bi) {
+    if (bi && bi->boot_time_valid && bi->boot_unix_sec >= WALL_MIN_VALID_EPOCH) {
+        g_wall_boot_sec = bi->boot_unix_sec;
+        g_wall_base_ns  = timer_now_ns();
+        g_wall_src      = "UEFI";
+        return;
+    }
+    u64 rtc_sec = 0;
+    if (cmos_read_unix(&rtc_sec) && rtc_sec >= WALL_MIN_VALID_EPOCH) {
+        g_wall_boot_sec = rtc_sec;
+        g_wall_base_ns  = timer_now_ns();
+        g_wall_src      = "CMOS";
+        return;
+    }
+    g_wall_boot_sec = 0;
+    g_wall_base_ns  = 0;
+    g_wall_src      = "UNAVAILABLE";
+}
+
+u64 timer_wall_unix_sec(void) {
+    if (g_wall_boot_sec == 0) return 0;
+    u64 now = timer_now_ns();
+    u64 delta = (now >= g_wall_base_ns) ? (now - g_wall_base_ns) : 0ULL;
+    return g_wall_boot_sec + (delta / 1000000000ULL);
+}
+
+const char *timer_wall_clock_source(void) {
+    return g_wall_src;
+}

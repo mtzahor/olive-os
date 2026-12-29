@@ -829,6 +829,43 @@ static NORETURN void jump_to_kernel(u64 pml4_phys, u64 entry_virt, u64 boot_info
     __builtin_unreachable();
 }
 
+static bool efi_time_is_leap(u32 y) {
+    return (y % 4U == 0U && y % 100U != 0U) || (y % 400U == 0U);
+}
+
+static bool efi_time_to_unix(const EFI_TIME *t, u64 *out_sec) {
+    static const u8 dim[12] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
+    if (!t || !out_sec) return false;
+    u32 y = t->Year, m = t->Month, d = t->Day;
+    if (y < 2024U || y > 2199U || m < 1U || m > 12U) return false;
+    u32 mdays = dim[m - 1U];
+    if (m == 2U && efi_time_is_leap(y)) mdays = 29U;
+    if (d < 1U || d > mdays) return false;
+    if (t->Hour > 23U || t->Minute > 59U || t->Second > 59U) return false;
+
+    u64 days = 0;
+    for (u32 yr = 1970U; yr < y; yr++) days += efi_time_is_leap(yr) ? 366ULL : 365ULL;
+    for (u32 mo = 1U; mo < m; mo++) {
+        days += dim[mo - 1U];
+        if (mo == 2U && efi_time_is_leap(y)) days++;
+    }
+    days += (u64)(d - 1U);
+    u64 sec = days * 86400ULL + (u64)t->Hour * 3600ULL + (u64)t->Minute * 60ULL + (u64)t->Second;
+    if (t->TimeZone >= -1440 && t->TimeZone <= 1440) {
+        i64 tz_off = (i64)t->TimeZone * 60LL;
+        if (tz_off >= 0) {
+            sec += (u64)tz_off;
+        } else {
+            u64 sub = (u64)(-tz_off);
+            if (sub > sec) return false;
+            sec -= sub;
+        }
+    }
+    if (sec < 1704067200ULL) return false; /* 2024-01-01T00:00:00Z */
+    *out_sec = sec;
+    return true;
+}
+
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
     g_st = system_table;
     g_bs = system_table->BootServices;
@@ -1013,6 +1050,23 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
         pt_map_2m(pml4, HHDM_BASE + addr, addr, PTE_RW | PTE_NX);
     }
 
+    /* Capture UEFI wall-clock time BEFORE ExitBootServices for TLS cert checks */
+    u64 boot_unix_sec = 0;
+    u32 boot_time_valid = 0;
+    if (g_st->RuntimeServices && g_st->RuntimeServices->GetTime) {
+        EFI_TIME efi_t;
+        memset(&efi_t, 0, sizeof(efi_t));
+        EFI_STATUS tst = g_st->RuntimeServices->GetTime(&efi_t, NULL);
+        if (!EFI_ERROR(tst) && efi_time_to_unix(&efi_t, &boot_unix_sec)) {
+            boot_time_valid = 1U;
+            puts16(u"[OLIVE BOOT] UEFI UTC epoch=");
+            put_dec(boot_unix_sec);
+            puts16(u"\r\n");
+        } else {
+            puts16(u"[OLIVE BOOT] UEFI wall-clock time unavailable\r\n");
+        }
+    }
+
     puts16(u"[OLIVE BOOT] Entry=");
     put_hex64(entry_virt);
     puts16(u" MaxPhys=");
@@ -1063,6 +1117,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
     bi->kernel_phys_base = k_phys;
     bi->kernel_virt_base = k_virt;
     bi->kernel_size = k_span;
+    bi->kernel_elf_phys = (u64)kernel_file;
+    bi->kernel_elf_size = kernel_file_size;
+    bi->boot_unix_sec = boot_unix_sec;
+    bi->boot_time_valid = boot_time_valid;
+    bi->reserved2 = 0;
     bi->init_phys_base = (u64)init_file;
     bi->init_size = init_file_size;
     bi->shell_phys_base = (u64)shell_file;

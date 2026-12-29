@@ -87,6 +87,12 @@ typedef struct {
     u32 reserved1;
 
     OliveBootLogBootInfo bootlog;
+
+    u64 kernel_elf_phys;
+    u64 kernel_elf_size;
+    u64 boot_unix_sec;
+    u32 boot_time_valid;
+    u32 reserved2;
 } OliveBootInfo;
 
 _Static_assert(sizeof(OliveBootInfo) < 4096, "OliveBootInfo must fit in one 4 KiB page");

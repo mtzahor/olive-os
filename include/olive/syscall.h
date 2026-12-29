@@ -43,7 +43,8 @@ typedef enum {
 #define RIGHT_SIGNAL    (1U << 7)
 #define RIGHT_WAIT      (1U << 8)
 #define RIGHT_MAP       (1U << 9)
-#define RIGHT_ALL       0x03FFU
+#define RIGHT_MMIO      (1U << 10)
+#define RIGHT_ALL       0x07FFU
 
 /* Well-known initial capabilities installed in the root init process */
 #define INIT_CAP_CONSOLE  1
@@ -118,8 +119,10 @@ typedef enum {
 #define SYS_STORAGE_CTL    93  /* (cap_sysinfo, op, req_ptr) -> count/bytes or err */
 #define SYS_ACPI_INFO      94  /* (cap_sysinfo, OliveAcpiInfo *out) -> 0 */
 #define SYS_ACPI_CTL       95  /* (cap_sysinfo, op, arg1, arg2) -> bytes/0 or err */
+#define SYS_GET_WALL_TIME  96  /* () -> Unix epoch seconds (UTC), or 0 if unavailable */
+#define SYS_WATCHDOG_PET   97  /* (cap_sysinfo, timeout_ms) -> 0 */
 
-#define SYS_MAX            96
+#define SYS_MAX            98
 
 /* Diagnostic snapshot kinds for SYS_DIAG_TEXT */
 #define OLIVE_DIAG_KLOG    0
@@ -142,7 +145,8 @@ typedef enum {
 #define OLIVE_REBOOT_SAVELOG      1U
 #define OLIVE_REBOOT_TEST_PANIC   2U
 #define OLIVE_REBOOT_TEST_CORRUPT 3U
-#define OLIVE_REBOOT_TEST_PARTIAL 4U
+#define OLIVE_REBOOT_TEST_PARTIAL        4U
+#define OLIVE_REBOOT_TEST_DESKTOP_FREEZE 5U
 
 /* Boot module indices */
 #define OLIVE_MOD_SHELL      0

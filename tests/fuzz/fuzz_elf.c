@@ -71,12 +71,17 @@ bool process_vma_overlaps_locked(Process *proc, u64 va, usize size) {
     return false;
 }
 
+void *kmalloc(usize n) { return malloc(n); }
+void *kzalloc(usize n) { return calloc(1, n); }
+void kfree(void *p) { free(p); }
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     Process proc;
     memset(&proc, 0, sizeof(proc));
     proc.pml4_phys = 0x1000;
     u64 entry = 0;
     (void)elf_load_user(&proc, data, size, &entry);
+    elf_free_proc_syms(&proc);
     reset_pages();
     return 0;
 }

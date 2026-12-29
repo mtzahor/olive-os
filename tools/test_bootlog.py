@@ -250,8 +250,8 @@ def main() -> int:
         make_other_disk(other_img)
         other_sha_orig = sha256_file(other_img)
 
-        # ---- Scenario 1: Normal save + secret redaction + LOG.OLD rotation + other disk untouched ----
-        print("[BOOTLOG TEST] 1/4 Normal save, LOG.OLD rotation, secret redaction, second disk untouched...")
+        # ---- Scenario 1: Normal save + secret/MAC redaction + LOG.OLD rotation + other disk untouched ----
+        print("[BOOTLOG TEST] 1/5 Normal save, LOG.OLD rotation, secret & MAC redaction, second disk untouched...")
         esp1 = d / "esp_normal.img"
         shutil.copy2(src_img, esp1)
         out1, ok1 = run_qemu_sequence(
@@ -287,12 +287,19 @@ def main() -> int:
             return fail("normal_save", "Wi-Fi password LEAKED into boot log!", old_s)
         if "wifi connect TestNet [REDACTED]" not in old_s:
             return fail("normal_save", "missing redacted wifi connect line in LOG.OLD", old_s[-500:])
+        mac_re = re.compile(r"(?<![0-9a-fA-F:-])([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}(?![0-9a-fA-F:-])")
+        if "52:54:00:12:34:56" in old_s or "52:54:00:12:34:56" in txt_s:
+            return fail("normal_save", "NIC MAC address LEAKED into boot log!", old_s)
+        if mac_re.search(old_s) or mac_re.search(txt_s):
+            return fail("normal_save", "unredacted MAC address found in boot log!", old_s)
+        if "mac=[REDACTED-MAC]" not in old_s:
+            return fail("normal_save", "missing redacted MAC line in LOG.OLD", old_s[:1000])
         if f"boot_id={bid2}" not in txt_s or "seq=2" not in txt_s or "reason=CLEAN_REBOOT" not in txt_s:
             return fail("normal_save", "LOG.TXT does not contain boot2 log", txt_s[:500])
-        print(f"  [OK] LOG.OLD={len(log_old)}B (boot1 {bid1}), LOG.TXT={len(log_txt)}B (boot2 {bid2}), password redacted, other disk unchanged")
+        print(f"  [OK] LOG.OLD={len(log_old)}B (boot1 {bid1}), LOG.TXT={len(log_txt)}B (boot2 {bid2}), password & MAC redacted, other disk unchanged")
 
         # ---- Scenario 2: Panic save + second disk untouched ----
-        print("[BOOTLOG TEST] 2/4 Panic save + automatic warm reset + second disk untouched...")
+        print("[BOOTLOG TEST] 2/5 Panic save + automatic warm reset + second disk untouched...")
         esp2 = d / "esp_panic.img"
         shutil.copy2(src_img, esp2)
         out2, ok2 = run_qemu_sequence(
@@ -314,7 +321,7 @@ def main() -> int:
         print(f"  [OK] LOG.TXT={len(panic_log)}B captured kernel panic after auto warm reset, other disk unchanged")
 
         # ---- Scenario 3: Partial-write recovery ----
-        print("[BOOTLOG TEST] 3/4 Partly written log recovery...")
+        print("[BOOTLOG TEST] 3/5 Partly written log recovery...")
         esp3 = d / "esp_partial.img"
         shutil.copy2(src_img, esp3)
         out3, ok3 = run_qemu_sequence(
@@ -338,7 +345,7 @@ def main() -> int:
         print(f"  [OK] LOG.TXT={len(part_log)}B recovered committed prefix + trailing partial line")
 
         # ---- Scenario 4: Corrupted checksum ignored safely (existing LOG.TXT untouched) ----
-        print("[BOOTLOG TEST] 4/4 Corrupted checksum ignored safely (no disk write)...")
+        print("[BOOTLOG TEST] 4/5 Corrupted checksum ignored safely (no disk write)...")
         orig_log_bytes = part_log
         out4, ok4 = run_qemu_sequence(
             args.ovmf, esp3, other_img,
@@ -359,7 +366,37 @@ def main() -> int:
             return fail("corrupt_ignore", "existing LOG.TXT was modified despite bad checksum!", out4)
         print("  [OK] Corrupted log safely ignored; existing LOG.TXT and other disk byte-for-byte unchanged")
 
-    print("\n[BOOTLOG TEST OK] All persistent boot log scenarios passed (normal/rotate/redact, panic, partial, corrupt, second-disk isolation)!")
+        # ---- Scenario 5: Desktop-only freeze watchdog ----
+        print("[BOOTLOG TEST] 5/5 Desktop-only freeze watchdog (kernel alive, auto warm reset)...")
+        esp5 = d / "esp_wdt_desktop.img"
+        shutil.copy2(src_img, esp5)
+        out5, ok5 = run_qemu_sequence(
+            args.ovmf, esp5, other_img,
+            [(1, ["testfreezedesktop"]),
+             (2, ["bootlog", "shutdown"])],
+            timeout=110.0,
+        )
+        if not ok5:
+            return fail("desktop_watchdog", "QEMU did not exit cleanly with code 0 after watchdog reset", out5)
+        if sha256_file(other_img) != other_sha_orig:
+            return fail("desktop_watchdog", "second disk image was MODIFIED!", out5)
+        wd_log = read_fat32_root_file(esp5, "LOG.TXT")
+        if wd_log is None:
+            return fail("desktop_watchdog", "LOG.TXT missing after desktop watchdog reset", out5)
+        wd_s = wd_log.decode("utf-8", errors="replace")
+        if "reason=WATCHDOG" not in wd_s:
+            return fail("desktop_watchdog", "LOG.TXT missing reason=WATCHDOG", wd_s[-1000:])
+        if "[DESKTOP] Test freeze requested" not in wd_s:
+            return fail("desktop_watchdog", "LOG.TXT missing desktop test freeze marker", wd_s[-1000:])
+        m_wd = re.search(r"\[WATCHDOG\] Desktop hang detected .*?kernel_pets=(\d+).*?commit=([^\s)]+)", wd_s)
+        if not m_wd:
+            return fail("desktop_watchdog", "LOG.TXT missing desktop watchdog hang message", wd_s[-1000:])
+        kpets = int(m_wd.group(1))
+        if kpets < 2:
+            return fail("desktop_watchdog", f"expected kernel_pets >= 2 while desktop froze, got {kpets}", wd_s[-1000:])
+        print(f"  [OK] LOG.TXT={len(wd_log)}B captured desktop-only hang (kernel_pets={kpets}, commit={m_wd.group(2)})")
+
+    print("\n[BOOTLOG TEST OK] All persistent boot log scenarios passed (normal/rotate/redact+MAC, panic, partial, corrupt, desktop watchdog, second-disk isolation)!")
     return 0
 
 

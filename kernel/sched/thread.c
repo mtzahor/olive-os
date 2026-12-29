@@ -63,7 +63,8 @@ Thread *thread_create_user(const char *name, Process *proc, u64 entry_va, u64 us
     Thread *t = alloc_base_thread(name, proc, true);
     if (!t) return NULL;
     t->user_entry = entry_va;
-    t->user_rsp = user_rsp & ~0xFULL;
+    /* Preserve 16n for ELF _start and 16n+8 for C thread entrypoints */
+    t->user_rsp = user_rsp & ~0x7ULL;
     t->user_arg = arg;
     sched_add_thread(t);
     return t;

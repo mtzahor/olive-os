@@ -16,6 +16,16 @@ int main(void) {
     g_memset(&g_net_status, 0, sizeof(g_net_status));
     sys_sysinfo(INIT_CAP_SYSINFO, &g_sysinfo);
     sys_gpu_info(INIT_CAP_SYSINFO, &g_gpu_info);
+    {
+        OliveCapStat sys_st;
+        if (sys_cap_stat(INIT_CAP_SYSINFO, &sys_st) != OLIVE_OK ||
+            (sys_st.rights & RIGHT_MMIO) != 0 ||
+            sys_mmio_create(INIT_CAP_SYSINFO, 0xFE000000ULL, 4096) != OLIVE_ERR_ACCESS) {
+            u_print("[DESKTOP] ERROR: desktop unexpectedly has MMIO create right!\n");
+            sys_exit(4);
+        }
+        u_print("[DESKTOP] MMIO create right absent (OLIVE_ERR_ACCESS verified)\n");
+    }
     g_boot_ns = sys_get_time_ns();
 
     OliveCapStat st;
@@ -113,10 +123,16 @@ int main(void) {
     u_print(", multi-proc=16)\n");
 
     OliveInputEvent evs[32];
+    sys_watchdog_pet(INIT_CAP_SYSINFO, 20000ULL);
+    u64 last_wd_pet = sys_get_time_ns();
     for (;;) {
         u64 wait_ms = wm_is_animating() ? 8 : 16;
         i64 n = sys_input_poll(INIT_CAP_CONSOLE, evs, 32, wait_ms);
         u64 now = sys_get_time_ns();
+        if (now - last_wd_pet >= 500000000ULL) {
+            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+            last_wd_pet = now;
+        }
         for (i64 i = 0; i < n; i++) {
             wm_handle_event(&evs[i]);
         }

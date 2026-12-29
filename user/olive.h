@@ -78,6 +78,12 @@ static inline NORETURN void sys_exit(i64 code) {
     for (;;) {}
 }
 static inline u64 sys_get_time_ns(void) { return (u64)syscall4(SYS_GET_TIME_NS, 0, 0, 0, 0); }
+static inline u64 sys_get_wall_time_sec(void) {
+    return (u64)syscall4(SYS_GET_WALL_TIME, 0, 0, 0, 0);
+}
+static inline i64 sys_watchdog_pet(u32 sysinfo_cap, u64 timeout_ms) {
+    return syscall4(SYS_WATCHDOG_PET, sysinfo_cap, timeout_ms, 0, 0);
+}
 static inline i64 sys_sysinfo(u32 cap, OliveSysInfo *out) {
     return syscall4(SYS_SYSINFO, cap, (u64)out, 0, 0);
 }

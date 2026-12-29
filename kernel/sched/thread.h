@@ -55,6 +55,8 @@ typedef struct Thread {
     u8 fpu_state[512] __attribute__((aligned(16)));
 } Thread;
 
+STATIC_ASSERT((__builtin_offsetof(Thread, fpu_state) % 16) == 0, "Thread.fpu_state must be 16-byte aligned");
+
 Thread *thread_create_kernel(const char *name, KernelThreadFn fn, void *arg);
 Thread *thread_create_user(const char *name, Process *proc, u64 entry_va, u64 user_rsp, u64 arg);
 void    thread_exit_current(i64 code) NORETURN;

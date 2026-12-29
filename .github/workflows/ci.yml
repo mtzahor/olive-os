@@ -33,12 +33,16 @@ jobs:
       - name: Run QEMU persistent boot log test suite
         run: make bootlog-test
 
-      - name: Upload built image
+      - name: Upload built image and matching ELFs
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: olive-esp-img
-          path: build/olive-esp.img
+          path: |
+            build/olive-esp.img
+            build/BOOTX64.EFI
+            build/*.elf
+            build/BUILDID.TXT
           retention-days: 7
 
   security-fuzz-fault-smoke:

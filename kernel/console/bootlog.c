@@ -5,7 +5,12 @@
 #include "acpi/acpi.h"
 #include "acpi/apic.h"
 #include "time/timer.h"
+#include "proc/elf_load.h"
 #include "lib/string.h"
+
+#ifndef OLIVE_BUILD_COMMIT
+#define OLIVE_BUILD_COMMIT "unknown"
+#endif
 
 static OliveBootLogBootInfo g_info;
 static bool g_active = false;
@@ -21,10 +26,15 @@ static u64 g_boot_seq = 1;
 static char g_line[LINE_BUF_CAP];
 static usize g_line_len = 0;
 
-/* Watchdog state (atomic updates from heartbeat_thread & timer_irq_handler) */
+/* Watchdog state (atomic updates from heartbeat_thread, desktop, & timer_irq_handler) */
 static volatile u32 g_wd_enabled = 0;
 static volatile u64 g_wd_timeout_ticks = 0;
 static volatile u64 g_wd_missed_ticks = 0;
+static volatile u64 g_wd_kernel_pets = 0;
+static volatile u32 g_wd_desktop_enabled = 0;
+static volatile u64 g_wd_desktop_timeout_ticks = 0;
+static volatile u64 g_wd_desktop_missed_ticks = 0;
+static volatile u64 g_wd_desktop_pets = 0;
 static volatile u32 g_wd_fired = 0;
 
 static u64 splitmix64(u64 x) {
@@ -115,16 +125,46 @@ static bool match_ci_at(const char *buf, usize len, usize pos, const char *needl
     return true;
 }
 
-/* Redact passwords in "wifi connect <ssid> <password>" lines before storing in RAM log */
+static bool is_hex_ch(char c) {
+    return (c >= '0' && c <= '9') ||
+           (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+
+static bool is_mac_at(const char *buf, usize len, usize pos) {
+    if (pos + 17 > len) return false;
+    char sep = buf[pos + 2];
+    if (sep != ':' && sep != '-') return false;
+    if (pos > 0) {
+        char prev = buf[pos - 1];
+        if (is_hex_ch(prev) || prev == ':' || prev == '-') return false;
+    }
+    if (pos + 17 < len) {
+        char next = buf[pos + 17];
+        if (is_hex_ch(next) || next == ':' || next == '-') return false;
+    }
+    for (usize g = 0; g < 6; g++) {
+        usize off = pos + g * 3;
+        if (!is_hex_ch(buf[off]) || !is_hex_ch(buf[off + 1])) return false;
+        if (g < 5 && buf[off + 2] != sep) return false;
+    }
+    return true;
+}
+
+/* Redact Wi-Fi passwords and MAC addresses before storing lines in RAM boot log */
 static void sanitize_and_emit_line_locked(void) {
     if (g_line_len == 0) return;
+
+    /* Stage 1: redact password in "wifi connect <ssid> <password>" */
+    char stage1[LINE_BUF_CAP + 16];
+    usize s1_len = 0;
+    bool redacted_wifi = false;
     static const char k_wifi[] = "wifi connect ";
     const usize kw_len = sizeof(k_wifi) - 1;
     for (usize i = 0; i + kw_len <= g_line_len; i++) {
         if (!match_ci_at(g_line, g_line_len, i, k_wifi)) continue;
         usize p = i + kw_len;
         while (p < g_line_len && (g_line[p] == ' ' || g_line[p] == '\t')) p++;
-        /* Skip SSID token (supports quoted SSID) */
         if (p < g_line_len && (g_line[p] == '"' || g_line[p] == '\'')) {
             char q = g_line[p++];
             while (p < g_line_len && g_line[p] != q) p++;
@@ -135,20 +175,35 @@ static void sanitize_and_emit_line_locked(void) {
         }
         while (p < g_line_len && (g_line[p] == ' ' || g_line[p] == '\t')) p++;
         if (p < g_line_len && g_line[p] != '\n' && g_line[p] != '\r') {
-            /* Replace password token through end of token with [REDACTED] */
-            char clean[LINE_BUF_CAP + 16];
-            usize cp = 0;
-            for (usize k = 0; k < p && cp < sizeof(clean) - 16; k++) clean[cp++] = g_line[k];
+            for (usize k = 0; k < p && s1_len < sizeof(stage1) - 16; k++) stage1[s1_len++] = g_line[k];
             const char *red = "[REDACTED]";
-            for (usize k = 0; red[k] && cp < sizeof(clean) - 2; k++) clean[cp++] = red[k];
-            if (g_line[g_line_len - 1] == '\n' && cp < sizeof(clean)) clean[cp++] = '\n';
-            append_raw_bytes_locked((const u8 *)clean, cp);
-            g_line_len = 0;
-            return;
+            for (usize k = 0; red[k] && s1_len < sizeof(stage1) - 2; k++) stage1[s1_len++] = red[k];
+            if (g_line[g_line_len - 1] == '\n' && s1_len < sizeof(stage1)) stage1[s1_len++] = '\n';
+            redacted_wifi = true;
+            break;
         }
         break;
     }
-    append_raw_bytes_locked((const u8 *)g_line, g_line_len);
+    if (!redacted_wifi) {
+        for (usize k = 0; k < g_line_len && s1_len < sizeof(stage1); k++) stage1[s1_len++] = g_line[k];
+    }
+
+    /* Stage 2: redact MAC addresses (XX:XX:XX:XX:XX:XX or XX-XX-XX-XX-XX-XX) */
+    char stage2[LINE_BUF_CAP + 16];
+    usize s2_len = 0;
+    static const char k_mac_red[] = "[REDACTED-MAC]";
+    const usize mr_len = sizeof(k_mac_red) - 1;
+    usize idx = 0;
+    while (idx < s1_len && s2_len < sizeof(stage2)) {
+        if (is_mac_at(stage1, s1_len, idx) && s2_len + mr_len <= sizeof(stage2)) {
+            for (usize k = 0; k < mr_len; k++) stage2[s2_len++] = k_mac_red[k];
+            idx += 17;
+        } else {
+            stage2[s2_len++] = stage1[idx++];
+        }
+    }
+
+    append_raw_bytes_locked((const u8 *)stage2, s2_len);
     g_line_len = 0;
 }
 
@@ -378,22 +433,61 @@ void bootlog_watchdog_enable(u64 timeout_ticks) {
 
 void bootlog_watchdog_disable(void) {
     __atomic_store_n(&g_wd_enabled, 0U, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_wd_desktop_enabled, 0U, __ATOMIC_SEQ_CST);
 }
 
 void bootlog_watchdog_pet(void) {
     __atomic_store_n(&g_wd_missed_ticks, 0ULL, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&g_wd_kernel_pets, 1ULL, __ATOMIC_RELAXED);
+}
+
+void bootlog_desktop_watchdog_pet(u64 timeout_ms) {
+    __atomic_store_n(&g_wd_desktop_missed_ticks, 0ULL, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&g_wd_desktop_pets, 1ULL, __ATOMIC_RELAXED);
+    if (timeout_ms > 0ULL) {
+        if (timeout_ms < 3000ULL) timeout_ms = 3000ULL;
+        if (timeout_ms > 120000ULL) timeout_ms = 120000ULL;
+        u64 ticks = (timeout_ms * (u64)TIMER_HZ) / 1000ULL;
+        if (ticks == 0ULL) ticks = 1ULL;
+        __atomic_store_n(&g_wd_desktop_timeout_ticks, ticks, __ATOMIC_SEQ_CST);
+    } else if (__atomic_load_n(&g_wd_desktop_timeout_ticks, __ATOMIC_RELAXED) == 0ULL) {
+        __atomic_store_n(&g_wd_desktop_timeout_ticks, 20ULL * (u64)TIMER_HZ, __ATOMIC_SEQ_CST);
+    }
+    __atomic_store_n(&g_wd_desktop_enabled, 1U, __ATOMIC_SEQ_CST);
 }
 
 void bootlog_watchdog_tick(u64 rip) {
-    if (!__atomic_load_n(&g_wd_enabled, __ATOMIC_RELAXED)) return;
-    u64 missed = __atomic_add_fetch(&g_wd_missed_ticks, 1ULL, __ATOMIC_RELAXED);
-    u64 limit = __atomic_load_n(&g_wd_timeout_ticks, __ATOMIC_RELAXED);
-    if (limit > 0 && missed >= limit) {
-        if (__atomic_exchange_n(&g_wd_fired, 1U, __ATOMIC_SEQ_CST) == 0) {
-            __atomic_store_n(&g_wd_enabled, 0U, __ATOMIC_SEQ_CST);
-            kprintf("\n[WATCHDOG] Hang detected (no heartbeat for %lus, rip=0x%016lx) — triggering warm reset\n",
-                    limit / TIMER_HZ, rip);
-            bootlog_warm_reset(OLIVE_BOOTLOG_FLAG_WATCHDOG);
+    if (__atomic_load_n(&g_wd_enabled, __ATOMIC_RELAXED)) {
+        u64 missed = __atomic_add_fetch(&g_wd_missed_ticks, 1ULL, __ATOMIC_RELAXED);
+        u64 limit = __atomic_load_n(&g_wd_timeout_ticks, __ATOMIC_RELAXED);
+        if (limit > 0 && missed >= limit) {
+            if (__atomic_exchange_n(&g_wd_fired, 1U, __ATOMIC_SEQ_CST) == 0) {
+                __atomic_store_n(&g_wd_enabled, 0U, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&g_wd_desktop_enabled, 0U, __ATOMIC_SEQ_CST);
+                char sym[96];
+                u64 sym_off = 0;
+                bool has_sym = elf_resolve_kernel_symbol(rip, sym, sizeof(sym), &sym_off);
+                kprintf("\n[WATCHDOG] Hang detected (no heartbeat for %lus, rip=0x%016lx (%s+0x%lx), commit=%s) — triggering warm reset\n",
+                        limit / TIMER_HZ, rip, has_sym ? sym : "<unknown>", has_sym ? sym_off : 0ULL, OLIVE_BUILD_COMMIT);
+                bootlog_warm_reset(OLIVE_BOOTLOG_FLAG_WATCHDOG);
+            }
+        }
+    }
+    if (__atomic_load_n(&g_wd_desktop_enabled, __ATOMIC_RELAXED)) {
+        u64 dmissed = __atomic_add_fetch(&g_wd_desktop_missed_ticks, 1ULL, __ATOMIC_RELAXED);
+        u64 dlimit = __atomic_load_n(&g_wd_desktop_timeout_ticks, __ATOMIC_RELAXED);
+        if (dlimit > 0 && dmissed >= dlimit) {
+            if (__atomic_exchange_n(&g_wd_fired, 1U, __ATOMIC_SEQ_CST) == 0) {
+                __atomic_store_n(&g_wd_enabled, 0U, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&g_wd_desktop_enabled, 0U, __ATOMIC_SEQ_CST);
+                char sym[96];
+                u64 sym_off = 0;
+                bool has_sym = elf_resolve_kernel_symbol(rip, sym, sizeof(sym), &sym_off);
+                u64 kpets = __atomic_load_n(&g_wd_kernel_pets, __ATOMIC_RELAXED);
+                kprintf("\n[WATCHDOG] Desktop hang detected (no desktop heartbeat for %lus, kernel_pets=%lu, rip=0x%016lx (%s+0x%lx), commit=%s) — triggering warm reset\n",
+                        dlimit / TIMER_HZ, kpets, rip, has_sym ? sym : "<unknown>", has_sym ? sym_off : 0ULL, OLIVE_BUILD_COMMIT);
+                bootlog_warm_reset(OLIVE_BOOTLOG_FLAG_WATCHDOG);
+            }
         }
     }
 }
@@ -450,10 +544,23 @@ usize bootlog_status_text(char *buf, usize cap) {
     if (g_info.efi_mem_type == 0xFFFFFFFFU) app_str(buf, &p, cap, "none");
     else app_u64_dec(buf, &p, cap, g_info.efi_mem_type);
     app_str(buf, &p, cap, "  watchdog=");
-    if (__atomic_load_n(&g_wd_enabled, __ATOMIC_RELAXED)) {
-        app_str(buf, &p, cap, "armed (");
-        app_u64_dec(buf, &p, cap, __atomic_load_n(&g_wd_timeout_ticks, __ATOMIC_RELAXED) / TIMER_HZ);
-        app_str(buf, &p, cap, "s)\n");
+    if (__atomic_load_n(&g_wd_enabled, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&g_wd_desktop_enabled, __ATOMIC_RELAXED)) {
+        app_str(buf, &p, cap, "armed (kernel=");
+        if (__atomic_load_n(&g_wd_enabled, __ATOMIC_RELAXED)) {
+            app_u64_dec(buf, &p, cap, __atomic_load_n(&g_wd_timeout_ticks, __ATOMIC_RELAXED) / TIMER_HZ);
+            app_str(buf, &p, cap, "s");
+        } else {
+            app_str(buf, &p, cap, "off");
+        }
+        app_str(buf, &p, cap, ", desktop=");
+        if (__atomic_load_n(&g_wd_desktop_enabled, __ATOMIC_RELAXED)) {
+            app_u64_dec(buf, &p, cap, __atomic_load_n(&g_wd_desktop_timeout_ticks, __ATOMIC_RELAXED) / TIMER_HZ);
+            app_str(buf, &p, cap, "s");
+        } else {
+            app_str(buf, &p, cap, "off");
+        }
+        app_str(buf, &p, cap, ")\n");
     } else {
         app_str(buf, &p, cap, "off\n");
     }

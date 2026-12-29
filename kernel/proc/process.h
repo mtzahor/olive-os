@@ -13,6 +13,12 @@ typedef struct {
     bool       used;
 } ProcessVma;
 
+typedef struct {
+    u64 addr;
+    u32 size;
+    u32 name_off;
+} ElfFuncSym;
+
 typedef struct Process {
     CapObject header;
     Spinlock lock;
@@ -28,6 +34,10 @@ typedef struct Process {
     volatile i64  exit_code;
     volatile u64  fault_rip;
     volatile u64  fault_cr2;
+    ElfFuncSym *syms;
+    u32         sym_count;
+    char       *sym_names;
+    usize       sym_names_size;
     CapTable caps;
     ProcessVma vmas[PROC_MAX_VMAS];
 } Process;

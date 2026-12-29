@@ -1,4 +1,5 @@
 #include "process.h"
+#include "elf_load.h"
 #include "sched/sched.h"
 #include "mm/heap.h"
 #include "mm/pmm.h"
@@ -12,6 +13,7 @@ static void process_destroy(CapObject *obj) {
     cap_table_destroy(&p->caps);
     vmm_destroy_user_pml4(p->pml4_phys);
     process_release_all_vmas(p);
+    elf_free_proc_syms(p);
     kfree(p);
 }
 

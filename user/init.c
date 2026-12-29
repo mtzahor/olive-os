@@ -134,6 +134,12 @@ int main(void) {
         check(syscall4(SYS_REBOOT, (u32)ro_sys, 0, 0, 0) == OLIVE_ERR_ACCESS,
               "RO sysinfo denied reboot");
         check(sys_cap_close((u32)ro_sys) == OLIVE_OK, "close ro_sys");
+        i64 no_mmio = sys_cap_dup(INIT_CAP_SYSINFO,
+                                  RIGHT_READ | RIGHT_WRITE | RIGHT_MAP | RIGHT_DUPLICATE | RIGHT_GRANT);
+        check(no_mmio > 0, "cap_dup attenuate sysinfo without RIGHT_MMIO");
+        check(sys_mmio_create((u32)no_mmio, 0xFE000000ULL, 4096) == OLIVE_ERR_ACCESS,
+              "SYSINFO without RIGHT_MMIO denied mmio_create");
+        check(sys_cap_close((u32)no_mmio) == OLIVE_OK, "close no_mmio");
         check(sys_mmio_create(INIT_CAP_SYSINFO, 0x200000ULL, 4096) == OLIVE_ERR_INVAL,
               "full sysinfo still denied mapping physical RAM");
         u_print("[INIT] PASS: SYSINFO rights enforcement & physical RAM exclusion\n");

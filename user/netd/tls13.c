@@ -139,7 +139,7 @@ bool tls_connect(TlsConn *tls, TcpConn *tcp, const char *sni_host, char *err_out
     return tls_connect_ex(tls, tcp, sni_host,
                           tls_default_trust_anchors(),
                           tls_default_trust_anchor_count(),
-                          0, err_out, err_cap);
+                          sys_get_wall_time_sec(), err_out, err_cap);
 }
 
 bool tls_connect_ex(TlsConn *tls, TcpConn *tcp, const char *sni_host,
@@ -149,6 +149,10 @@ bool tls_connect_ex(TlsConn *tls, TcpConn *tcp, const char *sni_host,
     tls->tcp = tcp;
     if (!sni_host || !sni_host[0]) {
         n_strcpy_lim(err_out, "Missing hostname for TLS verification", err_cap);
+        return false;
+    }
+    if (now_epoch < TLS_MIN_VALID_EPOCH) {
+        n_strcpy_lim(err_out, "Missing or invalid wall-clock time for TLS", err_cap);
         return false;
     }
 

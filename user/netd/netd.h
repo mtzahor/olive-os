@@ -234,6 +234,8 @@ typedef struct {
     u32       san_ip[X509_MAX_SAN_IP];
 } X509Cert;
 
+#define TLS_MIN_VALID_EPOCH 1704067200ULL /* 2024-01-01T00:00:00Z */
+
 typedef struct {
     const char *name;
     const u8   *subject_dn;

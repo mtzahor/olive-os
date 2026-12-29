@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import select
 import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 REQUIRED_MARKERS = [
     "[TEST] WiFi crypto (PBKDF2, PRF-384, AES-KW, AES-CCMP): PASS",
@@ -112,6 +114,10 @@ REQUIRED_MARKERS = [
     "keep-mv",
     "2 b",
     "SED_OK",
+    "[TIME] Wall clock:",
+    "[DESKTOP] MMIO create right absent (OLIVE_ERR_ACCESS verified)",
+    "SSE2 worker stack align PASS",
+    "[BENCH3D] SDF multi-thread frame OK",
     "Shutting down...",
 ]
 
@@ -212,7 +218,7 @@ def main() -> int:
         "printf '10 a\\n2 b\\n' | sort -n | head -n 1",
         "printf 'hi\\nfoo\\n' | sed -n 's/foo/sed_ok/p' | tr a-z A-Z",
         "rm -f /tmp/hello /tmp/arr.c /tmp/fix.c /tmp/mvf",
-        "open calc; open monitor; open bench3d; sleep 1; kill bench3d; kill calc; shutdown",
+        "open calc; open monitor; open bench3d sdf; sleep 2; kill bench3d; kill calc; shutdown",
     ]
     cmd_idx = 0
     last_send = 0.0
@@ -274,6 +280,15 @@ def main() -> int:
                 proc.wait()
 
     missing = [m for m in REQUIRED_MARKERS if m not in full]
+    m_wc = re.search(r"\[TIME\] Wall clock:\s*(\d+)\s*UTC\s*\(source=(\w+)\)", full)
+    if not m_wc or int(m_wc.group(1)) < 1704067200 or m_wc.group(2) == "UNAVAILABLE":
+        missing.append("valid [TIME] Wall clock (epoch >= 1704067200, source != UNAVAILABLE)")
+    m_fault = re.search(r"\[FAULT\] pid=2 \(selftest-pf\).*?\(([^<)][^)]*\+0x[0-9a-f]+)\).*?commit=([^\s]+)", full)
+    if not m_fault:
+        missing.append("[FAULT] selftest-pf symbol name (<sym>+0x<off>) and commit=<hash>")
+    sym_latest = Path("symbols/latest")
+    if not (sym_latest / "apps.elf").is_file() or not (sym_latest / "kernel.elf").is_file() or not (sym_latest / "BUILDID.TXT").is_file():
+        missing.append("symbols/latest archived ELF files & BUILDID.TXT")
     if missing or "[PANIC]" in full or "[INIT] FAIL:" in full:
         print("\n[TEST FAILED] Missing markers:", missing, file=sys.stderr)
         return 1

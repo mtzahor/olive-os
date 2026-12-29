@@ -262,11 +262,40 @@ static void cmd_ipcbench(void) {
     term_println_c(line, 1);
 }
 
+static u8 g_fpu_worker_stack[8192] __attribute__((aligned(16)));
+static volatile i32 g_fpu_worker_ok = 0;
+
+static void fpu_align_worker(u64 arg) {
+    (void)arg;
+    u64 rsp_val = 0;
+    __asm__ volatile("mov %%rsp, %0" : "=r"(rsp_val));
+    float __attribute__((aligned(16))) src[4] = { 1.5f, 2.5f, 3.5f, 4.5f };
+    float __attribute__((aligned(16))) dst[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    __asm__ volatile("movaps %1, %%xmm0\n\tmovaps %%xmm0, %0" : "=m"(dst) : "m"(src) : "xmm0");
+    bool aligned = ((rsp_val & 0xFULL) == 0ULL || (rsp_val & 0xFULL) == 8ULL);
+    if (aligned && dst[0] == 1.5f && dst[3] == 4.5f) {
+        g_fpu_worker_ok = 1;
+    }
+    sys_exit(g_fpu_worker_ok ? 0 : 1);
+}
+
 static void cmd_fputest(void) {
     volatile double a = 3.14159265358979, b = 2.71828182845904;
     double c = a * b + 1.0;
     i64 chk = (i64)(c * 1000.0);
     term_println_c(chk == 9539 ? "  SSE2/FPU PASS (pi*e+1 = 9.5397)" : "  SSE2/FPU FAIL", chk == 9539 ? 1 : 5);
+    g_fpu_worker_ok = 0;
+    u32 tcap = 0;
+    if (sys_thread_create(fpu_align_worker,
+                          (u64)(uintptr_t)(g_fpu_worker_stack + sizeof(g_fpu_worker_stack)),
+                          0, &tcap) == OLIVE_OK && tcap != 0) {
+        i64 rc = sys_thread_join(tcap);
+        sys_cap_close(tcap);
+        term_println_c(rc == 0 && g_fpu_worker_ok ? "  SSE2 worker stack align PASS" : "  SSE2 worker stack align FAIL",
+                       rc == 0 && g_fpu_worker_ok ? 1 : 5);
+    } else {
+        term_println_c("  SSE2 worker stack align FAIL (spawn)", 5);
+    }
 }
 
 static void cmd_gpubench(void) {
@@ -828,6 +857,8 @@ static void cmd_sectest(void) {
                        "RO sysinfo rejects gpu_ctl map_flip_buf", &fails);
             sec_expect(sys_audio_ctl((u32)ro_sys, OLIVE_AUDIO_OP_SET_MUTE, 1, 0) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects audio_ctl set_mute", &fails);
+            sec_expect(sys_watchdog_pet((u32)ro_sys, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects watchdog_pet", &fails);
             sys_cap_close((u32)ro_sys);
         }
     }
@@ -1326,6 +1357,9 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
     } else if (u_strcmp(c, "testpartial") == 0) {
         term_println_c("Writing partial tail line and warm resetting...", 4);
         app_send_action(ACT_BOOTLOG_TEST, OLIVE_REBOOT_TEST_PARTIAL, NULL);
+    } else if (u_strcmp(c, "testfreezedesktop") == 0) {
+        term_println_c("Freezing desktop compositor only (watchdog test)...", 3);
+        app_send_action(ACT_BOOTLOG_TEST, OLIVE_REBOOT_TEST_DESKTOP_FREEZE, NULL);
     }
     else if (u_strcmp(c, "ipcbench") == 0) cmd_ipcbench();
     else if (u_strcmp(c, "fputest") == 0) cmd_fputest();
@@ -1337,7 +1371,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
     else if (u_strcmp(c, "curl") == 0) cmd_curl(argc >= 2 ? argv[1] : "");
     else if (u_strcmp(c, "open") == 0) {
         int id = argc >= 2 ? find_app_id(argv[1]) : -1;
-        if (id >= 0) app_open_app((AppId)id, NULL);
+        if (id >= 0) app_open_app((AppId)id, argc >= 3 ? argv[2] : NULL);
         else term_println_c("  unknown app (type 'apps')", 4);
     } else if (u_strcmp(c, "kill") == 0) {
         int id = argc >= 2 ? find_app_id(argv[1]) : -1;

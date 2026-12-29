@@ -177,6 +177,10 @@ static void serial_rx_thread(void *arg) {
     }
 }
 
+#ifndef OLIVE_BUILD_COMMIT
+#define OLIVE_BUILD_COMMIT "unknown"
+#endif
+
 static void heartbeat_thread(void *arg) {
     (void)arg;
     u64 secs = 0;
@@ -202,7 +206,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
 
     fb_set_colors(0xA8C66C, 0x141712);
     kprintf("============================================================\n");
-    kprintf("  Olive Microkernel (x86_64 UEFI, capability IPC)\n");
+    kprintf("  Olive Microkernel (x86_64 UEFI, capability IPC, commit=%s)\n", OLIVE_BUILD_COMMIT);
     kprintf("============================================================\n");
     fb_set_colors(0xD8E2C8, 0x141712);
 
@@ -232,6 +236,9 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     pmm_init(bi);
     vmm_init();
     heap_init();
+    if (bi->kernel_elf_phys != 0 && bi->kernel_elf_size > 0) {
+        elf_load_kernel_syms((const u8 *)phys_to_virt(bi->kernel_elf_phys), (usize)bi->kernel_elf_size);
+    }
     bootlog_init(bi);
     if (bi->fb.virt_base != 0 && bi->fb.size_bytes != 0) {
         vmm_upgrade_fb_wc(bi->fb.virt_base, bi->fb.size_bytes);
@@ -263,6 +270,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     apic_init();
     smp_init_bsp();
     timer_init();
+    timer_init_wall_clock(bi);
     bootsplash_stage(2);
     kprintf("[APIC] Mode=%s  BSP APIC ID=%u  Detected cores=%u\n",
             apic_is_x2apic() ? "x2APIC" : "xAPIC",
@@ -271,6 +279,8 @@ NORETURN void kmain(const OliveBootInfo *bi) {
             timer_has_hpet() ? "active" : "absent",
             timer_tsc_freq_hz() / 1000000ULL,
             timer_freq_hz());
+    kprintf("[TIME] Wall clock: %lu UTC (source=%s)\n",
+            timer_wall_unix_sec(), timer_wall_clock_source());
 
     syscalls_set_fb_info(&bi->fb);
     syscalls_set_shell_module(bi->shell_phys_base, bi->shell_size);
@@ -307,7 +317,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
                                 RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_GRANT));
     kassert(cap_table_insert_at(&init_proc->caps, INIT_CAP_SYSINFO, &g_cap_sysinfo,
                                 RIGHT_READ | RIGHT_WRITE | RIGHT_SEND | RIGHT_RECV |
-                                RIGHT_MAP | RIGHT_DUPLICATE | RIGHT_GRANT));
+                                RIGHT_MAP | RIGHT_MMIO | RIGHT_DUPLICATE | RIGHT_GRANT));
     cap_obj_ref(&init_proc->header);
     kassert(cap_table_insert_at(&init_proc->caps, INIT_CAP_SELF, &init_proc->header,
                                 RIGHT_READ | RIGHT_DUPLICATE));

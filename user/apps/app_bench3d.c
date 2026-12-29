@@ -34,6 +34,9 @@ typedef struct {
     u8        worker_stacks[B3D_MAX_WORKERS][B3D_STACK_BYTES] __attribute__((aligned(16)));
 } BenchWs;
 
+_Static_assert((__builtin_offsetof(BenchWs, worker_stacks) % 16) == 0, "worker_stacks must be 16-byte aligned");
+_Static_assert((B3D_STACK_BYTES % 16) == 0, "B3D_STACK_BYTES must be 16-byte aligned");
+
 typedef struct {
     bool   active;
     u32    thr_cap;
@@ -84,7 +87,8 @@ static volatile u32 g_cur_scene = 0; /* 0=Crystal, 1=Storm, 2=SDF, 3=Xe HW */
 
 static bool   g_use_mt      = true;
 static u32    g_stress      = 1;     /* 0=1x, 1=2x, 2=4x */
-static bool   g_paused      = false;
+static bool   g_paused        = false;
+static bool   g_logged_sdf_mt = false;
 static float  g_time        = 0.0f;
 static u64    g_last_ns     = 0;
 static u64    g_fps_win_ns  = 0;
@@ -895,6 +899,9 @@ static void bench3d_init(void) {
             sys_cap_close((u32)vmo);
         }
     }
+    if (g_shm && u_strcmp(g_shm->open_arg, "sdf") == 0) {
+        g_cur_scene = 2;
+    }
     g_last_ns = sys_get_time_ns();
     g_fps_win_ns = g_last_ns;
     app_set_tick(16);
@@ -988,6 +995,10 @@ static void bench3d_draw(i32 w, i32 h) {
             g_sdf_time = g_time;
             g_sdf_step = (g_stress == 2) ? 1 : 2;
             run_bands_parallel(1U);
+            if (!g_logged_sdf_mt && g_worker_cnt > 0 && g_use_mt) {
+                g_logged_sdf_mt = true;
+                u_print("[BENCH3D] SDF multi-thread frame OK\n");
+            }
         } else {
             g_tri_cnt = 0;
             if (g_cur_scene == 0) build_scene_crystal();

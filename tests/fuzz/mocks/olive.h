@@ -6,6 +6,7 @@
 #include <olive/acpi.h>
 
 u64  sys_get_time_ns(void);
+u64  sys_get_wall_time_sec(void);
 i64  sys_entropy(u8 *buf, usize len);
 i64  sys_boot_mod_info(u32 cap, u32 idx, u64 *size_out);
 i64  sys_boot_mod_read(u32 cap, u32 idx, void *buf, usize max_len);

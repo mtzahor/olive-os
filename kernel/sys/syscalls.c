@@ -530,7 +530,12 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
     case SYS_THREAD_CREATE: {
         if (a0 == 0 || a0 >= 0x0000800000000000ULL) return OLIVE_ERR_INVAL;
         if (a1 == 0 || a1 >= 0x0000800000000000ULL) return OLIVE_ERR_INVAL;
-        Thread *t = thread_create_user("user-worker", proc, a0, a1, a2);
+        u64 sp = ALIGN_DOWN(a1, 16ULL);
+        if (sp < 0x2000ULL) return OLIVE_ERR_INVAL;
+        sp -= 8ULL;
+        u64 guard_ret = 0ULL;
+        if (!copy_to_user(proc, sp, &guard_ret, sizeof(guard_ret))) return OLIVE_ERR_FAULT;
+        Thread *t = thread_create_user("user-worker", proc, a0, sp, a2);
         if (!t) return OLIVE_ERR_NOMEM;
         u32 h = cap_table_insert(&proc->caps, &t->header, RIGHT_WAIT | RIGHT_READ | RIGHT_DUPLICATE);
         if (!h) {
@@ -837,7 +842,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_MMIO_CREATE: {
         CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE | RIGHT_MAP, &s);
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE | RIGHT_MMIO, &s);
         if (rc != OLIVE_OK) return rc;
         MmioCapObj *m = mmio_cap_create(a1, (usize)a2);
         if (!m) return OLIVE_ERR_INVAL;
@@ -1336,6 +1341,17 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         if (rc != OLIVE_OK) return rc;
         if (a1 > OLIVE_REBOOT_TEST_PARTIAL) return OLIVE_ERR_INVAL;
         do_acpi_reboot_mode(a1);
+    }
+
+    case SYS_GET_WALL_TIME:
+        return (i64)timer_wall_unix_sec();
+
+    case SYS_WATCHDOG_PET: {
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE, &s);
+        if (rc != OLIVE_OK) return rc;
+        bootlog_desktop_watchdog_pet(a1);
+        return OLIVE_OK;
     }
 
     default:
