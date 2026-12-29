@@ -62,8 +62,8 @@ static u16  g_pid = 0;
 static u8   g_mac[6];
 static const char *g_name = "none";
 
-static E1000RxDesc *g_rx_descs = NULL;
-static E1000TxDesc *g_tx_descs = NULL;
+static volatile E1000RxDesc *g_rx_descs = NULL;
+static volatile E1000TxDesc *g_tx_descs = NULL;
 static u8  *g_rx_bufs[E1000_NUM_RX];
 static u8  *g_tx_bufs[E1000_NUM_TX];
 static u32  g_rx_cur = 0;
@@ -181,8 +181,8 @@ bool e1000_init(void) {
     u64 tx_desc_phys = pmm_alloc_zero_below(0x100000000ULL);
     if (!rx_desc_phys || !tx_desc_phys) return false;
 
-    g_rx_descs = (E1000RxDesc *)phys_to_virt(rx_desc_phys);
-    g_tx_descs = (E1000TxDesc *)phys_to_virt(tx_desc_phys);
+    g_rx_descs = (volatile E1000RxDesc *)phys_to_virt(rx_desc_phys);
+    g_tx_descs = (volatile E1000TxDesc *)phys_to_virt(tx_desc_phys);
 
     for (u32 i = 0; i < E1000_NUM_RX; i += 2) {
         u64 p = pmm_alloc_zero_below(0x100000000ULL);
@@ -245,11 +245,15 @@ i64 e1000_tx(const u8 *frame, usize len) {
     if (!g_present || !frame || len < 14 || len > 1518) return -1;
     u64 flags = spin_lock_irqsave(&g_tx_lock);
     u32 idx = g_tx_cur;
-    E1000TxDesc *d = &g_tx_descs[idx];
+    volatile E1000TxDesc *d = &g_tx_descs[idx];
 
     /* Wait briefly for descriptor completion if ring wrapped */
     for (int i = 0; i < 200 && !(d->status & 1U); i++) {
         timer_busy_wait_us(50);
+    }
+    if (!(d->status & 1U)) {
+        spin_unlock_irqrestore(&g_tx_lock, flags);
+        return -1;
     }
     memcpy(g_tx_bufs[idx], frame, len);
     d->length = (u16)len;
@@ -268,20 +272,30 @@ i64 e1000_rx(u8 *out, usize max_len) {
     if (!g_present || !out || max_len == 0) return 0;
     u64 flags = spin_lock_irqsave(&g_rx_lock);
     u32 idx = g_rx_cur;
-    E1000RxDesc *d = &g_rx_descs[idx];
-    if (!(d->status & 1U)) {
+    volatile E1000RxDesc *d = &g_rx_descs[idx];
+    u8 st = d->status;
+    if (!(st & 1U)) {
         spin_unlock_irqrestore(&g_rx_lock, flags);
         return 0;
     }
+    u8 err = d->errors;
     u16 flen = d->length;
-    if (flen > max_len) flen = (u16)max_len;
-    if (flen > 0) memcpy(out, g_rx_bufs[idx], flen);
+    bool valid = ((st & 2U) != 0) && (err == 0);
+    if (flen > E1000_BUF_SZ) flen = E1000_BUF_SZ;
+    if (valid && flen > 0) {
+        usize copy = flen;
+        if (copy > max_len) copy = max_len;
+        memcpy(out, g_rx_bufs[idx], copy);
+        flen = (u16)copy;
+    } else {
+        flen = 0;
+    }
     d->status = 0;
     d->errors = 0;
     __asm__ volatile("mfence" ::: "memory");
     g_rx_cur = (idx + 1) % E1000_NUM_RX;
     w32(E1000_RDT, idx);
-    g_rx_pkts++;
+    if (valid) g_rx_pkts++;
     spin_unlock_irqrestore(&g_rx_lock, flags);
     return (i64)flen;
 }

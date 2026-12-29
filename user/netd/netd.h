@@ -130,6 +130,7 @@ typedef struct {
 extern NetState g_net;
 
 void net_stack_init(const OliveNetInfo *ni);
+void net_stack_flush_caches(void);
 bool net_dhcp_acquire(void);
 void net_poll_once(u64 timeout_ms);
 bool net_ping(u32 dst_ip, u32 *out_rtt_ms);
@@ -155,7 +156,7 @@ typedef struct {
     u32  snd_una;
     u32  snd_nxt;
     u32  rcv_nxt;
-    u8   tx_unacked[2048];
+    u8   tx_unacked[8192];
     u32  tx_unacked_seq;
     u32  tx_unacked_len;
     u64  last_tx_ns;
@@ -292,4 +293,6 @@ bool  http_parse_url(const char *url, bool *is_https, char *host, usize hcap,
 bool  http_find_header_val(const char *hdrs, usize hlen, const char *name, char *out, usize cap);
 bool  http_chunked_is_complete(const u8 *src, usize len);
 usize http_dechunk(const u8 *src, usize len, u8 *dst, usize cap);
+void  http_resolve_redirect_url(bool is_https, const char *host, u16 port, const char *cur_path,
+                                const char *loc, char *out_url, usize out_cap);
 void  http_fetch_url(const char *url, OliveHttpResp *resp);

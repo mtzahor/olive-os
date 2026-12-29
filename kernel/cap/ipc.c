@@ -43,10 +43,10 @@ static void waitq_remove(Thread **head, Thread *target) {
 }
 
 /* ---- Channel ---- */
-static void channel_destroy(CapObject *obj) {
-    CapObject *to_unref[CHAN_QUEUE_CAP * OLIVE_MSG_MAX_CAPS];
-    u32 unref_cnt = 0;
+static ChannelObj *g_chan_dead_head = NULL;
+static bool g_chan_draining = false;
 
+static void channel_destroy(CapObject *obj) {
     u64 flags = spin_lock_irqsave(&g_chan_lock);
     ChannelObj *c = (ChannelObj *)obj;
     if (c->peer) {
@@ -64,23 +64,43 @@ static void channel_destroy(CapObject *obj) {
             sched_wake(w);
         }
     }
-    while (c->count > 0) {
-        KernelMsg *m = &c->queue[c->head];
-        for (u32 i = 0; i < m->cap_count; i++) {
-            if (m->caps[i] && unref_cnt < (CHAN_QUEUE_CAP * OLIVE_MSG_MAX_CAPS)) {
-                to_unref[unref_cnt++] = m->caps[i];
-                m->caps[i] = NULL;
-            }
-        }
-        c->head = (c->head + 1) % CHAN_QUEUE_CAP;
-        c->count--;
+    c->destroy_next = g_chan_dead_head;
+    g_chan_dead_head = c;
+    if (g_chan_draining) {
+        spin_unlock_irqrestore(&g_chan_lock, flags);
+        return;
     }
-    spin_unlock_irqrestore(&g_chan_lock, flags);
+    g_chan_draining = true;
 
-    for (u32 i = 0; i < unref_cnt; i++) {
-        cap_obj_unref(to_unref[i]);
+    while (g_chan_dead_head != NULL) {
+        ChannelObj *cur = g_chan_dead_head;
+        if (cur->count > 0) {
+            KernelMsg *m = &cur->queue[cur->head];
+            CapObject *msg_caps[OLIVE_MSG_MAX_CAPS];
+            u32 msg_cap_cnt = 0;
+            for (u32 i = 0; i < m->cap_count && i < OLIVE_MSG_MAX_CAPS; i++) {
+                if (m->caps[i]) {
+                    msg_caps[msg_cap_cnt++] = m->caps[i];
+                    m->caps[i] = NULL;
+                }
+            }
+            cur->head = (cur->head + 1) % CHAN_QUEUE_CAP;
+            cur->count--;
+            spin_unlock_irqrestore(&g_chan_lock, flags);
+            for (u32 i = 0; i < msg_cap_cnt; i++) {
+                cap_obj_unref(msg_caps[i]);
+            }
+            flags = spin_lock_irqsave(&g_chan_lock);
+        } else {
+            g_chan_dead_head = cur->destroy_next;
+            cur->destroy_next = NULL;
+            spin_unlock_irqrestore(&g_chan_lock, flags);
+            kfree(cur);
+            flags = spin_lock_irqsave(&g_chan_lock);
+        }
     }
-    kfree(c);
+    g_chan_draining = false;
+    spin_unlock_irqrestore(&g_chan_lock, flags);
 }
 
 i64 channel_create_pair(ChannelObj **out_a, ChannelObj **out_b) {
@@ -126,6 +146,13 @@ i64 channel_send(ChannelObj *src, Process *sender, const OliveMsg *msg) {
         spin_unlock_irqrestore(&g_chan_lock, flags);
         for (u32 i = 0; i < msg->cap_count; i++) cap_obj_unref(resolved[i].obj);
         return OLIVE_ERR_CLOSED;
+    }
+    for (u32 i = 0; i < msg->cap_count; i++) {
+        if (resolved[i].obj == &peer->header) {
+            spin_unlock_irqrestore(&g_chan_lock, flags);
+            for (u32 j = 0; j < msg->cap_count; j++) cap_obj_unref(resolved[j].obj);
+            return OLIVE_ERR_INVAL;
+        }
     }
     if (peer->count >= CHAN_QUEUE_CAP) {
         spin_unlock_irqrestore(&g_chan_lock, flags);
@@ -304,6 +331,7 @@ i64 endpoint_call(EndpointObj *ep, const OliveIpcMsg *req, OliveIpcMsg *resp) {
         return OLIVE_ERR_CLOSED;
     }
     cur->ipc_req = *req;
+    cur->ipc_failed = false;
     memset(&cur->ipc_resp, 0, sizeof(cur->ipc_resp));
     waitq_push(&ep->callers, cur);
 
@@ -313,7 +341,7 @@ i64 endpoint_call(EndpointObj *ep, const OliveIpcMsg *req, OliveIpcMsg *resp) {
     }
 
     sched_block_release(&ep->lock);
-    if (ep->closed || cur->kill_pending || (cur->proc && cur->proc->killed)) {
+    if (ep->closed || cur->ipc_failed || cur->kill_pending || (cur->proc && cur->proc->killed)) {
         spin_lock(&ep->lock);
         waitq_remove(&ep->callers, cur);
         if (ep->active_caller == cur) {
@@ -343,6 +371,8 @@ i64 endpoint_recv(EndpointObj *ep, OliveIpcMsg *out) {
             if (caller) {
                 ep->active_caller = caller;
                 ep->active_server = cur;
+                cap_obj_ref(&ep->header);
+                cur->active_ep = ep;
                 *out = caller->ipc_req;
                 spin_unlock_irqrestore(&ep->lock, flags);
                 return OLIVE_OK;
@@ -365,13 +395,18 @@ i64 endpoint_reply(EndpointObj *ep, const OliveIpcMsg *resp) {
     Thread *cur = sched_current();
     Thread *caller = ep->active_caller;
     if (!caller) {
+        bool release_ep = (cur && cur->active_ep == ep);
+        if (release_ep) cur->active_ep = NULL;
         spin_unlock_irqrestore(&ep->lock, flags);
+        if (release_ep) cap_obj_unref(&ep->header);
         return OLIVE_ERR_EMPTY;
     }
     if (ep->active_server && cur != ep->active_server) {
         spin_unlock_irqrestore(&ep->lock, flags);
         return OLIVE_ERR_ACCESS;
     }
+    bool release_ep = (cur && cur->active_ep == ep);
+    if (release_ep) cur->active_ep = NULL;
     ep->active_caller = NULL;
     ep->active_server = NULL;
     caller->ipc_resp = *resp;
@@ -381,7 +416,30 @@ i64 endpoint_reply(EndpointObj *ep, const OliveIpcMsg *resp) {
         if (srv) sched_wake(srv);
     }
     spin_unlock_irqrestore(&ep->lock, flags);
+    if (release_ep) cap_obj_unref(&ep->header);
     return OLIVE_OK;
+}
+
+void endpoint_on_thread_exit(Thread *t) {
+    if (!t) return;
+    EndpointObj *ep = __atomic_exchange_n(&t->active_ep, NULL, __ATOMIC_SEQ_CST);
+    if (!ep) return;
+    u64 flags = spin_lock_irqsave(&ep->lock);
+    if (ep->active_server == t) {
+        Thread *caller = ep->active_caller;
+        ep->active_caller = NULL;
+        ep->active_server = NULL;
+        if (caller) {
+            caller->ipc_failed = true;
+            sched_wake(caller);
+        }
+        if (ep->callers) {
+            Thread *srv = waitq_pop(&ep->servers);
+            if (srv) sched_wake(srv);
+        }
+    }
+    spin_unlock_irqrestore(&ep->lock, flags);
+    cap_obj_unref(&ep->header);
 }
 
 /* ---- Virtual Memory Object ---- */

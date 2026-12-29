@@ -146,8 +146,8 @@ static const char *parse_tok(const char *s, char *out, usize cap) {
     return s;
 }
 
-static void cmd_wifi(const char *arg) {
-    const char *sub = skip_ws(arg);
+static void cmd_wifi(int argc, char **argv) {
+    const char *sub = (argc >= 2) ? argv[1] : "";
     if (u_strcmp(sub, "scan") == 0) {
         term_println_c("  Scanning 2.4 GHz channels 1-13...", 3);
         char buf[2048]; a_memset(buf, 0, sizeof(buf));
@@ -163,12 +163,12 @@ static void cmd_wifi(const char *arg) {
         term_println_c(ctl.status[0] ? ctl.status : "  Disconnected", 3);
         return;
     }
-    if (starts_with(sub, "connect")) {
+    if (u_strcmp(sub, "connect") == 0) {
         OliveWifiCtl ctl; a_memset(&ctl, 0, sizeof(ctl));
         ctl.op = OLIVE_WIFI_OP_CONNECT;
-        const char *rest = parse_tok(sub + 7, ctl.ssid, sizeof(ctl.ssid));
-        (void)parse_tok(rest, ctl.pass, sizeof(ctl.pass));
-        if (!ctl.ssid[0]) { term_println_c("  usage: wifi connect <ssid> [pass]", 4); return; }
+        if (argc < 3 || !argv[2][0]) { term_println_c("  usage: wifi connect <ssid> [pass]", 4); return; }
+        a_strcpy(ctl.ssid, argv[2], sizeof(ctl.ssid));
+        if (argc >= 4) a_strcpy(ctl.pass, argv[3], sizeof(ctl.pass));
         i64 rc = rpc_wifi_ctl(&ctl);
         for (volatile usize zi = 0; zi < sizeof(ctl.pass); zi++) ((volatile char *)ctl.pass)[zi] = 0;
         if (rc != OLIVE_OK) { term_println_c(ctl.status[0] ? ctl.status : "  WiFi failed", 5); return; }
@@ -1314,10 +1314,11 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
     else if (u_strcmp(c, "gpu") == 0) print_diag(OLIVE_DIAG_GPU, "Graphics & Display Engine:");
     else if (u_strcmp(c, "gpubench") == 0) cmd_gpubench();
     else if (u_strcmp(c, "bench3d") == 0) app_open_app(APP_BENCH3D, NULL);
+    else if (u_strcmp(c, "wifi") == 0) cmd_wifi(argc, argv);
     else if (u_strcmp(c, "brightness") == 0 || u_strcmp(c, "volume") == 0 ||
              u_strcmp(c, "beep") == 0 || u_strcmp(c, "acpi") == 0 ||
              u_strcmp(c, "diskls") == 0 || u_strcmp(c, "diskcat") == 0 ||
-             u_strcmp(c, "write") == 0 || u_strcmp(c, "wifi") == 0) {
+             u_strcmp(c, "write") == 0) {
         (void)cmd;
         char args_buf[256]; usize ap = 0; args_buf[0] = 0;
         for (int ai = 1; ai < argc; ai++) {
@@ -1330,8 +1331,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
         else if (u_strcmp(c, "acpi") == 0) cmd_acpi(args_buf);
         else if (u_strcmp(c, "diskls") == 0) cmd_diskls(args_buf);
         else if (u_strcmp(c, "diskcat") == 0) cmd_diskcat(args_buf);
-        else if (u_strcmp(c, "write") == 0) cmd_write(args_buf);
-        else cmd_wifi(args_buf);
+        else cmd_write(args_buf);
     }
     else if (u_strcmp(c, "audio") == 0) print_diag(OLIVE_DIAG_AUDIO, "Audio (Intel HDA):");
     else if (u_strcmp(c, "chime") == 0) {
@@ -1407,31 +1407,61 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
 }
 
 static void redact_wifi_cmd(const char *src, char *dst, usize cap) {
-    a_strcpy(dst, src, cap);
-    const char *p = skip_ws(dst);
-    if (!starts_with(p, "wifi")) return;
-    p = skip_ws(p + 4);
-    if (!starts_with(p, "connect")) return;
-    p = skip_ws(p + 7);
-    if (!*p) return;
-    /* Skip SSID token */
-    if (*p == '"' || *p == '\'') {
-        char q = *p++;
-        while (*p && *p != q) p++;
-        if (*p) p++;
-    } else {
-        while (*p && *p != ' ' && *p != '\t') p++;
+    if (!cap) return;
+    usize di = 0;
+    const char *s = src;
+    while (*s && di + 1 < cap) {
+        /* Copy leading whitespace and separators */
+        while (*s && (*s == ' ' || *s == '\t' || *s == ';' || *s == '|' || *s == '&' || *s == '\n') && di + 1 < cap) {
+            dst[di++] = *s++;
+        }
+        if (!*s || di + 1 >= cap) break;
+        const char *seg = s;
+        /* Check if this simple command is `wifi connect <ssid> <pass>` */
+        if (starts_with(seg, "wifi") && (seg[4] == ' ' || seg[4] == '\t')) {
+            const char *p = skip_ws(seg + 4);
+            if (starts_with(p, "connect") && (p[7] == ' ' || p[7] == '\t')) {
+                p = skip_ws(p + 7);
+                if (*p && *p != ';' && *p != '|' && *p != '&' && *p != '\n') {
+                    if (*p == '"' || *p == '\'') {
+                        char q = *p++;
+                        while (*p && *p != q) p++;
+                        if (*p) p++;
+                    } else {
+                        while (*p && *p != ' ' && *p != '\t' && *p != ';' && *p != '|' && *p != '&' && *p != '\n') p++;
+                    }
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (*p && *p != ';' && *p != '|' && *p != '&' && *p != '\n') {
+                        while (seg < p && di + 1 < cap) dst[di++] = *seg++;
+                        const char *red = "[REDACTED]";
+                        for (usize ri = 0; red[ri] && di + 1 < cap; ri++) dst[di++] = red[ri];
+                        /* Skip password token */
+                        if (*p == '"' || *p == '\'') {
+                            char q = *p++;
+                            while (*p && *p != q) p++;
+                            if (*p) p++;
+                        } else {
+                            while (*p && *p != ' ' && *p != '\t' && *p != ';' && *p != '|' && *p != '&' && *p != '\n') p++;
+                        }
+                        s = p;
+                        continue;
+                    }
+                }
+            }
+        }
+        /* Normal segment: copy until next command separator */
+        while (*s && *s != ';' && *s != '|' && *s != '&' && *s != '\n' && di + 1 < cap) {
+            if (*s == '"' || *s == '\'') {
+                char q = *s++;
+                dst[di++] = q;
+                while (*s && *s != q && di + 1 < cap) dst[di++] = *s++;
+                if (*s && di + 1 < cap) dst[di++] = *s++;
+            } else {
+                dst[di++] = *s++;
+            }
+        }
     }
-    while (*p == ' ' || *p == '\t') p++;
-    if (!*p) return;
-    usize prefix_len = (usize)(p - dst);
-    const char *red = "[REDACTED]";
-    usize rp = 0;
-    while (red[rp] && prefix_len + rp + 1 < cap) {
-        dst[prefix_len + rp] = red[rp];
-        rp++;
-    }
-    dst[prefix_len + rp] = 0;
+    dst[di] = 0;
 }
 
 static void exec_cmd(const char *raw) {
@@ -1733,20 +1763,25 @@ static void term_key(u32 key, u32 mods) {
     if ((mods & OLIVE_MOD_CTRL) && (key == 'l' || key == 'L')) { g_line_count = 0; g_scroll = 0; return; }
     if ((mods & OLIVE_MOD_CTRL) && (key == 'c' || key == 'C')) {
         char prompt[48]; psh_prompt(&g_sh, prompt, sizeof(prompt));
+        char red_in[TERM_INPUT_MAX];
+        redact_wifi_cmd(g_input, red_in, sizeof(red_in));
         char ln[TERM_MAX_COLS]; usize lp = 0;
-        a_append(ln, &lp, sizeof(ln), prompt); a_append(ln, &lp, sizeof(ln), g_input);
+        a_append(ln, &lp, sizeof(ln), prompt); a_append(ln, &lp, sizeof(ln), red_in);
         a_append(ln, &lp, sizeof(ln), "^C");
         push_line(ln, 2);
-        g_in_len = 0; g_input[0] = 0; g_hist_pos = -1;
+        for (volatile usize zi = 0; zi < sizeof(g_input); zi++) ((volatile char *)g_input)[zi] = 0;
+        g_in_len = 0; g_hist_pos = -1;
         return;
     }
     if ((mods & OLIVE_MOD_CTRL) && (key == 'u' || key == 'U')) {
-        g_in_len = 0; g_input[0] = 0; return;
+        for (volatile usize zi = 0; zi < sizeof(g_input); zi++) ((volatile char *)g_input)[zi] = 0;
+        g_in_len = 0; return;
     }
     if (key == '\n' || key == '\r') {
         g_input[g_in_len] = 0;
         exec_cmd(g_input);
-        g_in_len = 0; g_input[0] = 0;
+        for (volatile usize zi = 0; zi < sizeof(g_input); zi++) ((volatile char *)g_input)[zi] = 0;
+        g_in_len = 0;
     } else if (key == '\b' || key == 127) {
         if (g_in_len > 0) g_input[--g_in_len] = 0;
     } else if (key == OLIVE_KEY_UP && g_hist_cnt > 0) {

@@ -130,6 +130,8 @@ typedef struct {
 struct XhciCtrl {
     Spinlock io_guard;
     volatile bool io_busy;
+    volatile u32  io_owner_tid;
+    volatile u32  io_depth;
     bool present;
     u8   index;
     u8   bus, dev, func;
@@ -171,10 +173,24 @@ struct XhciCtrl {
 
 static u32 g_global_msc_idx = 0;
 
+static u32 xhci_cur_owner_id(void) {
+    Thread *t = sched_current();
+    return t ? (t->tid + 1U) : 0xFFFFFFFFU;
+}
+
 static bool xhci_io_try_acquire(XhciCtrl *c) {
+    u32 me = xhci_cur_owner_id();
     u64 flags = spin_lock_irqsave(&c->io_guard);
-    bool got = !c->io_busy;
-    if (got) c->io_busy = true;
+    bool got = false;
+    if (!c->io_busy) {
+        c->io_busy = true;
+        c->io_owner_tid = me;
+        c->io_depth = 1U;
+        got = true;
+    } else if (c->io_owner_tid == me) {
+        c->io_depth++;
+        got = true;
+    }
     spin_unlock_irqrestore(&c->io_guard, flags);
     return got;
 }
@@ -189,7 +205,13 @@ static void xhci_io_acquire(XhciCtrl *c) {
 
 static void xhci_io_release(XhciCtrl *c) {
     u64 flags = spin_lock_irqsave(&c->io_guard);
-    c->io_busy = false;
+    if (c->io_depth > 1U) {
+        c->io_depth--;
+    } else {
+        c->io_depth = 0U;
+        c->io_owner_tid = 0U;
+        c->io_busy = false;
+    }
     spin_unlock_irqrestore(&c->io_guard, flags);
 }
 
@@ -1309,7 +1331,7 @@ static void xhci_init_one(const PciDevice *dev) {
     if (c->max_slots > 32) c->max_slots = 32;
     c->max_ports = (u8)((hcs1 >> 24) & 0xFF);
     c->ctx_size = (hcc1 & (1U << 2)) ? 64 : 32;
-    c->scratchpads = ((hcs2 >> 21) & 0x1F) | (((hcs2 >> 27) & 0x1F) << 5);
+    c->scratchpads = (((hcs2 >> 21) & 0x1FU) << 5) | ((hcs2 >> 27) & 0x1FU);
 
     bios_handoff(c);
 
@@ -1343,14 +1365,29 @@ static void xhci_init_one(const PciDevice *dev) {
     c->cmd_cycle = 1;
     c->evt_cycle = 1;
 
-    if (c->scratchpads > 0 && c->scratchpads <= 256) {
+    if (c->scratchpads > 0 && c->scratchpads <= 512) {
         u64 sp_arr_phys = pmm_alloc_zero_below(0x100000000ULL);
         if (sp_arr_phys) {
             u64 *sp_arr = (u64 *)phys_to_virt(sp_arr_phys);
+            bool sp_ok = true;
             for (u32 i = 0; i < c->scratchpads; i++) {
-                sp_arr[i] = pmm_alloc_zero_below(0x100000000ULL);
+                u64 pg = pmm_alloc_zero_below(0x100000000ULL);
+                if (!pg) {
+                    for (u32 j = 0; j < i; j++) {
+                        pmm_free_frame(sp_arr[j]);
+                        sp_arr[j] = 0;
+                    }
+                    sp_ok = false;
+                    break;
+                }
+                sp_arr[i] = pg;
             }
-            c->dcbaa[0] = sp_arr_phys;
+            if (sp_ok) {
+                c->dcbaa[0] = sp_arr_phys;
+            } else {
+                pmm_free_frame(sp_arr_phys);
+                c->dcbaa[0] = 0;
+            }
         }
     }
 

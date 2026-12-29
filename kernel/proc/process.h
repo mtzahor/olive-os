@@ -28,6 +28,7 @@ typedef struct Process {
     u64 pml4_phys;
     u64 next_mmap_va;
     u64 next_stack_va;
+    volatile u32 live_threads;
     volatile bool killed;
     volatile bool crashed;
     volatile u32  fault_vec;

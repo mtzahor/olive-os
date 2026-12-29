@@ -7,6 +7,7 @@ typedef struct {
     bool valid;
     u32  ip;
     u8   mac[6];
+    u64  last_used_ns;
 } ArpEntry;
 
 static ArpEntry g_arp[8];
@@ -21,6 +22,8 @@ static bool g_icmp_got = false;
 
 static bool g_udp_wait = false;
 static u16  g_udp_dport = 0;
+static u32  g_udp_src_ip = 0;
+static u16  g_udp_sport = 0;
 static u8   g_udp_buf[1500];
 static u32  g_udp_len = 0;
 static bool g_udp_got = false;
@@ -83,16 +86,21 @@ typedef struct {
     bool valid;
     char host[128];
     u32  ip;
+    u64  expire_ns;
 } DnsCacheEntry;
 
 static DnsCacheEntry g_dns_cache[8];
 static u32 g_dns_cache_next = 0;
 
-void net_stack_init(const OliveNetInfo *ni) {
-    n_memset(&g_net, 0, sizeof(g_net));
+void net_stack_flush_caches(void) {
     n_memset(g_arp, 0, sizeof(g_arp));
     n_memset(g_dns_cache, 0, sizeof(g_dns_cache));
     g_dns_cache_next = 0;
+}
+
+void net_stack_init(const OliveNetInfo *ni) {
+    n_memset(&g_net, 0, sizeof(g_net));
+    net_stack_flush_caches();
     if (ni) {
         n_memcpy(g_net.mac, ni->mac, 6);
         g_net.has_nic = ni->has_nic != 0;
@@ -118,14 +126,22 @@ static void eth_send(const u8 dst_mac[6], u16 ethertype, const u8 *payload, usiz
 
 static void arp_put(u32 ip, const u8 mac[6]) {
     if (ip == 0) return;
+    u64 now = sys_get_time_ns();
     int slot = -1;
+    int oldest = -1;
+    u64 oldest_ns = ~0ULL;
     for (int i = 0; i < 8; i++) {
         if (g_arp[i].valid && g_arp[i].ip == ip) { slot = i; break; }
         if (!g_arp[i].valid && slot < 0) slot = i;
+        if (g_arp[i].valid && g_arp[i].ip != g_net.gateway && g_arp[i].last_used_ns < oldest_ns) {
+            oldest_ns = g_arp[i].last_used_ns;
+            oldest = i;
+        }
     }
-    if (slot < 0) slot = 0;
+    if (slot < 0) slot = (oldest >= 0) ? oldest : 0;
     g_arp[slot].valid = true;
     g_arp[slot].ip = ip;
+    g_arp[slot].last_used_ns = now;
     n_memcpy(g_arp[slot].mac, mac, 6);
 }
 
@@ -133,6 +149,7 @@ static bool arp_lookup(u32 ip, u8 out_mac[6]) {
     u32 target = ((ip & g_net.mask) == (g_net.ip & g_net.mask) || g_net.gateway == 0) ? ip : g_net.gateway;
     for (int i = 0; i < 8; i++) {
         if (g_arp[i].valid && g_arp[i].ip == target) {
+            g_arp[i].last_used_ns = sys_get_time_ns();
             n_memcpy(out_mac, g_arp[i].mac, 6);
             return true;
         }
@@ -292,6 +309,7 @@ static void tcp_handle_rx(u32 src_ip, const u8 *seg, usize len) {
 
     /* SYN+ACK during connect */
     if (!c->open && (flags & 0x12) == 0x12) {
+        if (ack != c->snd_nxt + 1U) return;
         c->rcv_nxt = seq + 1;
         c->snd_nxt++; /* consume SYN */
         c->snd_una = c->snd_nxt;
@@ -302,8 +320,18 @@ static void tcp_handle_rx(u32 src_ip, const u8 *seg, usize len) {
 
     if (c->open && (flags & 0x10)) {
         if ((i32)(ack - c->snd_una) > 0 && (i32)(ack - c->snd_nxt) <= 0) {
+            u32 acked = ack - c->snd_una;
+            if (acked >= c->tx_unacked_len) {
+                c->tx_unacked_len = 0;
+                c->tx_unacked_seq = ack;
+            } else {
+                u32 rem = c->tx_unacked_len - acked;
+                for (u32 mi = 0; mi < rem; mi++) c->tx_unacked[mi] = c->tx_unacked[mi + acked];
+                c->tx_unacked_len = rem;
+                c->tx_unacked_seq = ack;
+            }
             c->snd_una = ack;
-            if (c->snd_una == c->snd_nxt) c->tx_unacked_len = 0;
+            c->last_tx_ns = sys_get_time_ns();
         }
     }
 
@@ -403,12 +431,15 @@ static void net_process_frame(const u8 *frame, usize n) {
                 }
             }
         } else if (proto == 17 && l4_len >= 8) { /* UDP */
+            u16 sport = be16(l4 + 0);
             u16 dport = be16(l4 + 2);
             u16 ulen = be16(l4 + 4);
             if (ulen >= 8 && ulen <= l4_len && g_udp_wait && dport == g_udp_dport) {
                 usize copy = (usize)(ulen - 8);
                 if (copy > sizeof(g_udp_buf)) copy = sizeof(g_udp_buf);
                 n_memcpy(g_udp_buf, l4 + 8, copy);
+                g_udp_src_ip = sip;
+                g_udp_sport = sport;
                 g_udp_len = (u32)copy;
                 g_udp_got = true;
             }
@@ -454,10 +485,12 @@ static void dhcp_build(u8 *b, u32 xid, u8 msg_type, u16 flags, u32 req_ip, u32 s
 }
 
 static bool dhcp_parse(const u8 *b, usize len, u32 xid, u8 want_type,
-                       u32 *out_yi, u32 *out_mask, u32 *out_gw, u32 *out_dns, u32 *out_srv) {
+                       u32 *out_yi, u32 *out_mask, u32 *out_gw, u32 *out_dns, u32 *out_srv,
+                       u8 *out_mtype) {
+    if (out_mtype) *out_mtype = 0;
     if (len < 244 || b[0] != 2 || be32(b + 4) != xid) return false;
     if (b[236] != 99 || b[237] != 130 || b[238] != 83 || b[239] != 99) return false;
-    *out_yi = be32(b + 16);
+    u32 yi = be32(b + 16), mask = 0, gw = 0, dns = 0, srv = 0;
     u8 mtype = 0;
     usize p = 240;
     while (p < len && b[p] != 255) {
@@ -467,13 +500,20 @@ static bool dhcp_parse(const u8 *b, usize len, u32 xid, u8 want_type,
         u8 ol = b[p++];
         if (p + ol > len) break;
         if (opt == 53 && ol >= 1) mtype = b[p];
-        else if (opt == 1 && ol >= 4) *out_mask = be32(b + p);
-        else if (opt == 3 && ol >= 4) *out_gw = be32(b + p);
-        else if (opt == 6 && ol >= 4) *out_dns = be32(b + p);
-        else if (opt == 54 && ol >= 4) *out_srv = be32(b + p);
+        else if (opt == 1 && ol >= 4) mask = be32(b + p);
+        else if (opt == 3 && ol >= 4) gw = be32(b + p);
+        else if (opt == 6 && ol >= 4) dns = be32(b + p);
+        else if (opt == 54 && ol >= 4) srv = be32(b + p);
         p += ol;
     }
-    return mtype == want_type;
+    if (out_mtype) *out_mtype = mtype;
+    if (mtype != want_type) return false;
+    if (out_yi) *out_yi = yi;
+    if (out_mask) *out_mask = mask;
+    if (out_gw) *out_gw = gw;
+    if (out_dns) *out_dns = dns;
+    if (out_srv) *out_srv = srv;
+    return true;
 }
 
 bool net_dhcp_acquire(void) {
@@ -498,7 +538,8 @@ bool net_dhcp_acquire(void) {
             net_poll_once(20);
             if (g_udp_got) {
                 g_udp_got = false;
-                if (dhcp_parse(g_udp_buf, g_udp_len, xid, 2 /* OFFER */, &yi, &mask, &gw, &dns, &srv)) {
+                u8 mt = 0;
+                if (dhcp_parse(g_udp_buf, g_udp_len, xid, 2 /* OFFER */, &yi, &mask, &gw, &dns, &srv, &mt)) {
                     dhcp_build(pkt, xid, 3 /* REQUEST */, flags, yi, srv, &plen);
                     udp_send(0xFFFFFFFFU, 68, 67, pkt, plen, true);
                     u64 dl2 = sys_get_time_ns() + 1200000000ULL;
@@ -506,7 +547,8 @@ bool net_dhcp_acquire(void) {
                         net_poll_once(20);
                         if (g_udp_got) {
                             g_udp_got = false;
-                            if (dhcp_parse(g_udp_buf, g_udp_len, xid, 5 /* ACK */, &yi, &mask, &gw, &dns, &srv)) {
+                            u8 mt2 = 0;
+                            if (dhcp_parse(g_udp_buf, g_udp_len, xid, 5 /* ACK */, &yi, &mask, &gw, &dns, &srv, &mt2)) {
                                 g_net.ip = yi;
                                 g_net.mask = mask ? mask : 0xFFFFFF00U;
                                 g_net.gateway = gw;
@@ -515,6 +557,7 @@ bool net_dhcp_acquire(void) {
                                 g_udp_wait = false;
                                 return true;
                             }
+                            if (mt2 == 6 /* NAK */) break;
                         }
                     }
                 }
@@ -559,7 +602,8 @@ static usize dns_skip_name(const u8 *b, usize len, usize off) {
     for (int guard = 0; guard < 64 && off < len; guard++) {
         u8 l = b[off];
         if (l == 0) return off + 1;
-        if ((l & 0xC0) == 0xC0) return off + 2;
+        if ((l & 0xC0) == 0xC0) return (off + 2 <= len) ? off + 2 : len;
+        if (off + 1 + l > len) return len;
         off += 1 + l;
     }
     return len;
@@ -569,8 +613,12 @@ bool net_dns_resolve(const char *host, u32 *out_ip) {
     if (net_parse_ipv4(host, out_ip)) return true;
     if (!g_net.has_nic || !g_net.dns) return false;
 
+    u64 now = sys_get_time_ns();
+    usize hlen = n_strlen(host);
     for (int i = 0; i < 8; i++) {
-        if (g_dns_cache[i].valid && n_strcmp(g_dns_cache[i].host, host) == 0) {
+        if (g_dns_cache[i].valid && now < g_dns_cache[i].expire_ns &&
+            n_strlen(g_dns_cache[i].host) == hlen &&
+            n_strcasecmp_n(g_dns_cache[i].host, host, hlen) == 0) {
             *out_ip = g_dns_cache[i].ip;
             return true;
         }
@@ -583,7 +631,9 @@ bool net_dns_resolve(const char *host, u32 *out_ip) {
 
         u8 q[256];
         n_memset(q, 0, sizeof(q));
+        u8 trnd[2] = {0};
         u16 tid = (u16)(0x5500U + ((g_ip_id++ * 31U) & 0x0FFFU));
+        if (sys_entropy(trnd, 2) == 2) tid = be16(trnd);
         put_be16(q + 0, tid);
         put_be16(q + 2, 0x0100); /* RD=1 */
         put_be16(q + 4, 1);      /* QDCOUNT=1 */
@@ -618,9 +668,11 @@ bool net_dns_resolve(const char *host, u32 *out_ip) {
             net_poll_once(15);
             if (g_udp_got) {
                 g_udp_got = false;
+                if (g_udp_src_ip != srv || g_udp_sport != 53U) continue;
                 if (g_udp_len >= 12 && be16(g_udp_buf) == tid) {
                     u16 flags = be16(g_udp_buf + 2);
                     if ((flags & 0x8000U) == 0) continue; /* not a response */
+                    if ((flags & 0x0200U) != 0) break;    /* truncated (TC=1), try next server */
                     u8 rcode = (u8)(flags & 0x0FU);
                     u16 qd = be16(g_udp_buf + 4);
                     u16 an = be16(g_udp_buf + 6);
@@ -634,15 +686,19 @@ bool net_dns_resolve(const char *host, u32 *out_ip) {
                         if (off + 10 > g_udp_len) break;
                         u16 rtype = be16(g_udp_buf + off);
                         u16 rclass = be16(g_udp_buf + off + 2);
+                        u32 ttl_s = be32(g_udp_buf + off + 4);
                         u16 rdlen = be16(g_udp_buf + off + 8);
                         off += 10;
                         if (rtype == 1 && rclass == 1 && rdlen == 4 && off + 4 <= g_udp_len) {
                             u32 resolved = be32(g_udp_buf + off);
+                            if (ttl_s < 30U) ttl_s = 30U;
+                            if (ttl_s > 3600U) ttl_s = 3600U;
                             *out_ip = resolved;
                             DnsCacheEntry *ce = &g_dns_cache[g_dns_cache_next++ & 7U];
                             ce->valid = true;
                             n_strcpy_lim(ce->host, host, sizeof(ce->host));
                             ce->ip = resolved;
+                            ce->expire_ns = sys_get_time_ns() + (u64)ttl_s * 1000000000ULL;
                             g_udp_wait = false;
                             return true;
                         }
@@ -690,20 +746,23 @@ bool tcp_connect(TcpConn *c, u32 dst_ip, u16 dst_port, u32 timeout_ms) {
 
 i64 tcp_send(TcpConn *c, const u8 *data, usize len) {
     if (!c->open) return -1;
-    if (len <= sizeof(c->tx_unacked)) {
-        n_memcpy(c->tx_unacked, data, len);
-        c->tx_unacked_seq = c->snd_nxt;
-        c->tx_unacked_len = (u32)len;
-        c->last_tx_ns = sys_get_time_ns();
-    } else {
-        c->tx_unacked_len = 0;
-    }
     usize sent = 0;
     while (sent < len && c->open) {
         usize chunk = len - sent;
         if (chunk > 1360) chunk = 1360;
+        u64 wdl = sys_get_time_ns() + 4000000000ULL;
+        while (c->open && c->tx_unacked_len + chunk > sizeof(c->tx_unacked)) {
+            if (sys_get_time_ns() >= wdl) return (sent > 0) ? (i64)sent : -1;
+            tcp_maybe_retransmit(c);
+            net_poll_once(10);
+        }
+        if (!c->open) break;
+        if (c->tx_unacked_len == 0) c->tx_unacked_seq = c->snd_una;
+        n_memcpy(c->tx_unacked + c->tx_unacked_len, data + sent, chunk);
+        c->tx_unacked_len += (u32)chunk;
         tcp_emit(c, 0x18 /* PSH|ACK */, data + sent, chunk);
         c->snd_nxt += (u32)chunk;
+        c->last_tx_ns = sys_get_time_ns();
         sent += chunk;
         net_poll_once(2);
     }

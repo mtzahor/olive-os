@@ -281,6 +281,7 @@ typedef struct {
     u32 *pixels;
     u32  want_tick_ms;
     u64  last_tick_ns;
+    u64  last_move_ns;
 } HostedApp;
 
 static HostedApp g_apps[APP_COUNT];
@@ -319,7 +320,32 @@ static void host_send_msg(AppId id, u64 tag, const void *payload, usize len) {
     if (len > OLIVE_MSG_MAX_DATA) len = OLIVE_MSG_MAX_DATA;
     m.data_len = (u32)len;
     if (len > 0 && payload) g_memcpy(m.data, payload, len);
-    sys_chan_send(g_apps[id].wm_chan, &m);
+    (void)sys_chan_send(g_apps[id].wm_chan, &m);
+}
+
+static void host_send_msg_reliable(AppId id, u64 tag, const void *payload, usize len) {
+    if (id >= APP_COUNT || !g_apps[id].running) return;
+    OliveMsg m;
+    g_memset(&m, 0, sizeof(m));
+    m.tag = tag;
+    if (len > OLIVE_MSG_MAX_DATA) len = OLIVE_MSG_MAX_DATA;
+    m.data_len = (u32)len;
+    if (len > 0 && payload) g_memcpy(m.data, payload, len);
+    for (u32 tries = 0; tries < 400U; tries++) {
+        i64 rc = sys_chan_send(g_apps[id].wm_chan, &m);
+        if (rc != OLIVE_ERR_FULL) break;
+        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+        sys_sleep_ms(2);
+    }
+}
+
+static bool is_wifi_secret_path(const char *path) {
+    if (!path) return false;
+    while (*path == '/') path++;
+    const char *sec = "etc/wifi.conf";
+    usize i = 0;
+    while (sec[i] && path[i] == sec[i]) i++;
+    return sec[i] == 0 && path[i] == 0;
 }
 
 static void host_sync_shm_telemetry(HostedApp *a, AppId id) {
@@ -519,7 +545,7 @@ void host_close(AppId id) {
     if (id >= APP_COUNT || !g_apps[id].running) return;
     HostedApp *a = &g_apps[id];
     a->closing = true;
-    host_send_msg(id, WM_EV_CLOSE, NULL, 0);
+    host_send_msg_reliable(id, WM_EV_CLOSE, NULL, 0);
 
     bool exited = false;
     for (u32 ms = 0; ms < 150; ms += 4) {
@@ -636,6 +662,12 @@ void host_send_key(AppId id, u32 key, u32 mods) {
 
 void host_send_mouse(AppId id, i32 lx, i32 ly, i32 dx, i32 dy, u32 buttons,
                      u32 evt_type, u32 btn_code, bool pressed) {
+    if (id >= APP_COUNT || !g_apps[id].running) return;
+    if (evt_type == OLIVE_EVT_MOUSE_MOVE) {
+        u64 now = sys_get_time_ns();
+        if (now - g_apps[id].last_move_ns < 8000000ULL) return;
+        g_apps[id].last_move_ns = now;
+    }
     WmMousePayload p = {
         .x = lx, .y = ly, .dx = dx, .dy = dy,
         .buttons = buttons, .evt_type = evt_type,
@@ -660,7 +692,7 @@ void host_send_resize(AppId id, i32 cw, i32 ch) {
     g_apps[id].shm->width = (u32)cw;
     g_apps[id].shm->height = (u32)ch;
     WmInitPayload p = { .w = (u32)cw, .h = (u32)ch, .theme_id = (u32)g_theme_id, .cur_wp = (u32)wm_get_wallpaper() };
-    host_send_msg(id, WM_EV_RESIZE, &p, sizeof(p));
+    host_send_msg_reliable(id, WM_EV_RESIZE, &p, sizeof(p));
 }
 
 void host_send_theme_all(ThemeId tid, int wp) {
@@ -689,7 +721,7 @@ void host_send_open_file(AppId id, const char *name, const char *content, usize 
     if (content && len > 0) g_memcpy(shm->open_content, content, len);
     shm->open_content[len] = 0;
     shm->open_content_len = (u32)len;
-    host_send_msg(id, WM_EV_OPEN_FILE, shm->open_arg, u_strlen(shm->open_arg));
+    host_send_msg_reliable(id, WM_EV_OPEN_FILE, shm->open_arg, u_strlen(shm->open_arg));
 }
 
 static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
@@ -731,6 +763,11 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
 
     case RPC_FS_READ:
         if (!meta->needs_fs || !g_has_ramfs) break;
+        if (is_wifi_secret_path(req.arg) && id != APP_WIFI) {
+            rep.status = OLIVE_ERR_ACCESS;
+            g_strcpy_lim(rep.err, "restricted", sizeof(rep.err));
+            break;
+        }
         {
             i64 n = ramfs_read_file(req.arg, (char *)a->shm->rpc_buf, OLIVE_RPC_BUF_SZ - 1);
             if (n < 0) {
@@ -747,10 +784,19 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
 
     case RPC_FS_WRITE:
         if (!meta->needs_fs || !g_has_ramfs) break;
+        if (is_wifi_secret_path(req.arg) && id != APP_WIFI) {
+            rep.status = OLIVE_ERR_ACCESS;
+            g_strcpy_lim(rep.err, "restricted", sizeof(rep.err));
+            break;
+        }
         {
             usize wlen = req.len;
             if (wlen > OLIVE_RPC_BUF_SZ) wlen = OLIVE_RPC_BUF_SZ;
             i64 rc = ramfs_write_file(req.arg, (const char *)a->shm->rpc_buf, wlen);
+            if (is_wifi_secret_path(req.arg)) {
+                volatile u8 *vp = (volatile u8 *)a->shm->rpc_buf;
+                for (usize zi = 0; zi < wlen; zi++) vp[zi] = 0;
+            }
             rep.status = (i32)rc;
             if (rc != OLIVE_OK) g_strcpy_lim(rep.err, "write failed", sizeof(rep.err));
         }
@@ -758,6 +804,11 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
 
     case RPC_FS_REMOVE:
         if (!meta->needs_fs || !g_has_ramfs) break;
+        if (is_wifi_secret_path(req.arg) && id != APP_WIFI) {
+            rep.status = OLIVE_ERR_ACCESS;
+            g_strcpy_lim(rep.err, "restricted", sizeof(rep.err));
+            break;
+        }
         {
             i64 rc = ramfs_remove_file(req.arg);
             rep.status = (i32)rc;
@@ -795,6 +846,11 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
 
     case RPC_FS_CHMOD:
         if (!meta->needs_fs || !g_has_ramfs) break;
+        if (is_wifi_secret_path(req.arg) && id != APP_WIFI) {
+            rep.status = OLIVE_ERR_ACCESS;
+            g_strcpy_lim(rep.err, "restricted", sizeof(rep.err));
+            break;
+        }
         {
             i64 rc = ramfs_chmod(req.arg, (u16)(req.len & 07777U));
             rep.status = (i32)rc;
@@ -817,6 +873,7 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
 
     case RPC_NET_PING:
         if (!meta->needs_net || !g_has_netd) break;
+        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
         {
             u32 ip = 0, rtt = 0;
             if (netd_ping_host(req.arg, &ip, &rtt, rep.err, sizeof(rep.err))) {
@@ -827,10 +884,12 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
                 rep.status = OLIVE_ERR_AGAIN;
             }
         }
+        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
         break;
 
     case RPC_NET_DNS:
         if (!meta->needs_net || !g_has_netd) break;
+        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
         {
             u32 ip = 0;
             if (netd_dns_lookup(req.arg, &ip)) {
@@ -841,6 +900,7 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
                 g_strcpy_lim(rep.err, "DNS failed", sizeof(rep.err));
             }
         }
+        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
         break;
 
     case RPC_NET_DHCP:
@@ -882,6 +942,7 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
             }
             sys_cap_close(vmo_cap);
         }
+        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
         break;
 
     case RPC_WIFI_CTL:
@@ -920,7 +981,7 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
         break;
     }
 
-    host_send_msg(id, WM_EV_RPC_REP, &rep, sizeof(rep));
+    host_send_msg_reliable(id, WM_EV_RPC_REP, &rep, sizeof(rep));
 }
 
 static void handle_app_action(AppId id, const AppActionPayload *act) {

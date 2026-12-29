@@ -22,6 +22,7 @@ typedef struct ChannelObj {
     CapObject header;
     Spinlock lock;
     struct ChannelObj *peer;
+    struct ChannelObj *destroy_next;
     bool peer_closed;
     KernelMsg queue[CHAN_QUEUE_CAP];
     u32 head;
@@ -49,7 +50,7 @@ void notify_signal(NotifyObj *n, u64 bits);
 i64  notify_wait(NotifyObj *n, u64 *bits_out);
 
 /* Synchronous rendezvous Endpoint (Call / Recv / Reply) */
-typedef struct {
+typedef struct EndpointObj {
     CapObject header;
     Spinlock lock;
     bool closed;
@@ -63,6 +64,7 @@ EndpointObj *endpoint_create(void);
 i64 endpoint_call(EndpointObj *ep, const OliveIpcMsg *req, OliveIpcMsg *resp);
 i64 endpoint_recv(EndpointObj *ep, OliveIpcMsg *out);
 i64 endpoint_reply(EndpointObj *ep, const OliveIpcMsg *resp);
+void endpoint_on_thread_exit(struct Thread *t);
 
 /* Virtual Memory Object (zero-copy shared memory backed by PMM frames) */
 typedef struct {

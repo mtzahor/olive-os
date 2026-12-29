@@ -139,10 +139,59 @@ bool http_find_header_val(const char *hdrs, usize hlen, const char *name, char *
     return false;
 }
 
+void http_resolve_redirect_url(bool is_https, const char *host, u16 port, const char *cur_path,
+                               const char *loc, char *out_url, usize out_cap) {
+    if (!out_url || out_cap == 0) return;
+    out_url[0] = 0;
+    if (!loc || !loc[0]) return;
+    if (n_strcasecmp_n(loc, "http://", 7) == 0 || n_strcasecmp_n(loc, "https://", 8) == 0) {
+        n_strcpy_lim(out_url, loc, out_cap);
+        return;
+    }
+    if (loc[0] == '/' && loc[1] == '/') {
+        usize lp = 0;
+        const char *sch = is_https ? "https:" : "http:";
+        while (*sch && lp < out_cap - 1) out_url[lp++] = *sch++;
+        for (usize i = 0; loc[i] && lp < out_cap - 1; i++) out_url[lp++] = loc[i];
+        out_url[lp] = 0;
+        return;
+    }
+    usize lp = 0;
+    const char *sch = is_https ? "https://" : "http://";
+    while (*sch && lp < out_cap - 1) out_url[lp++] = *sch++;
+    for (usize i = 0; host && host[i] && lp < out_cap - 1; i++) out_url[lp++] = host[i];
+    u16 def_port = is_https ? 443 : 80;
+    if (port != def_port && lp + 6 < out_cap) {
+        out_url[lp++] = ':';
+        char pb[8]; int pn = 0; u32 pv = port;
+        if (pv == 0) pb[pn++] = '0';
+        else while (pv > 0) { pb[pn++] = (char)('0' + (pv % 10U)); pv /= 10U; }
+        while (pn > 0 && lp < out_cap - 1) out_url[lp++] = pb[--pn];
+    }
+    if (loc[0] == '/') {
+        for (usize i = 0; loc[i] && lp < out_cap - 1; i++) out_url[lp++] = loc[i];
+    } else {
+        usize base_len = 0;
+        if (cur_path && cur_path[0] == '/') {
+            for (usize i = 0; cur_path[i] && cur_path[i] != '?' && cur_path[i] != '#'; i++) {
+                if (cur_path[i] == '/') base_len = i + 1;
+            }
+        }
+        if (base_len == 0) {
+            if (lp < out_cap - 1) out_url[lp++] = '/';
+        } else {
+            for (usize i = 0; i < base_len && lp < out_cap - 1; i++) out_url[lp++] = cur_path[i];
+        }
+        for (usize i = 0; loc[i] && lp < out_cap - 1; i++) out_url[lp++] = loc[i];
+    }
+    out_url[lp] = 0;
+}
+
 void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
     char cur_url[256];
     n_strcpy_lim(cur_url, start_url, sizeof(cur_url));
     u64 t0 = sys_get_time_ns();
+    u64 total_dl = t0 + 12000000000ULL;
 
     for (int redir = 0; redir < 4; redir++) {
         resp->status_code = 0;
@@ -153,6 +202,11 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
         resp->content_type[0] = 0;
         resp->error_msg[0] = 0;
         n_strcpy_lim(resp->final_url, cur_url, sizeof(resp->final_url));
+
+        if (sys_get_time_ns() >= total_dl) {
+            n_strcpy_lim(resp->error_msg, "HTTP request timed out", sizeof(resp->error_msg));
+            return;
+        }
 
         bool is_https = false;
         char host[128], path[192];
@@ -170,7 +224,7 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
         }
         resp->resolved_ip = ip;
 
-        if (!tcp_connect(&g_tcp, ip, port, 4000)) {
+        if (!tcp_connect(&g_tcp, ip, port, 3000)) {
             n_strcpy_lim(resp->error_msg, "TCP connection failed", sizeof(resp->error_msg));
             return;
         }
@@ -184,7 +238,7 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
             n_strcpy_lim(resp->tls_cert_cn, g_tls.cert_cn, sizeof(resp->tls_cert_cn));
         }
 
-        /* Build HTTP/1.1 GET request */
+        /* Build HTTP/1.1 GET request (include :port when non-default) */
         char req[512];
         usize rp = 0;
         const char *m = "GET ";
@@ -192,7 +246,14 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
         for (usize i = 0; path[i] && rp < 300; i++) req[rp++] = path[i];
         const char *h1 = " HTTP/1.1\r\nHost: ";
         while (*h1) req[rp++] = *h1++;
-        for (usize i = 0; host[i] && rp < 420; i++) req[rp++] = host[i];
+        for (usize i = 0; host[i] && rp < 410; i++) req[rp++] = host[i];
+        u16 def_port = is_https ? 443 : 80;
+        if (port != def_port && rp + 6 < 420) {
+            req[rp++] = ':';
+            char pb[8]; int pn = 0; u32 pv = port;
+            while (pv > 0) { pb[pn++] = (char)('0' + (pv % 10U)); pv /= 10U; }
+            while (pn > 0) req[rp++] = pb[--pn];
+        }
         const char *h2 = "\r\nUser-Agent: OliveBrowser\r\nAccept: text/html,text/plain,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
         while (*h2 && rp + 1 < sizeof(req)) req[rp++] = *h2++;
 
@@ -213,12 +274,18 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
         bool is_chunked = false;
         bool has_loc = false;
         i32  st_code = 0;
+        i64  last_n = 0;
 
         for (;;) {
             if (total >= sizeof(g_raw_http) - 1) break;
+            u64 now = sys_get_time_ns();
+            if (now >= total_dl) { last_n = -2; break; }
+            u64 rem_ms = (total_dl - now) / 1000000ULL;
             u32 to_ms = have_hdrs ? 1000U : 3500U;
+            if ((u64)to_ms > rem_ms) to_ms = rem_ms > 0 ? (u32)rem_ms : 1U;
             i64 n = is_https ? tls_recv(&g_tls, g_raw_http + total, sizeof(g_raw_http) - 1 - total, to_ms)
                              : tcp_recv(&g_tcp, g_raw_http + total, sizeof(g_raw_http) - 1 - total, to_ms);
+            last_n = n;
             if (n > 0) total += (usize)n;
             else break;
 
@@ -260,7 +327,9 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
         tcp_close(&g_tcp);
 
         if (total == 0) {
-            n_strcpy_lim(resp->error_msg, "Empty response from server", sizeof(resp->error_msg));
+            n_strcpy_lim(resp->error_msg,
+                         last_n == -1 ? "TLS error reading response" : "Empty response from server",
+                         sizeof(resp->error_msg));
             return;
         }
         if (!have_hdrs || hdr_end == 0) {
@@ -277,46 +346,38 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
         if ((resp->status_code == 301 || resp->status_code == 302 ||
              resp->status_code == 307 || resp->status_code == 308) &&
             http_find_header_val(hdrs, hdr_end, "Location", loc, sizeof(loc))) {
-            if (n_strcasecmp_n(loc, "http://", 7) == 0 || n_strcasecmp_n(loc, "https://", 8) == 0) {
-                n_strcpy_lim(cur_url, loc, sizeof(cur_url));
-            } else if (loc[0] == '/' && loc[1] == '/') {
-                usize lp = 0;
-                const char *sch = is_https ? "https:" : "http:";
-                while (*sch && lp < sizeof(cur_url) - 1) cur_url[lp++] = *sch++;
-                for (usize i = 0; loc[i] && lp < sizeof(cur_url) - 1; i++) cur_url[lp++] = loc[i];
-                cur_url[lp] = 0;
-            } else {
-                usize lp = 0;
-                const char *sch = is_https ? "https://" : "http://";
-                while (*sch && lp < sizeof(cur_url) - 1) cur_url[lp++] = *sch++;
-                for (usize i = 0; host[i] && lp < sizeof(cur_url) - 1; i++) cur_url[lp++] = host[i];
-                u16 def_port = is_https ? 443 : 80;
-                if (port != def_port && lp + 6 < sizeof(cur_url)) {
-                    cur_url[lp++] = ':';
-                    char pb[8]; int pn = 0; u32 pv = port;
-                    if (pv == 0) pb[pn++] = '0';
-                    else while (pv > 0) { pb[pn++] = (char)('0' + (pv % 10U)); pv /= 10U; }
-                    while (pn > 0 && lp < sizeof(cur_url) - 1) cur_url[lp++] = pb[--pn];
-                }
-                if (loc[0] != '/' && lp < sizeof(cur_url) - 1) cur_url[lp++] = '/';
-                for (usize i = 0; loc[i] && lp < sizeof(cur_url) - 1; i++) cur_url[lp++] = loc[i];
-                cur_url[lp] = 0;
-            }
+            http_resolve_redirect_url(is_https, host, port, path, loc, cur_url, sizeof(cur_url));
             continue;
         }
 
         const u8 *body_src = g_raw_http + hdr_end + 4;
         usize body_src_len = total - (hdr_end + 4);
-        u8 *body_dst = (u8 *)resp + OLIVE_HTTP_BODY_OFF;
+        bool buf_full = (total >= sizeof(g_raw_http) - 1);
+        if (is_https && last_n == -1 && !buf_full) {
+            n_strcpy_lim(resp->error_msg, "TLS error or truncated stream", sizeof(resp->error_msg));
+            return;
+        }
+        if (has_cl && body_src_len < content_len && !buf_full) {
+            n_strcpy_lim(resp->error_msg, "Truncated HTTP response body", sizeof(resp->error_msg));
+            return;
+        }
+        if (is_chunked && !http_chunked_is_complete(body_src, body_src_len) && !buf_full) {
+            n_strcpy_lim(resp->error_msg, "Incomplete chunked HTTP response", sizeof(resp->error_msg));
+            return;
+        }
+        if (!has_cl && !is_chunked && last_n < 0 && !buf_full) {
+            n_strcpy_lim(resp->error_msg, "HTTP read timeout or stream error", sizeof(resp->error_msg));
+            return;
+        }
 
-        char te[32];
-        if (http_find_header_val(hdrs, hdr_end, "Transfer-Encoding", te, sizeof(te)) &&
-            n_strcasecmp_n(te, "chunked", 7) == 0) {
+        u8 *body_dst = (u8 *)resp + OLIVE_HTTP_BODY_OFF;
+        if (is_chunked) {
             usize dl = http_dechunk(body_src, body_src_len, body_dst, OLIVE_HTTP_MAX_BODY);
             body_dst[dl] = 0;
             resp->body_len = (u32)dl;
         } else {
             usize take = body_src_len;
+            if (has_cl && take > content_len) take = content_len;
             if (take > OLIVE_HTTP_MAX_BODY) take = OLIVE_HTTP_MAX_BODY;
             n_memcpy(body_dst, body_src, take);
             body_dst[take] = 0;

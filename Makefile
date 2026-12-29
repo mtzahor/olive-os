@@ -403,9 +403,10 @@ fault-test: $(IMAGE_OUT)
 tls-test:
 	@mkdir -p $(BUILD)/tests
 	sed 's|#include "../olive.h"|#include "olive.h"|' user/netd/tls13.c > $(BUILD)/tests/tls13_host.c
+	sed 's|#include "../olive.h"|#include "olive.h"|' user/netd/http.c > $(BUILD)/tests/http_host.c
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
 		-Iinclude -Iuser/netd -Itests -Itests/fuzz/mocks \
-		tests/test_tls_x509.c $(BUILD)/tests/tls13_host.c user/netd/x509.c user/netd/crypto.c \
+		tests/test_tls_x509.c $(BUILD)/tests/tls13_host.c $(BUILD)/tests/http_host.c user/netd/x509.c user/netd/crypto.c \
 		-o $(BUILD)/tests/test_tls_x509
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
 		$(BUILD)/tests/test_tls_x509

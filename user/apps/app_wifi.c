@@ -4,7 +4,7 @@
  * - Saves profiles strictly in RAMFS (/etc/wifi.conf, mode 0600).
  * - NEVER logs or prints Wi-Fi passwords to console, klog, or toast messages. */
 
-#define WIFI_CONF_PATH     "/etc/wifi.conf"
+#define WIFI_CONF_PATH     "etc/wifi.conf"
 #define WIFI_MAX_APS       32
 #define WIFI_MAX_PROFILES  16
 
@@ -176,6 +176,7 @@ static void load_profiles(void) {
     g_prof_count = 0;
     if (!g_shm->has_ramfs) return;
     i64 n = rpc_fs_read(WIFI_CONF_PATH, raw, sizeof(raw) - 1);
+    scrub_buf((char *)g_shm->rpc_buf, n > 0 ? (usize)n + 1U : 256U);
     if (n <= 0) return;
 
     usize i = 0;
@@ -233,9 +234,10 @@ static bool save_profiles(void) {
         buf[p] = 0;
         scrub_buf(epass, sizeof(epass));
     }
-    (void)rpc_fs_mkdir("/etc");
+    (void)rpc_fs_mkdir("etc");
     i64 wrc = rpc_fs_write(WIFI_CONF_PATH, buf, p);
     scrub_buf(buf, sizeof(buf));
+    scrub_buf((char *)g_shm->rpc_buf, p < OLIVE_RPC_BUF_SZ ? p : OLIVE_RPC_BUF_SZ);
     if (wrc != OLIVE_OK) {
         set_msg(3, "Failed to save /etc/wifi.conf");
         return false;
@@ -719,13 +721,20 @@ static void wifi_draw(i32 w, i32 h) {
     i32 hdr_h = 68;
     aui_card(pad, pad, w - pad * 2, hdr_h);
 
-    u32 badge_col = g_wstat.connected ? g_th->ok : (g_wstat.hw_ready ? g_th->accent : (g_nstat.dhcp_ok ? g_th->info : g_th->text_muted));
+    u32 badge_col = g_wstat.connected ? g_th->ok
+                  : (g_wstat.state == OLIVE_WIFI_STATE_RECONNECTING ? g_th->warn
+                  : (g_wstat.hw_ready ? g_th->accent
+                  : (g_nstat.dhcp_ok ? g_th->info : g_th->text_muted)));
     draw_wifi_glyph(pad + 28, pad + 32, badge_col);
 
     char title[64]; usize tp = 0;
     if (g_wstat.connected && g_wstat.ssid[0]) {
         a_append(title, &tp, sizeof(title), "Connected to ");
         a_append(title, &tp, sizeof(title), g_wstat.ssid);
+    } else if (g_wstat.state == OLIVE_WIFI_STATE_RECONNECTING && g_wstat.ssid[0]) {
+        a_append(title, &tp, sizeof(title), "Reconnecting to ");
+        a_append(title, &tp, sizeof(title), g_wstat.ssid);
+        a_append(title, &tp, sizeof(title), "...");
     } else if (g_wstat.hw_ready) {
         a_append(title, &tp, sizeof(title), "Wi-Fi Ready (RTL8851BE)");
     } else if (g_wstat.hw_found) {
@@ -752,13 +761,15 @@ static void wifi_draw(i32 w, i32 h) {
     aui_button(r_btn_scan, g_busy ? "..." : "Scan", g_wstat.hw_ready != 0, g_hover_btn == 1);
     r_btn_dhcp = (ARect){ 0, 0, 0, 0 };
     r_btn_disconn = (ARect){ 0, 0, 0, 0 };
-    if (g_wstat.connected) {
+    if (g_wstat.connected || g_wstat.state == OLIVE_WIFI_STATE_RECONNECTING) {
         bx -= 94;
         r_btn_disconn = (ARect){ bx, pad + 18, 86, 32 };
         aui_button(r_btn_disconn, "Disconnect", false, g_hover_btn == 2);
-        bx -= 72;
-        r_btn_dhcp = (ARect){ bx, pad + 18, 64, 32 };
-        aui_button(r_btn_dhcp, "DHCP", false, g_hover_btn == 3);
+        if (g_wstat.connected) {
+            bx -= 72;
+            r_btn_dhcp = (ARect){ bx, pad + 18, 64, 32 };
+            aui_button(r_btn_dhcp, "DHCP", false, g_hover_btn == 3);
+        }
     }
 
     /* Main 2-column layout */

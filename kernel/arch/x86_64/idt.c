@@ -89,6 +89,14 @@ void isr_dispatch(InterruptFrame *frame) {
         u64 cr2 = read_cr2();
         u64 cr3 = read_cr3();
         bool from_user = (frame->cs & 3) == 3;
+        if (vec == 14 && !from_user) {
+            Thread *cur = sched_current();
+            if (cur && cur->uaccess_fault_rip != 0) {
+                frame->rip = cur->uaccess_fault_rip;
+                cur->uaccess_fault_rip = 0;
+                return;
+            }
+        }
         if (from_user) {
             Thread *cur = sched_current();
             Process *p = cur ? cur->proc : NULL;

@@ -36,25 +36,34 @@ Process *process_create(const char *name) {
 }
 
 bool process_alloc_user_stack(Process *proc, usize num_pages, u64 *out_top_va) {
+    if (!proc || num_pages == 0 || !out_top_va) return false;
     u64 size = num_pages * PAGE_SIZE;
     u64 flags = spin_lock_irqsave(&proc->lock);
-    if (proc->next_stack_va < size + 0x0000000100000000ULL) {
+    u64 prev_next = proc->next_stack_va;
+    if (prev_next < size + 2 * PAGE_SIZE + 0x00007FFF00000000ULL) {
         spin_unlock_irqrestore(&proc->lock, flags);
         return false;
     }
-    u64 base = proc->next_stack_va - size;
+    u64 base = prev_next - size;
     proc->next_stack_va = base - 2 * PAGE_SIZE; /* guard pages */
-    spin_unlock_irqrestore(&proc->lock, flags);
 
     for (usize i = 0; i < num_pages; i++) {
         u64 frame = pmm_alloc_zero();
-        if (!frame) return false;
-        if (!vmm_map_page(proc->pml4_phys, base + i * PAGE_SIZE, frame,
-                          PTE_USER | PTE_RW | PTE_NX | PTE_OWNED)) {
-            pmm_free_frame(frame);
+        if (!frame || !vmm_map_page(proc->pml4_phys, base + i * PAGE_SIZE, frame,
+                                    PTE_USER | PTE_RW | PTE_NX | PTE_OWNED)) {
+            if (frame) pmm_free_frame(frame);
+            for (usize j = 0; j < i; j++) {
+                u64 va = base + j * PAGE_SIZE;
+                u64 pa = vmm_virt_to_phys(proc->pml4_phys, va);
+                vmm_unmap_page(proc->pml4_phys, va);
+                if (pa) pmm_free_frame(pa & PTE_ADDR_MASK);
+            }
+            proc->next_stack_va = prev_next;
+            spin_unlock_irqrestore(&proc->lock, flags);
             return false;
         }
     }
+    spin_unlock_irqrestore(&proc->lock, flags);
     *out_top_va = base + size;
     return true;
 }

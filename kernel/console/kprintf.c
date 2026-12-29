@@ -2,6 +2,7 @@
 #include "bootlog.h"
 #include "serial.h"
 #include "fb.h"
+#include "acpi/apic.h"
 #include "arch/x86_64/cpu.h"
 #include "sync/spinlock.h"
 #include "time/timer.h"
@@ -155,6 +156,14 @@ usize klog_copy(char *dst, usize max_len) {
     return n;
 }
 
+void kprintf_panic(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    kvprintf_locked(fmt, ap);
+    va_end(ap);
+    bootlog_flush_locked();
+}
+
 NORETURN void kpanic(const char *fmt, ...) {
     cli();
     if (__atomic_exchange_n(&g_in_panic, 1U, __ATOMIC_SEQ_CST) != 0) {
@@ -163,6 +172,7 @@ NORETURN void kpanic(const char *fmt, ...) {
             hlt();
         }
     }
+    apic_broadcast_halt();
     /* Force exit splash/GUI so kernel panics are always visible on screen */
     fb_set_gui_active(false);
     fb_set_splash_mode(false);

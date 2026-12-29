@@ -584,20 +584,32 @@ static i32 cmd_source_or_sh(PosixShell *sh, int argc, char **argv, const PshBuf 
     char saved_arg0[PSH_VAR_NAME_MAX];
     psh_copy_lim(saved_arg0, sh->arg0, sizeof(saved_arg0));
     psh_copy_lim(sh->arg0, argv[1], sizeof(sh->arg0));
-    static PshPosParams s_saved_pos;
+    static PshPosParams s_saved_pos[8];
+    static u32 s_saved_pos_depth = 0;
     bool restore_pos = false;
+    u32 saved_slot = 0;
     if (is_sh && argc >= 2) {
-        psh_memcpy(&s_saved_pos, &sh->pos, sizeof(sh->pos));
+        if (s_saved_pos_depth >= 8U) {
+            psh_buf_puts(err, argv[0]);
+            psh_buf_puts(err, ": maximum script nesting depth exceeded\n");
+            psh_copy_lim(sh->arg0, saved_arg0, sizeof(sh->arg0));
+            return 1;
+        }
+        saved_slot = s_saved_pos_depth++;
+        psh_memcpy(&s_saved_pos[saved_slot], &sh->pos, sizeof(sh->pos));
         psh_memset(&sh->pos, 0, sizeof(sh->pos));
         u32 max_pos = (u32)(sizeof(sh->pos.args) / sizeof(sh->pos.args[0]));
         for (int pi = 2; pi < argc && sh->pos.count < max_pos; pi++) {
-            psh_copy_lim(sh->pos.args[sh->pos.count++], argv[pi], PSH_VAR_VAL_MAX);
+            psh_copy_lim(sh->pos.args[sh->pos.count++], argv[pi], sizeof(sh->pos.args[0]));
         }
         restore_pos = true;
     }
     i32 rc = psh_exec_script(sh, script, in, out, err);
     if (sh->flow == PSH_FLOW_RETURN || (is_sh && sh->flow == PSH_FLOW_EXIT)) sh->flow = PSH_FLOW_NONE;
-    if (restore_pos) psh_memcpy(&sh->pos, &s_saved_pos, sizeof(sh->pos));
+    if (restore_pos) {
+        psh_memcpy(&sh->pos, &s_saved_pos[saved_slot], sizeof(sh->pos));
+        s_saved_pos_depth = saved_slot;
+    }
     psh_copy_lim(sh->arg0, saved_arg0, sizeof(sh->arg0));
     return rc;
 }

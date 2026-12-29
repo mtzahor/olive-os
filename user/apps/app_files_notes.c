@@ -2,8 +2,7 @@
 
 /* ================= FILES APP (RAMFS + Read-Only FAT32 Disk Browser) ================= */
 
-static char g_fnames[RAMFS_MAX_FILES][24];
-static u32  g_fsizes[RAMFS_MAX_FILES];
+static RamfsEntry g_fents[RAMFS_MAX_FILES];
 static i32  g_fcount = 0;
 static i32  g_fsel = 0;
 static char g_fprev[RAMFS_MAX_FILE_SZ + 1];
@@ -65,17 +64,30 @@ static void disk_refresh(void) {
     disk_load_preview();
 }
 
+static void files_read_selected(void) {
+    if (g_fcount <= 0) { g_fprev[0] = 0; return; }
+    if (g_fents[g_fsel].flags & RAMFS_FLAG_DIR) {
+        a_strcpy(g_fprev, "[Directory]\n", sizeof(g_fprev));
+        return;
+    }
+    i64 n = rpc_fs_read(g_fents[g_fsel].name, g_fprev, sizeof(g_fprev));
+    if (n < 0) {
+        if ((g_fents[g_fsel].mode & 0077U) == 0 && g_fents[g_fsel].mode != 0) {
+            a_strcpy(g_fprev, "[Restricted (mode 0600)]\n", sizeof(g_fprev));
+        } else {
+            g_fprev[0] = 0;
+        }
+    }
+}
+
 static void files_refresh(void) {
     if (g_shm->has_sysinfo) sys_storage_info(APP_CAP_SYSINFO, &g_stor);
     if (g_src_vol >= 0) { disk_refresh(); return; }
     if (!g_shm->has_ramfs) { g_fcount = 0; return; }
-    i32 cnt = rpc_fs_list(g_fnames, g_fsizes, RAMFS_MAX_FILES);
+    i32 cnt = rpc_fs_list_ex(g_fents, RAMFS_MAX_FILES);
     g_fcount = cnt >= 0 ? cnt : 0;
     if (g_fsel >= g_fcount) g_fsel = g_fcount > 0 ? g_fcount - 1 : 0;
-    if (g_fcount > 0) {
-        i64 n = rpc_fs_read(g_fnames[g_fsel], g_fprev, sizeof(g_fprev));
-        if (n < 0) g_fprev[0] = 0;
-    } else g_fprev[0] = 0;
+    files_read_selected();
 }
 
 static void files_init(void) {
@@ -153,12 +165,18 @@ static void files_draw(i32 w, i32 h) {
         for (i32 i = 0; i < g_fcount && sy + 30 < h - 50; i++) {
             ARect ir = { 10, sy, sw - 20, 28 };
             bool sel = (i == g_fsel);
+            bool is_dir = (g_fents[i].flags & RAMFS_FLAG_DIR) != 0;
             if (sel) agfx_fill_rrect(ir.x, ir.y, ir.w, ir.h, 7, g_th->sel_bg);
-            agfx_draw_text_trunc(&g_font_ui14, ir.x + 10, ir.y + 5, ir.w - 54, g_fnames[i],
-                                 sel ? g_th->accent_text : g_th->text_primary);
-            char sb[16]; usize sp = a_fmt_u64(sb, sizeof(sb), g_fsizes[i]); a_append(sb, &sp, sizeof(sb), "B");
-            i32 sw2 = agfx_text_w(&g_font_ui12, sb);
-            agfx_draw_text(&g_font_ui12, ir.x + ir.w - sw2 - 6, ir.y + 7, sb, sel ? g_th->accent_text : g_th->text_muted);
+            char lbl[64]; usize lp = 0;
+            if (is_dir) a_append(lbl, &lp, sizeof(lbl), "[D] ");
+            a_append(lbl, &lp, sizeof(lbl), g_fents[i].name);
+            agfx_draw_text_trunc(&g_font_ui14, ir.x + 10, ir.y + 5, ir.w - 54, lbl,
+                                 sel ? g_th->accent_text : (is_dir ? g_th->info : g_th->text_primary));
+            if (!is_dir) {
+                char sb[16]; usize sp = a_fmt_u64(sb, sizeof(sb), g_fents[i].size); a_append(sb, &sp, sizeof(sb), "B");
+                i32 sw2 = agfx_text_w(&g_font_ui12, sb);
+                agfx_draw_text(&g_font_ui12, ir.x + ir.w - sw2 - 6, ir.y + 7, sb, sel ? g_th->accent_text : g_th->text_muted);
+            }
             sy += 31;
         }
         aui_button((ARect){ 10, h - 42, (sw - 26) / 2, 30 }, "+ New", true, false);
@@ -169,7 +187,7 @@ static void files_draw(i32 w, i32 h) {
             agfx_draw_text_center(&g_font_ui14, (ARect){ px, 0, pw, h }, "No files in RAMFS", g_th->text_muted);
             return;
         }
-        agfx_draw_text(&g_font_ui17, px, 16, g_fnames[g_fsel], g_th->text_primary);
+        agfx_draw_text_trunc(&g_font_ui17, px, 16, pw - 210, g_fents[g_fsel].name, g_th->text_primary);
         aui_button((ARect){ w - 196, 14, 108, 30 }, "Open in Notes", true, false);
         aui_button((ARect){ w - 80, 14, 62, 30 }, "Delete", false, false);
         aui_card(px, 56, pw, h - 72);
@@ -289,20 +307,24 @@ static void files_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type,
         for (i32 i = 0; i < g_fcount && sy + 30 < g_h - 50; i++) {
             if (apt_in(x, y, (ARect){ 10, sy, sw - 20, 28 })) {
                 g_fsel = i;
-                i64 n = rpc_fs_read(g_fnames[g_fsel], g_fprev, sizeof(g_fprev));
-                if (n < 0) g_fprev[0] = 0;
+                files_read_selected();
                 return;
             }
             sy += 31;
         }
         if (g_fcount > 0 && apt_in(x, y, (ARect){ g_w - 196, 14, 108, 30 })) {
-            app_open_app(APP_NOTES, g_fnames[g_fsel]);
+            if (!(g_fents[g_fsel].flags & RAMFS_FLAG_DIR)) {
+                app_open_app(APP_NOTES, g_fents[g_fsel].name);
+            }
             return;
         }
         if (g_fcount > 0 && apt_in(x, y, (ARect){ g_w - 80, 14, 62, 30 })) {
-            rpc_fs_remove(g_fnames[g_fsel]);
-            files_refresh();
-            app_toast("Deleted file");
+            if (rpc_fs_remove(g_fents[g_fsel].name) == OLIVE_OK) {
+                files_refresh();
+                app_toast("Deleted file");
+            } else {
+                app_toast("Delete failed");
+            }
         }
         return;
     }

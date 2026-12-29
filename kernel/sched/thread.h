@@ -48,6 +48,10 @@ typedef struct Thread {
     struct Thread *join_waiters;
 
     /* Synchronous Endpoint IPC buffers */
+    struct EndpointObj *active_ep;
+    bool ipc_failed;
+    bool proc_thread_counted;
+    volatile u64 uaccess_fault_rip;
     OliveIpcMsg ipc_req;
     OliveIpcMsg ipc_resp;
 
@@ -59,5 +63,6 @@ STATIC_ASSERT((__builtin_offsetof(Thread, fpu_state) % 16) == 0, "Thread.fpu_sta
 
 Thread *thread_create_kernel(const char *name, KernelThreadFn fn, void *arg);
 Thread *thread_create_user(const char *name, Process *proc, u64 entry_va, u64 user_rsp, u64 arg);
+bool    process_decrement_live_thread(Thread *cur);
 void    thread_exit_current(i64 code) NORETURN;
 i64     thread_join(Thread *target);

@@ -285,8 +285,11 @@ i64 rpc_wifi_ctl(OliveWifiCtl *ctl) {
     a_memcpy(g_shm->rpc_buf, ctl, sizeof(OliveWifiCtl));
     g_shm->rpc_len = sizeof(OliveWifiCtl);
     WmRpcRepPayload rep;
-    if (!rpc_call(RPC_WIFI_CTL, NULL, sizeof(OliveWifiCtl), 0, &rep)) return OLIVE_ERR_CLOSED;
-    a_memcpy(ctl, g_shm->rpc_buf, sizeof(OliveWifiCtl));
+    bool ok = rpc_call(RPC_WIFI_CTL, NULL, sizeof(OliveWifiCtl), 0, &rep);
+    if (ok) a_memcpy(ctl, g_shm->rpc_buf, sizeof(OliveWifiCtl));
+    volatile u8 *vp = (volatile u8 *)g_shm->rpc_buf;
+    for (usize zi = 0; zi < sizeof(OliveWifiCtl); zi++) vp[zi] = 0;
+    if (!ok) return OLIVE_ERR_CLOSED;
     return rep.status;
 }
 

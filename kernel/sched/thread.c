@@ -1,5 +1,6 @@
 #include "thread.h"
 #include "sched.h"
+#include "cap/ipc.h"
 #include "mm/heap.h"
 #include "arch/x86_64/cpu.h"
 #include "lib/string.h"
@@ -66,6 +67,10 @@ Thread *thread_create_user(const char *name, Process *proc, u64 entry_va, u64 us
     /* Preserve 16n for ELF _start and 16n+8 for C thread entrypoints */
     t->user_rsp = user_rsp & ~0x7ULL;
     t->user_arg = arg;
+    if (proc) {
+        t->proc_thread_counted = true;
+        __atomic_add_fetch(&proc->live_threads, 1U, __ATOMIC_SEQ_CST);
+    }
     sched_add_thread(t);
     return t;
 }
@@ -86,7 +91,23 @@ void thread_start_current(void) {
     }
 }
 
+bool process_decrement_live_thread(Thread *cur) {
+    if (!cur || !cur->proc) return false;
+    if (!__atomic_exchange_n(&cur->proc_thread_counted, false, __ATOMIC_SEQ_CST)) {
+        return false;
+    }
+    u32 rem = __atomic_sub_fetch(&cur->proc->live_threads, 1U, __ATOMIC_SEQ_CST);
+    return rem == 0U;
+}
+
 NORETURN void thread_exit_current(i64 code) {
+    Thread *cur = sched_current();
+    if (cur) {
+        endpoint_on_thread_exit(cur);
+        if (process_decrement_live_thread(cur) && cur->proc && cur->proc->killed) {
+            cap_table_destroy(&cur->proc->caps);
+        }
+    }
     sched_set_zombie_and_exit(code);
 }
 

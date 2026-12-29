@@ -5,6 +5,8 @@
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "sched/sched.h"
+#include "sched/thread.h"
+#include "sync/spinlock.h"
 #include "time/timer.h"
 #include "console/kprintf.h"
 #include "lib/string.h"
@@ -458,8 +460,10 @@
 #define RTW89_TX_QSEL_BE_0         0x00U
 #define RTW89_TX_QSEL_B0_MGMT      0x12U
 #define RTW89_HW_RATE_CCK1         0x00U
+#define RTW89_HW_RATE_CCK2         0x01U
 #define RTW89_HW_RATE_OFDM6        0x04U
 #define RTW89_HW_RATE_OFDM12       0x06U
+#define RTW89_HW_RATE_OFDM24       0x08U
 
 /* RX packet types (AX_RXD_RPKT_TYPE_MASK) */
 #define RTW89_RX_TYPE_WIFI         0U
@@ -552,14 +556,38 @@ static u64 g_rpq_bd_phys = 0;
 static u64 g_rpq_buf_phys[RPQ_BD_COUNT];
 static u16 g_rpq_wp = 0;
 
+static Spinlock g_rtw_hw_lock = SPINLOCK_INIT;
+static volatile u32 g_rtw_op_lock = 0;
+
+static bool rtw89_op_trylock(void) {
+    u32 expected = 0;
+    return __atomic_compare_exchange_n(&g_rtw_op_lock, &expected, 1U, false,
+                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+static void rtw89_op_lock(void) {
+    while (!rtw89_op_trylock()) {
+        sched_sleep_ms(2);
+    }
+}
+
+static void rtw89_op_unlock(void) {
+    __atomic_store_n(&g_rtw_op_lock, 0U, __ATOMIC_RELEASE);
+}
+
+static void rtw89_scrub(void *p, usize n) {
+    volatile u8 *vp = (volatile u8 *)p;
+    for (usize i = 0; i < n; i++) vp[i] = 0;
+}
+
 static u64 g_ach0_bd_phys = 0;
 static u64 g_ach0_txwd_phys = 0;
-static u64 g_ach0_pkt_phys[8];
+static u64 g_ach0_pkt_phys[ACH0_BD_COUNT / 2];
 static u16 g_ach0_wp = 0;
 
 static u64 g_ch8_bd_phys = 0;
 static u64 g_ch8_txwd_phys = 0;
-static u64 g_ch8_pkt_phys[4];
+static u64 g_ch8_pkt_phys[CH8_BD_COUNT / 2];
 static u16 g_ch8_wp = 0;
 
 static u16 g_tx_seq = 1;
@@ -568,15 +596,113 @@ static bool g_vif_created = false;
 
 /* Stage 3 STA session state */
 static bool g_sta_active = false;
+static volatile bool g_off_channel_scan = false;
+static bool g_bg_thread_started = false;
 static u8   g_target_bssid[6];
 static u8   g_ptk[48]; /* KCK[0..15], KEK[16..31], TK[32..47] */
+static u8   g_pending_ptk[48];
+static u8   g_rekey_snonce[32];
+static bool g_ptk_rekey_pending = false;
 static u8   g_gtk[16];
 static u8   g_gtk_id = 1;
 static bool g_has_gtk = false;
 static u64  g_tx_pn = 1;
 
+/* Replay & duplicate-frame tracking */
+static u16  g_rx_last_seq[17];
+static bool g_rx_last_seq_valid[17];
+static u64  g_rx_uc_pn = 0;
+static u64  g_rx_mc_pn = 0;
+static bool g_rx_uc_pn_valid = false;
+static bool g_rx_mc_pn_valid = false;
+
+/* Cached STA config for PMK fast reconnect (NEVER stores plaintext password!) */
+typedef struct {
+    bool valid;
+    bool auto_reconnect;
+    bool has_pmk;
+    u8   bssid[6];
+    u8   channel;
+    u8   security;
+    u8   group_cipher;
+    u8   pmk[32];
+    char ssid[33];
+} Rtw89StaConfig;
+
+static Rtw89StaConfig g_sta_cfg;
+
+/* Link health & reconnect state */
+static u64  g_last_bcn_ns = 0;
+static u64  g_last_rx_ns = 0;
+static u64  g_last_ka_ns = 0;
+static u32  g_keepalive_miss = 0;
+static u32  g_reconn_attempt = 0;
+static u64  g_next_reconn_ns = 0;
+static u32  g_rc_last_done = 0;
+static u32  g_rc_last_retry = 0;
+static u32  g_rc_last_drop = 0;
+static u64  g_rc_last_ns = 0;
+
+/* Adaptive TX rate control ladder */
+typedef struct {
+    u8  idx;
+    u32 clean_ok;
+} Rtw89RateCtrl;
+
+static Rtw89RateCtrl g_rate_ctrl = { .idx = 3U, .clean_ok = 0U };
+
+static const u16 g_rate_ladder[5] = {
+    RTW89_HW_RATE_CCK1,
+    RTW89_HW_RATE_CCK2,
+    RTW89_HW_RATE_OFDM6,
+    RTW89_HW_RATE_OFDM12,
+    RTW89_HW_RATE_OFDM24,
+};
+
+static u16 rtw89_rate_ctrl_update(Rtw89RateCtrl *rc, u32 done_delta, u32 retry_delta,
+                                  u32 drop_delta, i8 rssi_dbm) {
+    u32 total = done_delta + retry_delta + drop_delta;
+    if (total >= 4U || drop_delta > 0U) {
+        bool high_retry = (total >= 4U) && ((retry_delta * 100U) > (total * 35U));
+        if (drop_delta > 0U || high_retry) {
+            if (rc->idx > 0U) rc->idx--;
+            rc->clean_ok = 0U;
+        } else if (drop_delta == 0U && (retry_delta * 100U) < (total * 12U)) {
+            rc->clean_ok += done_delta;
+            if (rc->clean_ok >= 24U && rc->idx < 4U) {
+                i8 min_rssi = (rc->idx == 0U) ? -96 :
+                              (rc->idx == 1U) ? -86 :
+                              (rc->idx == 2U) ? -70 : -60;
+                if (rssi_dbm == 0 || rssi_dbm > min_rssi) {
+                    rc->idx++;
+                    rc->clean_ok = 0U;
+                }
+            }
+        }
+    }
+    return g_rate_ladder[rc->idx];
+}
+
+static bool rtw89_check_rx_dup(u16 *last_seq, bool *last_valid, u8 tid, u16 seq_ctrl, bool is_retry) {
+    if (tid >= 17U) tid = 16U;
+    if (is_retry && last_valid[tid] && last_seq[tid] == seq_ctrl) {
+        return true;
+    }
+    last_seq[tid] = seq_ctrl;
+    last_valid[tid] = true;
+    return false;
+}
+
+static u64 rtw89_reconnect_backoff_ms(u32 attempt) {
+    static const u64 table[5] = { 1000ULL, 2000ULL, 4000ULL, 8000ULL, 15000ULL };
+    if (attempt >= 5U) return table[4];
+    return table[attempt];
+}
+
 typedef struct {
     u16 len;
+    u8  encrypted;
+    u8  pad;
     u8  data[512];
 } Rtw89SmallPkt;
 
@@ -1705,11 +1831,11 @@ static bool rtw89_stage2_pci_rings_init(void) {
         rtw89_stage2_fail(4, "TX ring alloc failed");
         return false;
     }
-    for (u32 i = 0; i < 8; i++) {
+    for (u32 i = 0; i < (ACH0_BD_COUNT / 2U); i++) {
         if (!g_ach0_pkt_phys[i]) g_ach0_pkt_phys[i] = pmm_alloc_zero_below(0x100000000ULL);
         if (!g_ach0_pkt_phys[i]) { rtw89_stage2_fail(4, "ACH0 pkt alloc failed"); return false; }
     }
-    for (u32 i = 0; i < 4; i++) {
+    for (u32 i = 0; i < (CH8_BD_COUNT / 2U); i++) {
         if (!g_ch8_pkt_phys[i]) g_ch8_pkt_phys[i] = pmm_alloc_zero_below(0x100000000ULL);
         if (!g_ch8_pkt_phys[i]) { rtw89_stage2_fail(4, "CH8 pkt alloc failed"); return false; }
     }
@@ -1971,22 +2097,24 @@ static bool rtw89_parse_beacon_mgmt(const u8 *frame, usize len, i8 rssi_dbm, u8 
 }
 
 static void rtw89_q_push_small(Rtw89SmallPkt *q, u32 *head, u32 *tail, u32 cap,
-                               const u8 *data, usize len) {
+                               const u8 *data, usize len, bool encrypted) {
     if (len == 0 || len > 512) return;
     u32 next = (*head + 1U) % cap;
     if (next == *tail) *tail = (*tail + 1U) % cap; /* drop oldest */
     q[*head].len = (u16)len;
+    q[*head].encrypted = encrypted ? 1U : 0U;
     memcpy(q[*head].data, data, len);
     *head = next;
 }
 
 static bool rtw89_q_pop_small(Rtw89SmallPkt *q, u32 *head, u32 *tail, u32 cap,
-                              u8 *out, usize max_len, usize *out_len) {
+                              u8 *out, usize max_len, usize *out_len, bool *out_enc) {
     if (*tail == *head) return false;
     u16 n = q[*tail].len;
     if (n > max_len) n = (u16)max_len;
     memcpy(out, q[*tail].data, n);
     *out_len = n;
+    if (out_enc) *out_enc = q[*tail].encrypted != 0;
     *tail = (*tail + 1U) % cap;
     return true;
 }
@@ -2004,22 +2132,87 @@ static void rtw89_handle_rx_mgmt_sta(const u8 *frame, usize len) {
     if (len < 24) return;
     const u8 *a1 = frame + 4;
     const u8 *a2 = frame + 10;
-    if (memcmp(a1, g_rtw.mac, 6) != 0 || memcmp(a2, g_target_bssid, 6) != 0) return;
+    static const u8 bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    bool to_us = (memcmp(a1, g_rtw.mac, 6) == 0);
+    bool is_bc = (memcmp(a1, bcast, 6) == 0);
+    if (memcmp(a2, g_target_bssid, 6) != 0) return;
 
     u8 subtype = frame[0] & 0xF0U;
-    if (subtype == 0xB0U || subtype == 0x10U) { /* Auth or AssocResp */
-        rtw89_q_push_small(g_mgmt_rx_q, &g_mgmt_rx_head, &g_mgmt_rx_tail, MGMT_RX_Q_SZ, frame, len);
-    } else if (subtype == 0xC0U || subtype == 0xA0U) { /* Deauth or Disassoc */
+    if (to_us && (subtype == 0xB0U || subtype == 0x10U)) { /* Auth or AssocResp */
+        g_last_rx_ns = timer_now_ns();
+        rtw89_q_push_small(g_mgmt_rx_q, &g_mgmt_rx_head, &g_mgmt_rx_tail, MGMT_RX_Q_SZ, frame, len, false);
+    } else if ((to_us || is_bc) && (subtype == 0xC0U || subtype == 0xA0U)) { /* Deauth or Disassoc */
         u16 reason = (len >= 26) ? le16_at(frame + 24) : 0;
         if (g_rtw.connected) {
             g_rtw.connected = false;
             g_rtw.encrypted = false;
+            g_ptk_rekey_pending = false;
+            rtw89_scrub(g_pending_ptk, sizeof(g_pending_ptk));
+            if (g_sta_cfg.valid && g_sta_cfg.auto_reconnect) {
+                g_rtw.link_state = OLIVE_WIFI_STATE_RECONNECTING;
+                g_next_reconn_ns = timer_now_ns() + 1000000000ULL;
+                g_reconn_attempt = 0;
+            } else {
+                g_rtw.link_state = OLIVE_WIFI_STATE_IDLE;
+            }
             strncpy(g_rtw.conn_status,
-                    subtype == 0xC0U ? "Deauthenticated by AP" : "Disassociated by AP",
+                    subtype == 0xC0U ? "Deauthenticated by AP (reconnecting)" : "Disassociated by AP (reconnecting)",
                     sizeof(g_rtw.conn_status) - 1);
-            kprintf("[WIFI] Link dropped (subtype=0x%02x reason=%u)\n", subtype, reason);
+            kprintf("[WIFI] Link dropped (subtype=0x%02x reason=%u bcast=%u)\n",
+                    subtype, reason, is_bc ? 1U : 0U);
         }
     }
+}
+
+typedef struct {
+    const u8 *da;
+    const u8 *sa;
+    u16       ethertype;
+    const u8 *pl;
+    usize     pl_len;
+} Rtw89Subframe;
+
+static u32 rtw89_extract_amsdu_subframes(const u8 *msdu, usize msdu_len,
+                                         Rtw89Subframe *out, u32 max_out) {
+    u32 count = 0;
+    usize off = 0;
+    while (off + 14U <= msdu_len && count < max_out) {
+        const u8 *da = msdu + off;
+        const u8 *sa = msdu + off + 6U;
+        u16 sub_len = be16_at(msdu + off + 12U);
+        if (sub_len < 8U || off + 14U + (usize)sub_len > msdu_len) break;
+        const u8 *llc = msdu + off + 14U;
+        if (llc[0] == 0xAA && llc[1] == 0xAA && llc[2] == 0x03 &&
+            llc[3] == 0x00 && llc[4] == 0x00 && llc[5] == 0x00) {
+            out[count].da = da;
+            out[count].sa = sa;
+            out[count].ethertype = be16_at(llc + 6U);
+            out[count].pl = llc + 8U;
+            out[count].pl_len = (usize)sub_len - 8U;
+            count++;
+        }
+        usize next = (off + 14U + (usize)sub_len + 3U) & ~(usize)3U;
+        if (next <= off) break;
+        off = next;
+    }
+    return count;
+}
+
+static void rtw89_dispatch_rx_subframe(const Rtw89Subframe *sf, bool was_encrypted) {
+    if (sf->ethertype == 0x888EU) {
+        g_rtw.eapol_rx++;
+        rtw89_q_push_small(g_eapol_rx_q, &g_eapol_rx_head, &g_eapol_rx_tail,
+                           EAPOL_RX_Q_SZ, sf->pl, sf->pl_len, was_encrypted);
+        return;
+    }
+    if (!g_rtw.connected || 14U + sf->pl_len > 1600U) return;
+    u8 eth[1600];
+    memcpy(eth, sf->da, 6);
+    memcpy(eth + 6, sf->sa, 6);
+    put_be16(eth + 12, sf->ethertype);
+    if (sf->pl_len > 0) memcpy(eth + 14, sf->pl, sf->pl_len);
+    rtw89_q_push_eth(eth, 14U + sf->pl_len);
+    g_rtw.rx_data_pkts++;
 }
 
 static void rtw89_handle_rx_data_sta(const u8 *frame, usize len) {
@@ -2039,22 +2232,48 @@ static void rtw89_handle_rx_data_sta(const u8 *frame, usize len) {
 
     bool is_qos = (fc0 & 0x80U) != 0;
     bool is_htc = (fc1 & 0x80U) != 0;
+    bool is_retry = (fc1 & 0x08U) != 0;
     usize hdr_len = 24U + (is_qos ? 2U : 0U) + (is_htc ? 4U : 0U);
     if (len < hdr_len) return;
+    u8 tid = is_qos ? (u8)(frame[24] & 0x0FU) : 16U;
+    u16 seq_ctrl = le16_at(frame + 22);
+    if (!is_mc && rtw89_check_rx_dup(g_rx_last_seq, g_rx_last_seq_valid, tid, seq_ctrl, is_retry)) {
+        g_rtw.dup_rx_dropped++;
+        return;
+    }
+
     bool is_amsdu = is_qos && ((frame[24] & 0x80U) != 0);
+    bool was_encrypted = (fc1 & 0x40U) != 0;
 
     const u8 *msdu = frame + hdr_len;
     usize msdu_len = len - hdr_len;
 
-    if (fc1 & 0x40U) { /* Protected */
+    if (was_encrypted) { /* Protected */
         if (!g_rtw.encrypted) return;
         const u8 *key = is_mc ? g_gtk : &g_ptk[32];
         if (is_mc && !g_has_gtk) return;
         if (len > sizeof(g_rx_dec_buf) + 40U) return;
         usize dec_len = 0;
-        if (!wifi_ccmp_decrypt(key, frame, len, hdr_len, g_rx_dec_buf, &dec_len, NULL, NULL)) {
+        u64 rx_pn = 0;
+        u8  rx_kid = 0;
+        if (!wifi_ccmp_decrypt(key, frame, len, hdr_len, g_rx_dec_buf, &dec_len, &rx_pn, &rx_kid)) {
             g_rtw.rx_ccmp_err++;
             return;
+        }
+        if (is_mc) {
+            if (rx_kid != g_gtk_id || (g_rx_mc_pn_valid && rx_pn <= g_rx_mc_pn)) {
+                g_rtw.rx_ccmp_err++;
+                return;
+            }
+            g_rx_mc_pn = rx_pn;
+            g_rx_mc_pn_valid = true;
+        } else {
+            if (rx_kid != 0 || (g_rx_uc_pn_valid && rx_pn <= g_rx_uc_pn)) {
+                g_rtw.rx_ccmp_err++;
+                return;
+            }
+            g_rx_uc_pn = rx_pn;
+            g_rx_uc_pn_valid = true;
         }
         msdu = g_rx_dec_buf;
         msdu_len = dec_len;
@@ -2066,16 +2285,15 @@ static void rtw89_handle_rx_data_sta(const u8 *frame, usize len) {
         }
     }
 
-    const u8 *sa = a3;
-    const u8 *da = a1;
+    if (!is_mc) g_last_rx_ns = timer_now_ns();
+
     if (is_amsdu) {
-        if (msdu_len < 14 + 8) return;
-        u16 sub_len = be16_at(msdu + 12);
-        if (14U + sub_len > msdu_len || sub_len < 8) return;
-        da = msdu;
-        sa = msdu + 6;
-        msdu += 14;
-        msdu_len = sub_len;
+        Rtw89Subframe sfs[16];
+        u32 nsf = rtw89_extract_amsdu_subframes(msdu, msdu_len, sfs, 16U);
+        for (u32 i = 0; i < nsf; i++) {
+            rtw89_dispatch_rx_subframe(&sfs[i], was_encrypted);
+        }
+        return;
     }
 
     if (msdu_len < 8) return;
@@ -2083,24 +2301,14 @@ static void rtw89_handle_rx_data_sta(const u8 *frame, usize len) {
         msdu[3] != 0x00 || msdu[4] != 0x00 || msdu[5] != 0x00) {
         return;
     }
-    u16 et = be16_at(msdu + 6);
-    const u8 *pl = msdu + 8;
-    usize pl_len = msdu_len - 8;
-
-    if (et == 0x888EU) {
-        g_rtw.eapol_rx++;
-        rtw89_q_push_small(g_eapol_rx_q, &g_eapol_rx_head, &g_eapol_rx_tail, EAPOL_RX_Q_SZ, pl, pl_len);
-        return;
-    }
-    if (!g_rtw.connected || 14U + pl_len > 1600U) return;
-
-    u8 eth[1600];
-    memcpy(eth, da, 6);
-    memcpy(eth + 6, sa, 6);
-    put_be16(eth + 12, et);
-    if (pl_len > 0) memcpy(eth + 14, pl, pl_len);
-    rtw89_q_push_eth(eth, 14U + pl_len);
-    g_rtw.rx_data_pkts++;
+    Rtw89Subframe sf = {
+        .da = a1,
+        .sa = a3,
+        .ethertype = be16_at(msdu + 6),
+        .pl = msdu + 8,
+        .pl_len = msdu_len - 8,
+    };
+    rtw89_dispatch_rx_subframe(&sf, was_encrypted);
 }
 
 static void rtw89_handle_rx_buf(const u8 *buf, usize buf_len) {
@@ -2132,9 +2340,13 @@ static void rtw89_handle_rx_buf(const u8 *buf, usize buf_len) {
                                             g_scan_aps, &g_scan_ap_count, RTW89_MAX_SCAN_APS)) {
                     g_rtw.beacon_pkts++;
                     g_rtw.scan_ap_count = g_scan_ap_count;
-                    if (g_sta_active && memcmp(payload + 16, g_target_bssid, 6) == 0 &&
-                        g_last_rssi_dbm > -120 && g_last_rssi_dbm < 0) {
-                        g_rtw.assoc_rssi = g_last_rssi_dbm;
+                    if (g_sta_active && memcmp(payload + 16, g_target_bssid, 6) == 0) {
+                        u64 now_ns = timer_now_ns();
+                        g_last_bcn_ns = now_ns;
+                        g_last_rx_ns = now_ns;
+                        if (g_last_rssi_dbm > -120 && g_last_rssi_dbm < 0) {
+                            g_rtw.assoc_rssi = g_last_rssi_dbm;
+                        }
                     }
                 }
             } else if (g_sta_active) {
@@ -2146,7 +2358,7 @@ static void rtw89_handle_rx_buf(const u8 *buf, usize buf_len) {
     }
 }
 
-static u32 rtw89_poll_rxq(void) {
+static u32 rtw89_poll_rxq_locked(void) {
     if (!g_rtw.rxq_ok || !g_rxq_bd_phys) return 0;
     u32 idx_reg = r32(R_AX_RXQ_RXBD_IDX);
     g_rtw.rxq_idx_reg = idx_reg;
@@ -2176,7 +2388,14 @@ static u32 rtw89_poll_rxq(void) {
     return processed;
 }
 
-static void rtw89_poll_rpq(void) {
+static u32 rtw89_poll_rxq(void) {
+    u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+    u32 n = rtw89_poll_rxq_locked();
+    spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+    return n;
+}
+
+static void rtw89_poll_rpq_locked(void) {
     if (!g_rtw.rxq_ok || !g_rpq_bd_phys) return;
     u32 idx_reg = r32(R_AX_RPQ_RXBD_IDX);
     g_rtw.rpq_idx_reg = idx_reg;
@@ -2219,6 +2438,12 @@ static void rtw89_poll_rpq(void) {
     }
 }
 
+static void rtw89_poll_rpq(void) {
+    u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+    rtw89_poll_rpq_locked();
+    spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+}
+
 /* ---------- Stage 3: POH TXWD Builder, TX Engine & VIF/CAM Setup ---------- */
 static void rtw89_fill_txwd_poh(u8 *txwd, u8 ch_dma, u8 qsel, u16 pkt_len, u8 hdr_len,
                                 u16 sw_seq, u16 hw_rate, bool dis_fb, u16 wp_seq, u32 pkt_phys) {
@@ -2254,9 +2479,10 @@ static void rtw89_fill_txwd_poh(u8 *txwd, u8 ch_dma, u8 qsel, u16 pkt_len, u8 hd
     put_le32(txwd + 60, pkt_phys);
 }
 
-static bool rtw89_tx_80211(bool is_mgmt, const u8 *frame, usize len, u16 hw_rate, bool wait_rpp) {
+static bool rtw89_tx_80211_locked(bool is_mgmt, const u8 *frame, usize len, u16 hw_rate,
+                                  u32 *out_prev_rpp) {
     if (!g_rtw.stage2_ok || !frame || len < 24 || len > 1900) return false;
-    rtw89_poll_rpq();
+    rtw89_poll_rpq_locked();
 
     u32 bd_count  = is_mgmt ? CH8_BD_COUNT : ACH0_BD_COUNT;
     u32 idx_reg   = is_mgmt ? R_AX_CH8_TXBD_IDX : R_AX_ACH0_TXBD_IDX;
@@ -2270,14 +2496,19 @@ static bool rtw89_tx_80211(bool is_mgmt, const u8 *frame, usize len, u16 hw_rate
     u16 wp = *wp_ptr;
     u16 next_wp = (u16)((wp + 1U) % bd_count);
     u64 ring_dl = timer_now_ns() + 20000000ULL;
+    bool ring_ready = false;
     while (timer_now_ns() < ring_dl) {
         u16 hw_idx = (u16)((r32(idx_reg) >> 16) & 0x0FFFU);
-        if (next_wp != hw_idx) break;
-        rtw89_poll_rpq();
+        if (next_wp != hw_idx) { ring_ready = true; break; }
+        rtw89_poll_rpq_locked();
         timer_busy_wait_us(50);
     }
+    if (!ring_ready) {
+        g_rtw.tx_drop++;
+        return false;
+    }
 
-    u32 pkt_slot = is_mgmt ? (wp & 7U) : (wp & 15U);
+    u32 pkt_slot = wp;
     u64 pkt_page = is_mgmt ? g_ch8_pkt_phys[pkt_slot >> 1] : g_ach0_pkt_phys[pkt_slot >> 1];
     u64 pkt_phys = pkt_page + (u64)(pkt_slot & 1U) * 2048ULL;
     u8 *pkt_buf  = (u8 *)phys_to_virt(pkt_phys);
@@ -2295,18 +2526,27 @@ static bool rtw89_tx_80211(bool is_mgmt, const u8 *frame, usize len, u16 hw_rate
     bds[wp].option = (u16)RTW89_PCI_TXBD_OPTION_LS;
     bds[wp].dma    = (u32)txwd_phys;
 
-    u32 prev_rpp = g_rpp_events;
+    if (out_prev_rpp) *out_prev_rpp = g_rpp_events;
     __asm__ volatile("mfence" ::: "memory");
     *wp_ptr = next_wp;
     w16(idx_reg, next_wp);
     g_rtw.tx_pkts++;
+    return true;
+}
+
+static bool rtw89_tx_80211(bool is_mgmt, const u8 *frame, usize len, u16 hw_rate, bool wait_rpp) {
+    u32 prev_rpp = 0;
+    u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+    bool ok = rtw89_tx_80211_locked(is_mgmt, frame, len, hw_rate, &prev_rpp);
+    spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+    if (!ok) return false;
 
     if (wait_rpp) {
         u64 dl = timer_now_ns() + 30000000ULL;
         while (timer_now_ns() < dl) {
             rtw89_poll_rpq();
             (void)rtw89_poll_rxq();
-            if (g_rpp_events != prev_rpp) break;
+            if (__atomic_load_n(&g_rpp_events, __ATOMIC_RELAXED) != prev_rpp) break;
             timer_busy_wait_us(200);
         }
     }
@@ -3227,9 +3467,73 @@ static void rtw89_build_rsn_ie(u8 out[22], u8 group_cipher) {
     if (group_cipher == 2 || group_cipher == 4) out[7] = group_cipher;
 }
 
+static void rtw89_set_channel_2g_safe(u8 ch) {
+    u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+    rtw8851b_set_channel_2g(ch);
+    spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+}
+
+static bool rtw89_send_null_data(bool ps_bit, bool wait_rpp, bool *out_acked) {
+    if (!g_rtw.stage2_ok || !g_sta_active) return false;
+    u8 null_f[24];
+    memset(null_f, 0, sizeof(null_f));
+    null_f[0] = 0x48; /* Data: Null Function */
+    null_f[1] = (u8)(0x01U | (ps_bit ? 0x10U : 0x00U)); /* ToDS | optional PM */
+    put_le16(null_f + 2, 0x013AU);
+    memcpy(null_f + 4, g_target_bssid, 6);
+    memcpy(null_f + 10, g_rtw.mac, 6);
+    memcpy(null_f + 16, g_target_bssid, 6);
+
+    u32 prev_done = g_rtw.tx_done;
+    u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+    put_le16(null_f + 22, (u16)(g_tx_seq++ << 4));
+    u32 prev_rpp = 0;
+    bool ok = rtw89_tx_80211_locked(false, null_f, sizeof(null_f), RTW89_HW_RATE_CCK1, &prev_rpp);
+    spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+    if (!ok) return false;
+
+    if (wait_rpp) {
+        u64 dl = timer_now_ns() + 35000000ULL;
+        while (timer_now_ns() < dl) {
+            rtw89_poll_rpq();
+            (void)rtw89_poll_rxq();
+            if (__atomic_load_n(&g_rpp_events, __ATOMIC_RELAXED) != prev_rpp) break;
+            timer_busy_wait_us(200);
+        }
+    }
+    if (out_acked) *out_acked = (g_rtw.tx_done > prev_done);
+    return true;
+}
+
+static void rtw89_send_probe_req(const char *ssid_opt) {
+    if (!g_rtw.stage2_ok) return;
+    u8 pr[96];
+    memset(pr, 0, sizeof(pr));
+    pr[0] = 0x40; /* Mgmt: Probe Request */
+    put_le16(pr + 2, 0x013AU);
+    memset(pr + 4, 0xFF, 6);
+    memcpy(pr + 10, g_rtw.mac, 6);
+    memset(pr + 16, 0xFF, 6);
+    usize p = 24;
+    usize sl = (ssid_opt && ssid_opt[0]) ? strlen(ssid_opt) : 0;
+    if (sl > 32) sl = 32;
+    pr[p++] = 0;
+    pr[p++] = (u8)sl;
+    if (sl > 0) { memcpy(pr + p, ssid_opt, sl); p += sl; }
+    static const u8 sr[10] = { 1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24 };
+    static const u8 er[6]  = { 50, 4, 0x30, 0x48, 0x60, 0x6C };
+    memcpy(pr + p, sr, sizeof(sr)); p += sizeof(sr);
+    memcpy(pr + p, er, sizeof(er)); p += sizeof(er);
+
+    u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+    put_le16(pr + 22, (u16)(g_tx_seq++ << 4));
+    (void)rtw89_tx_80211_locked(true, pr, p, RTW89_HW_RATE_CCK1, NULL);
+    spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+}
+
 static bool rtw89_send_eapol_key(u16 key_info, const u8 replay[8],
                                  const u8 nonce[32], const u8 *key_data, usize kd_len,
-                                 const u8 kck[16], bool wait_rpp) {
+                                 const u8 kck[16], bool encrypt_frame, bool wait_rpp) {
     if (kd_len > 64) return false;
     u8 eapol[4 + 95 + 64];
     memset(eapol, 0, sizeof(eapol));
@@ -3239,7 +3543,6 @@ static bool rtw89_send_eapol_key(u16 key_info, const u8 replay[8],
     put_be16(eapol + 2, (u16)body_len);
     eapol[4] = 2; /* RSN Key Descriptor */
     put_be16(eapol + 5, key_info);
-    /* key_len = 0 for M2/M4/GroupM2 */
     if (replay) memcpy(eapol + 9, replay, 8);
     if (nonce)  memcpy(eapol + 17, nonce, 32);
     put_be16(eapol + 97, (u16)kd_len);
@@ -3252,6 +3555,10 @@ static bool rtw89_send_eapol_key(u16 key_info, const u8 replay[8],
         memcpy(eapol + 81, mic, 16);
     }
 
+    static const u8 llc[8] = { 0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E };
+    u32 prev_rpp = 0;
+    u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+
     u8 hdr[24];
     memset(hdr, 0, sizeof(hdr));
     hdr[0] = 0x08; /* Data */
@@ -3262,15 +3569,15 @@ static bool rtw89_send_eapol_key(u16 key_info, const u8 replay[8],
     memcpy(hdr + 16, g_target_bssid, 6);
     put_le16(hdr + 22, (u16)(g_tx_seq++ << 4));
 
-    static const u8 llc[8] = { 0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E };
     memcpy(g_tx_msdu_buf, llc, 8);
     memcpy(g_tx_msdu_buf + 8, eapol, eapol_len);
     usize msdu_len = 8U + eapol_len;
 
     usize frame_len = 0;
-    if (g_rtw.encrypted) {
+    if (encrypt_frame) {
         if (!wifi_ccmp_encrypt(&g_ptk[32], g_tx_pn++, 0, hdr, 24,
                                g_tx_msdu_buf, msdu_len, g_tx_frame_buf, &frame_len)) {
+            spin_unlock_irqrestore(&g_rtw_hw_lock, f);
             return false;
         }
     } else {
@@ -3279,11 +3586,21 @@ static bool rtw89_send_eapol_key(u16 key_info, const u8 replay[8],
         frame_len = 24U + msdu_len;
     }
 
-    if (rtw89_tx_80211(false, g_tx_frame_buf, frame_len, RTW89_HW_RATE_CCK1, wait_rpp)) {
-        g_rtw.eapol_tx++;
-        return true;
+    bool ok = rtw89_tx_80211_locked(false, g_tx_frame_buf, frame_len, RTW89_HW_RATE_CCK1, &prev_rpp);
+    if (ok) g_rtw.eapol_tx++;
+    spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+    if (!ok) return false;
+
+    if (wait_rpp) {
+        u64 dl = timer_now_ns() + 30000000ULL;
+        while (timer_now_ns() < dl) {
+            rtw89_poll_rpq();
+            (void)rtw89_poll_rxq();
+            if (__atomic_load_n(&g_rpp_events, __ATOMIC_RELAXED) != prev_rpp) break;
+            timer_busy_wait_us(200);
+        }
     }
-    return false;
+    return true;
 }
 
 static bool rtw89_parse_gtk_kde(const u8 *data, usize len, u8 gtk_out[16], u8 *kid_out) {
@@ -3323,27 +3640,124 @@ static bool rtw89_verify_eapol_mic(const u8 *eapol, usize len, const u8 kck[16])
     return diff == 0;
 }
 
-static void rtw89_handle_group_rekey(const u8 *eapol, usize len) {
+static void rtw89_gen_snonce(const u8 bssid[6], const u8 anonce[32], u8 snonce[32]) {
+    u8 seed[48];
+    for (int i = 0; i < 4; i++) {
+        u64 t = rtw_rdtsc() ^ (timer_now_ns() * (u64)(i + 3));
+        memcpy(seed + i * 8, &t, 8);
+    }
+    memcpy(seed + 32, bssid, 6);
+    memcpy(seed + 38, anonce, 10);
+    u8 h0[20], h1[20];
+    wifi_sha1(seed, sizeof(seed), h0);
+    wifi_sha1(anonce, 32, h1);
+    memcpy(snonce, h0, 20);
+    memcpy(snonce + 20, h1, 12);
+    rtw89_scrub(seed, sizeof(seed));
+}
+
+static void rtw89_handle_session_eapol(const u8 *eapol, usize len, bool was_encrypted) {
     if (!g_rtw.connected || !g_rtw.encrypted || len < 99) return;
     if (eapol[1] != 3 || eapol[4] != 2) return;
     usize eapol_len = 4U + (usize)be16_at(eapol + 2);
     if (eapol_len < 99 || eapol_len > len) return;
     u16 ki = be16_at(eapol + 5);
-    /* Group Key M1: Pairwise=0, MIC=1, Ack=1, Secure=1, EncryptedKeyData=1 */
-    if ((ki & 0x0008U) != 0 || (ki & 0x1380U) != 0x1380U) return;
-    u16 kdl = be16_at(eapol + 97);
-    if (99U + kdl > eapol_len || kdl < 24 || kdl > 256) return;
-    if (!rtw89_verify_eapol_mic(eapol, eapol_len, &g_ptk[0])) return;
-    u8 unwrapped[256];
-    usize uw_len = 0;
-    if (!wifi_aes_key_unwrap(&g_ptk[16], eapol + 99, kdl, unwrapped, &uw_len)) return;
-    u8 new_gtk[16], new_kid = 1;
-    if (rtw89_parse_gtk_kde(unwrapped, uw_len, new_gtk, &new_kid)) {
-        memcpy(g_gtk, new_gtk, 16);
-        g_gtk_id = new_kid;
-        g_has_gtk = true;
+    bool is_pairwise = (ki & 0x0008U) != 0;
+
+    /* Case 1: Retransmitted unencrypted Pairwise M3 (AP missed our initial M4) */
+    if (!was_encrypted && is_pairwise && (ki & 0x13C8U) == 0x13C8U) {
+        if (!rtw89_verify_eapol_mic(eapol, eapol_len, &g_ptk[0])) return;
+        u16 kdl = be16_at(eapol + 97);
+        if (99U + kdl <= eapol_len && kdl >= 24 && kdl <= 256) {
+            u8 unwrapped[256];
+            usize uw_len = 0;
+            if (wifi_aes_key_unwrap(&g_ptk[16], eapol + 99, kdl, unwrapped, &uw_len)) {
+                u8 new_gtk[16], new_kid = 1;
+                if (rtw89_parse_gtk_kde(unwrapped, uw_len, new_gtk, &new_kid)) {
+                    u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+                    memcpy(g_gtk, new_gtk, 16);
+                    g_gtk_id = new_kid;
+                    g_has_gtk = true;
+                    g_rx_mc_pn_valid = false;
+                    spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+                }
+                rtw89_scrub(unwrapped, sizeof(unwrapped));
+            }
+        }
+        (void)rtw89_send_eapol_key(0x030AU, eapol + 9, NULL, NULL, 0, &g_ptk[0], false, true);
+        return;
     }
-    (void)rtw89_send_eapol_key(0x0302U, eapol + 9, NULL, NULL, 0, &g_ptk[0], false);
+
+    if (!was_encrypted) return;
+
+    /* Case 2: In-session PTK 4-Way Rekey M1 (Pairwise=1, Ack=1, MIC=0) */
+    if (is_pairwise && (ki & 0x0188U) == 0x0088U) {
+        if (!g_sta_cfg.has_pmk) return;
+        rtw89_gen_snonce(g_target_bssid, eapol + 17, g_rekey_snonce);
+        wifi_derive_ptk(g_sta_cfg.pmk, g_target_bssid, g_rtw.mac, eapol + 17, g_rekey_snonce, g_pending_ptk);
+        g_ptk_rekey_pending = true;
+        /* Sign M2 with pending KCK, encrypt under CURRENT PTK TK */
+        (void)rtw89_send_eapol_key(0x010AU, eapol + 9, g_rekey_snonce, g_rsn_ie, 22,
+                                   &g_pending_ptk[0], true, true);
+        return;
+    }
+
+    /* Case 3: In-session PTK 4-Way Rekey M3 (Pairwise=1, Install=1, Ack=1, MIC=1, Secure=1, EncKD=1) */
+    if (is_pairwise && (ki & 0x13C8U) == 0x13C8U && g_ptk_rekey_pending) {
+        if (!rtw89_verify_eapol_mic(eapol, eapol_len, &g_pending_ptk[0])) return;
+        u8 new_gtk[16], new_kid = 1;
+        bool got_gtk = false;
+        u16 kdl = be16_at(eapol + 97);
+        if (99U + kdl <= eapol_len && kdl >= 24 && kdl <= 256) {
+            u8 unwrapped[256];
+            usize uw_len = 0;
+            if (wifi_aes_key_unwrap(&g_pending_ptk[16], eapol + 99, kdl, unwrapped, &uw_len)) {
+                got_gtk = rtw89_parse_gtk_kde(unwrapped, uw_len, new_gtk, &new_kid);
+                rtw89_scrub(unwrapped, sizeof(unwrapped));
+            }
+        }
+        /* Sign M4 with pending KCK, encrypt under CURRENT PTK TK before switching */
+        (void)rtw89_send_eapol_key(0x030AU, eapol + 9, NULL, NULL, 0,
+                                   &g_pending_ptk[0], true, true);
+        u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+        memcpy(g_ptk, g_pending_ptk, sizeof(g_ptk));
+        g_tx_pn = 1;
+        g_rx_uc_pn_valid = false;
+        if (got_gtk) {
+            memcpy(g_gtk, new_gtk, 16);
+            g_gtk_id = new_kid;
+            g_has_gtk = true;
+            g_rx_mc_pn_valid = false;
+        }
+        rtw89_scrub(g_pending_ptk, sizeof(g_pending_ptk));
+        g_ptk_rekey_pending = false;
+        g_rtw.ptk_rekeys++;
+        spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+        return;
+    }
+
+    /* Case 4: Group Key M1 (Pairwise=0, MIC=1, Ack=1, Secure=1, EncryptedKeyData=1) */
+    if (!is_pairwise && (ki & 0x1380U) == 0x1380U) {
+        u16 kdl = be16_at(eapol + 97);
+        if (99U + kdl > eapol_len || kdl < 24 || kdl > 256) return;
+        if (!rtw89_verify_eapol_mic(eapol, eapol_len, &g_ptk[0])) return;
+        u8 unwrapped[256];
+        usize uw_len = 0;
+        if (!wifi_aes_key_unwrap(&g_ptk[16], eapol + 99, kdl, unwrapped, &uw_len)) return;
+        u8 new_gtk[16], new_kid = 1;
+        bool parsed_gtk = rtw89_parse_gtk_kde(unwrapped, uw_len, new_gtk, &new_kid);
+        rtw89_scrub(unwrapped, sizeof(unwrapped));
+        if (parsed_gtk) {
+            u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+            memcpy(g_gtk, new_gtk, 16);
+            g_gtk_id = new_kid;
+            g_has_gtk = true;
+            g_rx_mc_pn_valid = false;
+            g_rtw.gtk_rekeys++;
+            spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+        }
+        (void)rtw89_send_eapol_key(0x0302U, eapol + 9, NULL, NULL, 0, &g_ptk[0], true, false);
+    }
 }
 
 static void rtw89_set_conn_msg(char *err_out, usize err_cap, const char *msg) {
@@ -3380,40 +3794,58 @@ static i32 rtw89_find_best_ap(const char *ssid) {
     return best;
 }
 
-static void rtw89_flush_sta_queues(void) {
+static void rtw89_flush_sta_queues_locked(void) {
     g_mgmt_rx_head = g_mgmt_rx_tail = 0;
     g_eapol_rx_head = g_eapol_rx_tail = 0;
     g_eth_rx_head = g_eth_rx_tail = 0;
+    memset(g_rx_last_seq_valid, 0, sizeof(g_rx_last_seq_valid));
+    g_rx_uc_pn_valid = false;
+    g_rx_mc_pn_valid = false;
 }
 
 bool rtw89_link_up(void) {
     return g_rtw.found && g_rtw.stage2_ok && g_rtw.connected;
 }
 
-void rtw89_wifi_disconnect(void) {
-    if (g_rtw.connected || g_sta_active) {
-        if (g_rtw.connected) {
-            u8 deauth[26];
-            memset(deauth, 0, sizeof(deauth));
-            deauth[0] = 0xC0; /* Deauth */
-            put_le16(deauth + 2, 0x013AU);
-            memcpy(deauth + 4, g_target_bssid, 6);
-            memcpy(deauth + 10, g_rtw.mac, 6);
-            memcpy(deauth + 16, g_target_bssid, 6);
-            put_le16(deauth + 22, (u16)(g_tx_seq++ << 4));
-            put_le16(deauth + 24, 3); /* Reason: STA leaving */
-            (void)rtw89_tx_80211(true, deauth, sizeof(deauth), RTW89_HW_RATE_CCK1, false);
-        }
+static void rtw89_disconnect_unlocked(bool clear_cfg) {
+    if (g_rtw.connected) {
+        u8 deauth[26];
+        memset(deauth, 0, sizeof(deauth));
+        deauth[0] = 0xC0; /* Deauth */
+        put_le16(deauth + 2, 0x013AU);
+        memcpy(deauth + 4, g_target_bssid, 6);
+        memcpy(deauth + 10, g_rtw.mac, 6);
+        memcpy(deauth + 16, g_target_bssid, 6);
+        put_le16(deauth + 22, (u16)(g_tx_seq++ << 4));
+        put_le16(deauth + 24, 3); /* Reason: STA leaving */
+        (void)rtw89_tx_80211(true, deauth, sizeof(deauth), RTW89_HW_RATE_CCK1, false);
     }
+    u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
     g_rtw.connected = false;
     g_rtw.encrypted = false;
     g_sta_active = false;
     g_has_gtk = false;
+    g_ptk_rekey_pending = false;
+    rtw89_scrub(g_ptk, sizeof(g_ptk));
+    rtw89_scrub(g_pending_ptk, sizeof(g_pending_ptk));
+    rtw89_scrub(g_gtk, sizeof(g_gtk));
     g_rtw.assoc_aid = 0;
-    g_rtw.assoc_ssid[0] = 0;
-    memset(g_rtw.assoc_bssid, 0, 6);
-    rtw89_flush_sta_queues();
-    strncpy(g_rtw.conn_status, "Disconnected", sizeof(g_rtw.conn_status) - 1);
+    rtw89_flush_sta_queues_locked();
+    if (clear_cfg) {
+        rtw89_scrub(&g_sta_cfg, sizeof(g_sta_cfg));
+        g_rtw.assoc_ssid[0] = 0;
+        memset(g_rtw.assoc_bssid, 0, 6);
+        g_rtw.link_state = OLIVE_WIFI_STATE_IDLE;
+        g_reconn_attempt = 0;
+        strncpy(g_rtw.conn_status, "Disconnected", sizeof(g_rtw.conn_status) - 1);
+    }
+    spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+}
+
+void rtw89_wifi_disconnect(void) {
+    rtw89_op_lock();
+    rtw89_disconnect_unlocked(true);
+    rtw89_op_unlock();
 }
 
 void rtw89_wifi_fill_status(OliveWifiCtl *ctl) {
@@ -3424,13 +3856,17 @@ void rtw89_wifi_fill_status(OliveWifiCtl *ctl) {
     ctl->hw_found = g_rtw.found ? 1U : 0U;
     ctl->hw_ready = (g_rtw.found && g_rtw.stage2_ok) ? 1U : 0U;
     ctl->connected = g_rtw.connected ? 1U : 0U;
+    ctl->state = g_rtw.link_state;
     ctl->channel = g_rtw.connected ? g_rtw.assoc_ch : g_rtw.cur_channel;
-    ctl->security = g_rtw.connected ? g_rtw.assoc_sec : 0U;
+    ctl->security = g_rtw.connected ? g_rtw.assoc_sec : (g_sta_cfg.valid ? g_sta_cfg.security : 0U);
     ctl->rssi_dbm = g_rtw.connected ? g_rtw.assoc_rssi : 0;
     ctl->ap_count = (u8)(g_scan_ap_count > 255U ? 255U : g_scan_ap_count);
     if (g_rtw.connected) {
         strncpy(ctl->ssid, g_rtw.assoc_ssid, sizeof(ctl->ssid) - 1);
         strncpy(ctl->status, "Connected", sizeof(ctl->status) - 1);
+    } else if (g_rtw.link_state == OLIVE_WIFI_STATE_RECONNECTING && g_sta_cfg.ssid[0]) {
+        strncpy(ctl->ssid, g_sta_cfg.ssid, sizeof(ctl->ssid) - 1);
+        strncpy(ctl->status, g_rtw.conn_status[0] ? g_rtw.conn_status : "Reconnecting...", sizeof(ctl->status) - 1);
     } else if (!g_rtw.found) {
         strncpy(ctl->status, "No Wi-Fi adapter detected", sizeof(ctl->status) - 1);
     } else if (!g_rtw.stage2_ok) {
@@ -3442,69 +3878,43 @@ void rtw89_wifi_fill_status(OliveWifiCtl *ctl) {
     }
 }
 
-bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, usize err_cap) {
-    if (!g_rtw.found || !g_rtw.stage2_ok) {
-        rtw89_set_conn_msg(err_out, err_cap, "WiFi hardware not ready (Stage 2 required)");
-        return false;
-    }
-    if (!ssid || ssid[0] == 0) {
-        rtw89_set_conn_msg(err_out, err_cap, "Empty SSID");
-        return false;
-    }
-    if (g_sta_active || g_rtw.connected) rtw89_wifi_disconnect();
+static bool rtw89_scan_channels_unlocked(bool restore_if_connected, bool allow_active);
 
-    /* Step 1: Locate AP by SSID (auto-scan ch 1-13 if not yet seen) */
-    i32 idx = rtw89_find_best_ap(ssid);
-    if (idx < 0) {
-        char tmp_scan[64];
-        (void)rtw89_wifi_scan_text(tmp_scan, sizeof(tmp_scan));
-        idx = rtw89_find_best_ap(ssid);
-    }
-    if (idx < 0) {
-        rtw89_set_conn_msg(err_out, err_cap, "AP not found in 2.4 GHz scan");
-        return false;
-    }
-
-    Rtw89ScanAp ap = g_scan_aps[idx];
-    if (ap.security == RTW89_SEC_WPA3) {
-        rtw89_set_conn_msg(err_out, err_cap, "WPA3-SAE only not supported (use WPA2 or WPA2/3)");
-        return false;
-    }
-    if (ap.security == RTW89_SEC_WEP) {
-        rtw89_set_conn_msg(err_out, err_cap, "WEP not supported");
-        return false;
-    }
-    bool use_wpa2 = (ap.security == RTW89_SEC_WPA2 || ap.security == RTW89_SEC_WPA2_WPA3);
-    u8 pmk[32];
-    if (use_wpa2) {
-        usize plen = password ? strlen(password) : 0;
-        if (plen < 8 || plen > 63) {
-            rtw89_set_conn_msg(err_out, err_cap, "WPA2 password must be 8-63 characters");
-            return false;
-        }
-        wifi_pbkdf2_sha1((const u8 *)password, plen,
-                         (const u8 *)ap.ssid, strlen(ap.ssid), 4096, pmk, 32);
-    }
-
+static bool rtw89_connect_ap_unlocked(const Rtw89ScanAp *ap, bool use_wpa2, const u8 pmk[32],
+                                      bool is_reconnect, char *err_out, usize err_cap) {
     /* Reset per-connection telemetry */
-    g_rtw.tx_pkts = g_rtw.tx_done = g_rtw.tx_retry = g_rtw.tx_drop = 0;
-    g_rtw.eapol_rx = g_rtw.eapol_tx = g_rtw.rx_data_pkts = g_rtw.rx_ccmp_err = 0;
-    g_rtw.last_rpp = 0;
+    if (!is_reconnect) {
+        g_rtw.tx_pkts = g_rtw.tx_done = g_rtw.tx_retry = g_rtw.tx_drop = 0;
+        g_rtw.eapol_rx = g_rtw.eapol_tx = g_rtw.rx_data_pkts = g_rtw.rx_ccmp_err = 0;
+        g_rtw.last_rpp = 0;
+        g_rtw.keepalive_tx = g_rtw.keepalive_fail = 0;
+        g_rtw.ptk_rekeys = g_rtw.gtk_rekeys = g_rtw.dup_rx_dropped = 0;
+    }
+    u64 hf = spin_lock_irqsave(&g_rtw_hw_lock);
     g_has_gtk = false;
-    memcpy(g_target_bssid, ap.bssid, 6);
-    memcpy(g_rtw.assoc_bssid, ap.bssid, 6);
-    strncpy(g_rtw.assoc_ssid, ap.ssid, sizeof(g_rtw.assoc_ssid) - 1);
-    g_rtw.assoc_ch = ap.channel;
-    g_rtw.assoc_sec = ap.security;
-    g_rtw.assoc_rssi = ap.rssi_dbm;
+    g_ptk_rekey_pending = false;
+    rtw89_scrub(g_ptk, sizeof(g_ptk));
+    rtw89_scrub(g_pending_ptk, sizeof(g_pending_ptk));
+    memcpy(g_target_bssid, ap->bssid, 6);
+    memcpy(g_rtw.assoc_bssid, ap->bssid, 6);
+    strncpy(g_rtw.assoc_ssid, ap->ssid, sizeof(g_rtw.assoc_ssid) - 1);
+    g_rtw.assoc_ch = ap->channel;
+    g_rtw.assoc_sec = ap->security;
+    g_rtw.assoc_rssi = ap->rssi_dbm;
     g_rtw.assoc_aid = 0;
     g_tx_pn = 1;
+    g_rate_ctrl.idx = (ap->rssi_dbm > -72) ? 3U : 2U;
+    g_rate_ctrl.clean_ok = 0U;
+    g_rtw.tx_rate_hw = g_rate_ladder[g_rate_ctrl.idx];
+    g_rtw.link_state = is_reconnect ? OLIVE_WIFI_STATE_RECONNECTING : OLIVE_WIFI_STATE_CONNECTING;
+    g_keepalive_miss = 0;
+    rtw89_flush_sta_queues_locked();
+    g_sta_active = true;
+    spin_unlock_irqrestore(&g_rtw_hw_lock, hf);
 
     /* Step 2: Tune channel & configure Port 0 / MACID 0 / CAM */
-    rtw8851b_set_channel_2g(ap.channel);
-    rtw89_flush_sta_queues();
-    g_sta_active = true;
-    rtw89_vif_setup(ap.bssid, 0, false);
+    rtw89_set_channel_2g_safe(ap->channel);
+    rtw89_vif_setup(ap->bssid, 0, false);
 
     /* Step 3: 802.11 Open Authentication */
     bool auth_ok = false;
@@ -3514,9 +3924,9 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
         memset(auth, 0, sizeof(auth));
         auth[0] = 0xB0; /* Auth */
         put_le16(auth + 2, 0x013AU);
-        memcpy(auth + 4, ap.bssid, 6);
+        memcpy(auth + 4, ap->bssid, 6);
         memcpy(auth + 10, g_rtw.mac, 6);
-        memcpy(auth + 16, ap.bssid, 6);
+        memcpy(auth + 16, ap->bssid, 6);
         put_le16(auth + 22, (u16)(g_tx_seq++ << 4));
         put_le16(auth + 24, 0); /* Open System */
         put_le16(auth + 26, 1); /* Seq 1 */
@@ -3529,8 +3939,12 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
             rtw89_poll_rpq();
             u8 rx[512];
             usize rx_len = 0;
-            while (rtw89_q_pop_small(g_mgmt_rx_q, &g_mgmt_rx_head, &g_mgmt_rx_tail,
-                                     MGMT_RX_Q_SZ, rx, sizeof(rx), &rx_len)) {
+            for (;;) {
+                u64 qf = spin_lock_irqsave(&g_rtw_hw_lock);
+                bool got = rtw89_q_pop_small(g_mgmt_rx_q, &g_mgmt_rx_head, &g_mgmt_rx_tail,
+                                             MGMT_RX_Q_SZ, rx, sizeof(rx), &rx_len, NULL);
+                spin_unlock_irqrestore(&g_rtw_hw_lock, qf);
+                if (!got) break;
                 if ((rx[0] & 0xF0U) == 0xB0U && rx_len >= 30 && le16_at(rx + 26) == 2) {
                     u16 st = le16_at(rx + 28);
                     if (st == 0) {
@@ -3558,21 +3972,21 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
     }
 
     /* Step 4: 802.11 Association Request */
-    rtw89_build_rsn_ie(g_rsn_ie, ap.group_cipher);
+    rtw89_build_rsn_ie(g_rsn_ie, ap->group_cipher);
     u8 assoc[128];
     memset(assoc, 0, sizeof(assoc));
     assoc[0] = 0x00; /* AssocReq */
     put_le16(assoc + 2, 0x013AU);
-    memcpy(assoc + 4, ap.bssid, 6);
+    memcpy(assoc + 4, ap->bssid, 6);
     memcpy(assoc + 10, g_rtw.mac, 6);
-    memcpy(assoc + 16, ap.bssid, 6);
+    memcpy(assoc + 16, ap->bssid, 6);
     put_le16(assoc + 24, use_wpa2 ? 0x0431U : 0x0421U); /* ESS | ShortSlot | (Privacy) */
     put_le16(assoc + 26, 10U); /* Listen interval */
     usize ap_pos = 28;
-    usize ssid_len = strlen(ap.ssid);
+    usize ssid_len = strlen(ap->ssid);
     assoc[ap_pos++] = 0;
     assoc[ap_pos++] = (u8)ssid_len;
-    memcpy(assoc + ap_pos, ap.ssid, ssid_len);
+    memcpy(assoc + ap_pos, ap->ssid, ssid_len);
     ap_pos += ssid_len;
     static const u8 supp_rates[10] = { 1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24 };
     static const u8 ext_rates[6]   = { 50, 4, 0x30, 0x48, 0x60, 0x6C };
@@ -3595,8 +4009,12 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
             rtw89_poll_rpq();
             u8 rx[512];
             usize rx_len = 0;
-            while (rtw89_q_pop_small(g_mgmt_rx_q, &g_mgmt_rx_head, &g_mgmt_rx_tail,
-                                     MGMT_RX_Q_SZ, rx, sizeof(rx), &rx_len)) {
+            for (;;) {
+                u64 qf = spin_lock_irqsave(&g_rtw_hw_lock);
+                bool got = rtw89_q_pop_small(g_mgmt_rx_q, &g_mgmt_rx_head, &g_mgmt_rx_tail,
+                                             MGMT_RX_Q_SZ, rx, sizeof(rx), &rx_len, NULL);
+                spin_unlock_irqrestore(&g_rtw_hw_lock, qf);
+                if (!got) break;
                 if ((rx[0] & 0xF0U) == 0x10U && rx_len >= 30) {
                     u16 st = le16_at(rx + 26);
                     if (st == 0) {
@@ -3625,14 +4043,25 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
     }
 
     g_rtw.assoc_aid = aid;
-    rtw89_vif_setup(ap.bssid, aid, true);
+    rtw89_vif_setup(ap->bssid, aid, true);
+
+    u64 now_ok = timer_now_ns();
+    g_last_bcn_ns = now_ok;
+    g_last_rx_ns = now_ok;
+    g_last_ka_ns = now_ok;
+    g_keepalive_miss = 0;
+    g_rc_last_done = g_rtw.tx_done;
+    g_rc_last_retry = g_rtw.tx_retry;
+    g_rc_last_drop = g_rtw.tx_drop;
+    g_rc_last_ns = now_ok;
 
     /* Step 5: OPEN network is immediately connected */
     if (!use_wpa2) {
         g_rtw.connected = true;
         g_rtw.encrypted = false;
+        g_rtw.link_state = OLIVE_WIFI_STATE_CONNECTED;
         usize p = w_str(msg, 0, sizeof(msg), "Connected OPEN CH");
-        p = w_u64(msg, p, sizeof(msg), ap.channel);
+        p = w_u64(msg, p, sizeof(msg), ap->channel);
         p = w_str(msg, p, sizeof(msg), " AID=");
         p = w_u64(msg, p, sizeof(msg), aid);
         msg[p] = 0;
@@ -3649,11 +4078,14 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
         rtw89_poll_rpq();
         u8 ep[512];
         usize ep_len = 0;
-        while (rtw89_q_pop_small(g_eapol_rx_q, &g_eapol_rx_head, &g_eapol_rx_tail,
-                                 EAPOL_RX_Q_SZ, ep, sizeof(ep), &ep_len)) {
+        for (;;) {
+            u64 qf = spin_lock_irqsave(&g_rtw_hw_lock);
+            bool got = rtw89_q_pop_small(g_eapol_rx_q, &g_eapol_rx_head, &g_eapol_rx_tail,
+                                         EAPOL_RX_Q_SZ, ep, sizeof(ep), &ep_len, NULL);
+            spin_unlock_irqrestore(&g_rtw_hw_lock, qf);
+            if (!got) break;
             if (ep_len < 99 || ep[1] != 3 || ep[4] != 2) continue;
             u16 ki = be16_at(ep + 5);
-            /* M1: Pairwise=1, Ack=1, MIC=0 */
             if ((ki & 0x0188U) == 0x0088U) {
                 memcpy(replay_m1, ep + 9, 8);
                 memcpy(anonce, ep + 17, 32);
@@ -3670,26 +4102,11 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
         return false;
     }
 
-    /* Generate snonce from TSC + timer + BSSID + anonce */
-    u8 seed[48];
-    for (int i = 0; i < 4; i++) {
-        u64 t = rtw_rdtsc() ^ (timer_now_ns() * (u64)(i + 3));
-        memcpy(seed + i * 8, &t, 8);
-    }
-    memcpy(seed + 32, ap.bssid, 6);
-    memcpy(seed + 38, anonce, 10);
-    u8 h0[20], h1[20];
-    wifi_sha1(seed, sizeof(seed), h0);
-    wifi_sha1(anonce, 32, h1);
-    memcpy(snonce, h0, 20);
-    memcpy(snonce + 20, h1, 12);
+    rtw89_gen_snonce(ap->bssid, anonce, snonce);
+    wifi_derive_ptk(pmk, ap->bssid, g_rtw.mac, anonce, snonce, g_ptk);
 
-    wifi_derive_ptk(pmk, ap.bssid, g_rtw.mac, anonce, snonce, g_ptk);
-    /* Explicitly scrub derived PMK from stack immediately after PTK expansion */
-    for (volatile usize zi = 0; zi < sizeof(pmk); zi++) ((volatile u8 *)pmk)[zi] = 0;
-
-    /* Send M2 */
-    (void)rtw89_send_eapol_key(0x010AU, replay_m1, snonce, g_rsn_ie, 22, &g_ptk[0], true);
+    /* Send M2 (unencrypted) */
+    (void)rtw89_send_eapol_key(0x010AU, replay_m1, snonce, g_rsn_ie, 22, &g_ptk[0], false, true);
 
     /* Wait for M3 (resend M2 if AP retransmits M1) */
     hs_dl = timer_now_ns() + 4500000000ULL;
@@ -3698,19 +4115,22 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
         rtw89_poll_rpq();
         u8 ep[512];
         usize ep_len = 0;
-        while (rtw89_q_pop_small(g_eapol_rx_q, &g_eapol_rx_head, &g_eapol_rx_tail,
-                                 EAPOL_RX_Q_SZ, ep, sizeof(ep), &ep_len)) {
+        for (;;) {
+            u64 qf = spin_lock_irqsave(&g_rtw_hw_lock);
+            bool got = rtw89_q_pop_small(g_eapol_rx_q, &g_eapol_rx_head, &g_eapol_rx_tail,
+                                         EAPOL_RX_Q_SZ, ep, sizeof(ep), &ep_len, NULL);
+            spin_unlock_irqrestore(&g_rtw_hw_lock, qf);
+            if (!got) break;
             if (ep_len < 99 || ep[1] != 3 || ep[4] != 2) continue;
             u16 ki = be16_at(ep + 5);
             if ((ki & 0x0188U) == 0x0088U) {
-                /* Retransmitted M1 -> resend M2 */
-                (void)rtw89_send_eapol_key(0x010AU, ep + 9, snonce, g_rsn_ie, 22, &g_ptk[0], true);
+                (void)rtw89_send_eapol_key(0x010AU, ep + 9, snonce, g_rsn_ie, 22, &g_ptk[0], false, true);
                 continue;
             }
-            /* M3: Pairwise=1, Install=1, Ack=1, MIC=1, Secure=1, EncKD=1 */
             if ((ki & 0x13C8U) == 0x13C8U) {
                 if (!rtw89_verify_eapol_mic(ep, ep_len, &g_ptk[0])) {
                     g_sta_active = false;
+                    rtw89_scrub(g_ptk, sizeof(g_ptk));
                     rtw89_set_conn_msg(err_out, err_cap, "WPA2 M3 MIC fail (check password)");
                     return false;
                 }
@@ -3723,10 +4143,11 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
                         if (rtw89_parse_gtk_kde(unwrapped, uw_len, g_gtk, &g_gtk_id)) {
                             g_has_gtk = true;
                         }
+                        rtw89_scrub(unwrapped, sizeof(unwrapped));
                     }
                 }
                 /* Send M4 (unencrypted!) */
-                (void)rtw89_send_eapol_key(0x030AU, ep + 9, NULL, NULL, 0, &g_ptk[0], true);
+                (void)rtw89_send_eapol_key(0x030AU, ep + 9, NULL, NULL, 0, &g_ptk[0], false, true);
                 got_m3 = true;
                 break;
             }
@@ -3736,6 +4157,7 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
     if (!got_m3) {
         rtw89_fmt_tx_stats(msg, sizeof(msg), "WPA2 M3 timeout");
         g_sta_active = false;
+        rtw89_scrub(g_ptk, sizeof(g_ptk));
         rtw89_set_conn_msg(err_out, err_cap, msg);
         return false;
     }
@@ -3747,12 +4169,17 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
         rtw89_poll_rpq();
         timer_busy_wait_us(500);
     }
+    u64 cf = spin_lock_irqsave(&g_rtw_hw_lock);
     g_tx_pn = 1;
+    g_rx_uc_pn_valid = false;
+    g_rx_mc_pn_valid = false;
     g_rtw.connected = true;
     g_rtw.encrypted = true;
+    g_rtw.link_state = OLIVE_WIFI_STATE_CONNECTED;
+    spin_unlock_irqrestore(&g_rtw_hw_lock, cf);
 
     usize p = w_str(msg, 0, sizeof(msg), "Connected WPA2-PSK CH");
-    p = w_u64(msg, p, sizeof(msg), ap.channel);
+    p = w_u64(msg, p, sizeof(msg), ap->channel);
     p = w_str(msg, p, sizeof(msg), " AID=");
     p = w_u64(msg, p, sizeof(msg), aid);
     p = w_str(msg, p, sizeof(msg), g_has_gtk ? " GTK=OK" : " GTK=NO");
@@ -3761,9 +4188,89 @@ bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, u
     return true;
 }
 
-i64 rtw89_eth_tx(const u8 *eth_frame, usize len) {
-    if (!g_rtw.connected || !eth_frame || len < 14 || len > 1518) return -1;
+bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, usize err_cap) {
+    if (!g_rtw.found || !g_rtw.stage2_ok) {
+        rtw89_set_conn_msg(err_out, err_cap, "WiFi hardware not ready (Stage 2 required)");
+        return false;
+    }
+    if (!ssid || ssid[0] == 0) {
+        rtw89_set_conn_msg(err_out, err_cap, "Empty SSID");
+        return false;
+    }
+    rtw89_op_lock();
+    if (g_sta_active || g_rtw.connected) rtw89_disconnect_unlocked(true);
 
+    /* Step 1: Locate AP by SSID (auto-scan ch 1-13 if not yet seen) */
+    i32 idx = rtw89_find_best_ap(ssid);
+    if (idx < 0) {
+        (void)rtw89_scan_channels_unlocked(false, true);
+        idx = rtw89_find_best_ap(ssid);
+    }
+    if (idx < 0) {
+        rtw89_set_conn_msg(err_out, err_cap, "AP not found in 2.4 GHz scan");
+        g_rtw.link_state = OLIVE_WIFI_STATE_IDLE;
+        rtw89_op_unlock();
+        return false;
+    }
+
+    Rtw89ScanAp ap = g_scan_aps[idx];
+    if (ap.security == RTW89_SEC_WPA3) {
+        rtw89_set_conn_msg(err_out, err_cap, "WPA3-SAE only not supported (use WPA2 or WPA2/3)");
+        g_rtw.link_state = OLIVE_WIFI_STATE_IDLE;
+        rtw89_op_unlock();
+        return false;
+    }
+    if (ap.security == RTW89_SEC_WEP) {
+        rtw89_set_conn_msg(err_out, err_cap, "WEP not supported");
+        g_rtw.link_state = OLIVE_WIFI_STATE_IDLE;
+        rtw89_op_unlock();
+        return false;
+    }
+    bool use_wpa2 = (ap.security == RTW89_SEC_WPA2 || ap.security == RTW89_SEC_WPA2_WPA3);
+    u8 pmk[32];
+    memset(pmk, 0, sizeof(pmk));
+    if (use_wpa2) {
+        usize plen = password ? strlen(password) : 0;
+        if (plen < 8 || plen > 63) {
+            rtw89_set_conn_msg(err_out, err_cap, "WPA2 password must be 8-63 characters");
+            g_rtw.link_state = OLIVE_WIFI_STATE_IDLE;
+            rtw89_op_unlock();
+            return false;
+        }
+        wifi_pbkdf2_sha1((const u8 *)password, plen,
+                         (const u8 *)ap.ssid, strlen(ap.ssid), 4096, pmk, 32);
+    }
+
+    bool ok = rtw89_connect_ap_unlocked(&ap, use_wpa2, pmk, false, err_out, err_cap);
+    if (ok) {
+        /* Cache derived PMK (NOT plaintext password) for fast auto-reconnect & PTK rekey */
+        memset(&g_sta_cfg, 0, sizeof(g_sta_cfg));
+        g_sta_cfg.valid = true;
+        g_sta_cfg.auto_reconnect = true;
+        g_sta_cfg.has_pmk = use_wpa2;
+        memcpy(g_sta_cfg.bssid, ap.bssid, 6);
+        g_sta_cfg.channel = ap.channel;
+        g_sta_cfg.security = ap.security;
+        g_sta_cfg.group_cipher = ap.group_cipher;
+        if (use_wpa2) memcpy(g_sta_cfg.pmk, pmk, 32);
+        strncpy(g_sta_cfg.ssid, ap.ssid, sizeof(g_sta_cfg.ssid) - 1);
+        g_reconn_attempt = 0;
+    } else {
+        g_rtw.link_state = OLIVE_WIFI_STATE_IDLE;
+    }
+    rtw89_scrub(pmk, sizeof(pmk));
+    rtw89_op_unlock();
+    return ok;
+}
+
+i64 rtw89_eth_tx(const u8 *eth_frame, usize len) {
+    if (!g_rtw.connected || g_off_channel_scan || !eth_frame || len < 14 || len > 1518) return -1;
+
+    u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+    if (!g_rtw.connected || g_off_channel_scan) {
+        spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+        return -1;
+    }
     u8 hdr[24];
     memset(hdr, 0, sizeof(hdr));
     hdr[0] = 0x08; /* Data */
@@ -3786,6 +4293,7 @@ i64 rtw89_eth_tx(const u8 *eth_frame, usize len) {
     if (g_rtw.encrypted) {
         if (!wifi_ccmp_encrypt(&g_ptk[32], g_tx_pn++, 0, hdr, 24,
                                g_tx_msdu_buf, msdu_len, g_tx_frame_buf, &frame_len)) {
+            spin_unlock_irqrestore(&g_rtw_hw_lock, f);
             return -1;
         }
     } else {
@@ -3794,30 +4302,43 @@ i64 rtw89_eth_tx(const u8 *eth_frame, usize len) {
         frame_len = 24U + msdu_len;
     }
 
-    u16 rate = (eth_frame[0] & 1U) ? RTW89_HW_RATE_CCK1
-               : ((g_rtw.assoc_rssi <= -75) ? RTW89_HW_RATE_OFDM6 : RTW89_HW_RATE_OFDM12);
-    return rtw89_tx_80211(false, g_tx_frame_buf, frame_len, rate, false) ? (i64)len : -1;
+    u16 rate = (eth_frame[0] & 1U) ? RTW89_HW_RATE_CCK1 : g_rtw.tx_rate_hw;
+    bool ok = rtw89_tx_80211_locked(false, g_tx_frame_buf, frame_len, rate, NULL);
+    spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+    return ok ? (i64)len : -1;
+}
+
+static void rtw89_drain_eapol_queue(void) {
+    u8 ep[512];
+    usize ep_len = 0;
+    bool was_enc = false;
+    for (;;) {
+        u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+        bool got = rtw89_q_pop_small(g_eapol_rx_q, &g_eapol_rx_head, &g_eapol_rx_tail,
+                                     EAPOL_RX_Q_SZ, ep, sizeof(ep), &ep_len, &was_enc);
+        spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+        if (!got) break;
+        rtw89_handle_session_eapol(ep, ep_len, was_enc);
+    }
 }
 
 i64 rtw89_eth_rx(u8 *eth_out, usize max_len) {
     if (!g_rtw.stage2_ok || !eth_out) return 0;
     (void)rtw89_poll_rxq();
     rtw89_poll_rpq();
+    if (!g_off_channel_scan) rtw89_drain_eapol_queue();
 
-    /* Service any pending Group Key Rekey frames */
-    u8 ep[512];
-    usize ep_len = 0;
-    while (rtw89_q_pop_small(g_eapol_rx_q, &g_eapol_rx_head, &g_eapol_rx_tail,
-                             EAPOL_RX_Q_SZ, ep, sizeof(ep), &ep_len)) {
-        rtw89_handle_group_rekey(ep, ep_len);
+    u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+    if (g_eth_rx_tail == g_eth_rx_head) {
+        spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+        return 0;
     }
-
-    if (g_eth_rx_tail == g_eth_rx_head) return 0;
     Rtw89EthPkt *pkt = &g_eth_rx_q[g_eth_rx_tail];
     usize n = pkt->len;
     if (n > max_len) n = max_len;
     memcpy(eth_out, pkt->data, n);
     g_eth_rx_tail = (g_eth_rx_tail + 1U) % ETH_RX_Q_SZ;
+    spin_unlock_irqrestore(&g_rtw_hw_lock, f);
     return (i64)n;
 }
 
@@ -3845,6 +4366,195 @@ static usize format_scan_list(char *buf, usize p, usize max_len, u32 limit) {
     return p;
 }
 
+static bool rtw89_scan_channels_unlocked(bool restore_if_connected, bool allow_active) {
+    bool was_connected = restore_if_connected && g_rtw.connected;
+    u8 saved_ch = g_rtw.assoc_ch;
+    u8 saved_state = g_rtw.link_state;
+
+    if (!was_connected && saved_state != OLIVE_WIFI_STATE_RECONNECTING) {
+        g_rtw.link_state = OLIVE_WIFI_STATE_SCANNING;
+    }
+    if (was_connected) {
+        g_off_channel_scan = true;
+        (void)rtw89_send_null_data(true, true, NULL);
+    }
+    g_scan_busy = true;
+    for (u8 ch = 1; ch <= 13; ch++) {
+        rtw89_set_channel_2g_safe(ch);
+        if (allow_active) rtw89_send_probe_req(NULL);
+        u64 dwell_ns = was_connected ? 85000000ULL : 120000000ULL;
+        u64 dl = timer_now_ns() + dwell_ns;
+        while (timer_now_ns() < dl) {
+            (void)rtw89_poll_rxq();
+            rtw89_poll_rpq();
+            sched_sleep_ms(4);
+        }
+        /* Brief home-channel check-in every 3 channels when connected */
+        if (was_connected && (ch % 3U) == 0U && ch < 13U && saved_ch >= 1U && saved_ch <= 13U) {
+            rtw89_set_channel_2g_safe(saved_ch);
+            g_off_channel_scan = false;
+            (void)rtw89_send_null_data(false, true, NULL);
+            u64 home_dl = timer_now_ns() + 35000000ULL;
+            while (timer_now_ns() < home_dl) {
+                (void)rtw89_poll_rxq();
+                rtw89_poll_rpq();
+                rtw89_drain_eapol_queue();
+                sched_sleep_ms(4);
+            }
+            if (g_rtw.connected) {
+                g_off_channel_scan = true;
+                (void)rtw89_send_null_data(true, true, NULL);
+            }
+        }
+    }
+    if (was_connected && saved_ch >= 1U && saved_ch <= 13U) {
+        rtw89_set_channel_2g_safe(saved_ch);
+        g_off_channel_scan = false;
+        (void)rtw89_send_null_data(false, true, NULL);
+        g_last_bcn_ns = timer_now_ns();
+    } else {
+        g_off_channel_scan = false;
+    }
+    g_rtw.rxq_idx_reg = r32(R_AX_RXQ_RXBD_IDX);
+    g_rtw.rpq_idx_reg = r32(R_AX_RPQ_RXBD_IDX);
+    g_scan_busy = false;
+    if (g_rtw.connected) g_rtw.link_state = OLIVE_WIFI_STATE_CONNECTED;
+    else if (saved_state != OLIVE_WIFI_STATE_RECONNECTING) g_rtw.link_state = saved_state;
+    return true;
+}
+
+static void rtw89_bg_poll_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        if (!g_rtw.stage2_ok) {
+            sched_sleep_ms(50);
+            continue;
+        }
+        (void)rtw89_poll_rxq();
+        rtw89_poll_rpq();
+
+        if (!g_off_channel_scan) {
+            rtw89_drain_eapol_queue();
+        }
+
+        u64 now = timer_now_ns();
+
+        /* Adaptive TX rate control update (~250 ms cadence) */
+        if (g_rtw.connected && (now - g_rc_last_ns) >= 250000000ULL) {
+            u32 dd = g_rtw.tx_done - g_rc_last_done;
+            u32 rd = g_rtw.tx_retry - g_rc_last_retry;
+            u32 dr = g_rtw.tx_drop - g_rc_last_drop;
+            g_rc_last_done = g_rtw.tx_done;
+            g_rc_last_retry = g_rtw.tx_retry;
+            g_rc_last_drop = g_rtw.tx_drop;
+            g_rc_last_ns = now;
+            g_rtw.tx_rate_hw = rtw89_rate_ctrl_update(&g_rate_ctrl, dd, rd, dr, g_rtw.assoc_rssi);
+        }
+
+        /* Keepalive & beacon-loss supervision */
+        if (g_rtw.connected && !g_off_channel_scan && !g_scan_busy) {
+            bool need_ka = ((now - g_last_rx_ns) >= 4000000000ULL ||
+                            (now - g_last_bcn_ns) >= 3000000000ULL ||
+                            (now - g_last_ka_ns) >= 12000000000ULL);
+            if (need_ka && (now - g_last_ka_ns) >= 2000000000ULL && rtw89_op_trylock()) {
+                if (g_rtw.connected && !g_off_channel_scan) {
+                    bool acked = false;
+                    g_rtw.keepalive_tx++;
+                    g_last_ka_ns = now;
+                    (void)rtw89_send_null_data(false, true, &acked);
+                    if (acked) {
+                        g_keepalive_miss = 0;
+                        g_last_rx_ns = timer_now_ns();
+                    } else {
+                        g_keepalive_miss++;
+                        g_rtw.keepalive_fail++;
+                    }
+                    if (g_keepalive_miss >= 4U ||
+                        ((timer_now_ns() - g_last_bcn_ns) >= 15000000000ULL &&
+                         (timer_now_ns() - g_last_rx_ns) >= 10000000000ULL)) {
+                        u64 f = spin_lock_irqsave(&g_rtw_hw_lock);
+                        g_rtw.connected = false;
+                        g_rtw.encrypted = false;
+                        g_ptk_rekey_pending = false;
+                        rtw89_scrub(g_pending_ptk, sizeof(g_pending_ptk));
+                        if (g_sta_cfg.valid && g_sta_cfg.auto_reconnect) {
+                            g_rtw.link_state = OLIVE_WIFI_STATE_RECONNECTING;
+                            g_next_reconn_ns = timer_now_ns() + 1000000000ULL;
+                            g_reconn_attempt = 0;
+                        } else {
+                            g_rtw.link_state = OLIVE_WIFI_STATE_IDLE;
+                        }
+                        spin_unlock_irqrestore(&g_rtw_hw_lock, f);
+                        strncpy(g_rtw.conn_status, "Link lost (reconnecting...)",
+                                sizeof(g_rtw.conn_status) - 1);
+                        kprintf("[WIFI] Link lost (keepalive/beacon timeout) - auto-reconnecting\n");
+                    }
+                }
+                rtw89_op_unlock();
+            }
+        }
+
+        /* Automatic PMK-cached reconnect with exponential backoff + mesh failover */
+        if (g_rtw.link_state == OLIVE_WIFI_STATE_RECONNECTING &&
+            g_sta_cfg.valid && g_sta_cfg.auto_reconnect && now >= g_next_reconn_ns) {
+            if (rtw89_op_trylock()) {
+                if (g_rtw.link_state == OLIVE_WIFI_STATE_RECONNECTING &&
+                    g_sta_cfg.valid && g_sta_cfg.auto_reconnect) {
+                    Rtw89ScanAp cand;
+                    memset(&cand, 0, sizeof(cand));
+                    bool have_cand = false;
+                    if (g_reconn_attempt == 0U) {
+                        cand.valid = true;
+                        memcpy(cand.bssid, g_sta_cfg.bssid, 6);
+                        cand.channel = g_sta_cfg.channel;
+                        cand.security = g_sta_cfg.security;
+                        cand.group_cipher = g_sta_cfg.group_cipher;
+                        cand.rssi_dbm = -65;
+                        strncpy(cand.ssid, g_sta_cfg.ssid, sizeof(cand.ssid) - 1);
+                        have_cand = true;
+                    } else {
+                        (void)rtw89_scan_channels_unlocked(false, true);
+                        i32 best = rtw89_find_best_ap(g_sta_cfg.ssid);
+                        if (best >= 0) {
+                            cand = g_scan_aps[best];
+                            have_cand = true;
+                        }
+                    }
+                    bool ok = false;
+                    if (have_cand) {
+                        char err[96];
+                        ok = rtw89_connect_ap_unlocked(&cand, g_sta_cfg.has_pmk,
+                                                       g_sta_cfg.pmk, true, err, sizeof(err));
+                    }
+                    if (ok) {
+                        g_rtw.reconnect_count++;
+                        g_reconn_attempt = 0;
+                        memcpy(g_sta_cfg.bssid, cand.bssid, 6);
+                        g_sta_cfg.channel = cand.channel;
+                        g_sta_cfg.group_cipher = cand.group_cipher;
+                        kprintf("[WIFI] Reconnected (#%u) CH%u\n",
+                                g_rtw.reconnect_count, cand.channel);
+                    } else {
+                        g_reconn_attempt++;
+                        u64 backoff_ms = rtw89_reconnect_backoff_ms(g_reconn_attempt);
+                        g_next_reconn_ns = timer_now_ns() + backoff_ms * 1000000ULL;
+                        g_rtw.link_state = OLIVE_WIFI_STATE_RECONNECTING;
+                    }
+                }
+                rtw89_op_unlock();
+            }
+        }
+
+        sched_sleep_ms(g_rtw.connected ? 10 : 25);
+    }
+}
+
+void rtw89_start_bg_thread(void) {
+    if (g_bg_thread_started || !g_rtw.found || !g_rtw.stage2_ok) return;
+    g_bg_thread_started = true;
+    (void)thread_create_kernel("kernel/wifi-poll", rtw89_bg_poll_thread, NULL);
+}
+
 u32 rtw89_wifi_scan_text(char *buf, usize max_len) {
     if (!buf || max_len < 2) return 0;
     usize p = 0;
@@ -3862,24 +4572,12 @@ u32 rtw89_wifi_scan_text(char *buf, usize max_len) {
         buf[p] = 0;
         return (u32)p;
     }
-    if (g_scan_busy) {
-        p = w_str(buf, p, max_len, "WiFi scan already in progress\n");
+    if (!rtw89_op_trylock()) {
+        p = w_str(buf, p, max_len, "WiFi busy (scan or connect in progress)\n");
         buf[p] = 0;
         return (u32)p;
     }
-    g_scan_busy = true;
-    for (u8 ch = 1; ch <= 13; ch++) {
-        rtw8851b_set_channel_2g(ch);
-        u64 dl = timer_now_ns() + 130000000ULL;
-        while (timer_now_ns() < dl) {
-            (void)rtw89_poll_rxq();
-            rtw89_poll_rpq();
-            sched_sleep_ms(4);
-        }
-    }
-    g_rtw.rxq_idx_reg = r32(R_AX_RXQ_RXBD_IDX);
-    g_rtw.rpq_idx_reg = r32(R_AX_RPQ_RXBD_IDX);
-    g_scan_busy = false;
+    (void)rtw89_scan_channels_unlocked(true, true);
 
     p = w_str(buf, p, max_len, "WiFi 2.4 GHz Scan (ch 1-13): ");
     p = w_u64(buf, p, max_len, g_scan_ap_count);
@@ -3897,6 +4595,7 @@ u32 rtw89_wifi_scan_text(char *buf, usize max_len) {
     p = w_u64(buf, p, max_len, g_rtw.wifi_crc_err);
     p = w_str(buf, p, max_len, "\n");
     p = format_scan_list(buf, p, max_len, 0);
+    rtw89_op_unlock();
     buf[p] = 0;
     return (u32)p;
 }
@@ -4116,6 +4815,22 @@ u32 rtw89_status_text(char *buf, usize max_len) {
             p = w_u64(buf, p, max_len, g_rtw.eapol_rx);
             p = w_str(buf, p, max_len, " ccmp_err=");
             p = w_u64(buf, p, max_len, g_rtw.rx_ccmp_err);
+            p = w_str(buf, p, max_len, " dup=");
+            p = w_u64(buf, p, max_len, g_rtw.dup_rx_dropped);
+            p = w_str(buf, p, max_len, "\n  FSM: state=");
+            p = w_u64(buf, p, max_len, g_rtw.link_state);
+            p = w_str(buf, p, max_len, " rate=0x");
+            p = w_hex(buf, p, max_len, g_rtw.tx_rate_hw, 2);
+            p = w_str(buf, p, max_len, " reconn=");
+            p = w_u64(buf, p, max_len, g_rtw.reconnect_count);
+            p = w_str(buf, p, max_len, " ka=");
+            p = w_u64(buf, p, max_len, g_rtw.keepalive_tx);
+            p = w_str(buf, p, max_len, "/");
+            p = w_u64(buf, p, max_len, g_rtw.keepalive_fail);
+            p = w_str(buf, p, max_len, " rekey=");
+            p = w_u64(buf, p, max_len, g_rtw.ptk_rekeys);
+            p = w_str(buf, p, max_len, "/");
+            p = w_u64(buf, p, max_len, g_rtw.gtk_rekeys);
             p = w_str(buf, p, max_len, "\n");
         } else {
             p = w_str(buf, p, max_len, "FAIL step=");
@@ -4315,5 +5030,58 @@ bool rtw89_selftest(void) {
     if (!rtw89_verify_eapol_mic(ep_fcs, sizeof(ep_fcs), tk_rt)) return false;
     ep_fcs[16] ^= 0x01U;
     if (rtw89_verify_eapol_mic(ep_fcs, sizeof(ep_fcs), tk_rt)) return false;
+
+    /* Test 11: Multi-subframe A-MSDU extraction (2 subframes + 4-byte padding) */
+    {
+        u8 amsdu[64];
+        memset(amsdu, 0, sizeof(amsdu));
+        /* Subframe 0: DA/SA + len=9 (8 LLC + 1 payload) + 1 byte pad => 24 bytes */
+        memset(amsdu + 0, 0x11, 6);
+        memset(amsdu + 6, 0x22, 6);
+        put_be16(amsdu + 12, 9U);
+        amsdu[14] = 0xAA; amsdu[15] = 0xAA; amsdu[16] = 0x03;
+        put_be16(amsdu + 20, 0x0806U);
+        amsdu[22] = 0x5A;
+        /* Subframe 1 starts at offset 24: len=10 => ends at 48 */
+        memset(amsdu + 24, 0x33, 6);
+        memset(amsdu + 30, 0x44, 6);
+        put_be16(amsdu + 36, 10U);
+        amsdu[38] = 0xAA; amsdu[39] = 0xAA; amsdu[40] = 0x03;
+        put_be16(amsdu + 44, 0x0800U);
+        amsdu[46] = 0xBE; amsdu[47] = 0xEF;
+        Rtw89Subframe sfs[4];
+        if (rtw89_extract_amsdu_subframes(amsdu, 48U, sfs, 4U) != 2U) return false;
+        if (sfs[0].ethertype != 0x0806U || sfs[0].pl_len != 1U || sfs[0].pl[0] != 0x5A) return false;
+        if (sfs[1].ethertype != 0x0800U || sfs[1].pl_len != 2U || sfs[1].pl[0] != 0xBE || sfs[1].pl[1] != 0xEF) return false;
+    }
+
+    /* Test 12: 802.11 (seq, frag) duplicate retry filter */
+    {
+        u16 lseq[17]; bool lval[17];
+        memset(lseq, 0, sizeof(lseq));
+        memset(lval, 0, sizeof(lval));
+        if (rtw89_check_rx_dup(lseq, lval, 0, 0x0120U, false)) return false;
+        if (!rtw89_check_rx_dup(lseq, lval, 0, 0x0120U, true)) return false;
+        if (rtw89_check_rx_dup(lseq, lval, 0, 0x0120U, false)) return false;
+        if (rtw89_check_rx_dup(lseq, lval, 0, 0x0130U, true)) return false;
+    }
+
+    /* Test 13: Adaptive TX rate controller */
+    {
+        Rtw89RateCtrl rc = { .idx = 3U, .clean_ok = 0U };
+        if (rtw89_rate_ctrl_update(&rc, 4, 0, 1, -60) != RTW89_HW_RATE_OFDM6) return false;
+        if (rtw89_rate_ctrl_update(&rc, 2, 4, 0, -60) != RTW89_HW_RATE_CCK2) return false;
+        if (rtw89_rate_ctrl_update(&rc, 24, 0, 0, -55) != RTW89_HW_RATE_OFDM6) return false;
+        if (rtw89_rate_ctrl_update(&rc, 24, 0, 0, -55) != RTW89_HW_RATE_OFDM12) return false;
+        if (rtw89_rate_ctrl_update(&rc, 24, 0, 0, -55) != RTW89_HW_RATE_OFDM24) return false;
+    }
+
+    /* Test 14: Exponential reconnect backoff schedule */
+    if (rtw89_reconnect_backoff_ms(0) != 1000ULL) return false;
+    if (rtw89_reconnect_backoff_ms(1) != 2000ULL) return false;
+    if (rtw89_reconnect_backoff_ms(2) != 4000ULL) return false;
+    if (rtw89_reconnect_backoff_ms(3) != 8000ULL) return false;
+    if (rtw89_reconnect_backoff_ms(4) != 15000ULL) return false;
+    if (rtw89_reconnect_backoff_ms(9) != 15000ULL) return false;
     return true;
 }

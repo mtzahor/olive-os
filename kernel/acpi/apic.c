@@ -3,6 +3,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/idt.h"
 #include "mm/vmm.h"
+#include "sync/spinlock.h"
 #include "console/kprintf.h"
 
 static bool g_x2apic = false;
@@ -107,6 +108,8 @@ void apic_broadcast_halt(void) {
     apic_broadcast_ipi(IRQ_VEC_HALT);
 }
 
+static Spinlock g_ioapic_lock = SPINLOCK_INIT;
+
 static inline u32 ioapic_read_reg(u32 reg) {
     g_ioapic_mmio[0] = reg;
     return g_ioapic_mmio[4];
@@ -146,12 +149,33 @@ void ioapic_isa_irq_info(u8 isa_irq, u32 *out_gsi, bool *out_active_low, bool *o
     if (out_level) *out_level = level;
 }
 
-void ioapic_route_gsi(u32 gsi, u8 vector, u32 dest_apic_id, bool active_low, bool level) {
-    if (!g_ioapic_mmio) return;
-    u32 max_redir = (ioapic_read_reg(0x01) >> 16) & 0xFF;
+bool ioapic_gsi_valid(u32 gsi) {
+    u64 flags = spin_lock_irqsave(&g_ioapic_lock);
+    if (!g_ioapic_mmio) {
+        spin_unlock_irqrestore(&g_ioapic_lock, flags);
+        return false;
+    }
+    u32 max_redir = (ioapic_read_reg(0x01) >> 16) & 0xFFU;
     const AcpiInfo *ac = acpi_info();
     u32 gsi_base = ac->ioapic_count > 0 ? ac->ioapics[0].gsi_base : 0;
-    if (gsi < gsi_base || (gsi - gsi_base) > max_redir) return;
+    bool ok = (gsi >= gsi_base && (gsi - gsi_base) <= max_redir);
+    spin_unlock_irqrestore(&g_ioapic_lock, flags);
+    return ok;
+}
+
+void ioapic_route_gsi(u32 gsi, u8 vector, u32 dest_apic_id, bool active_low, bool level) {
+    u64 flags = spin_lock_irqsave(&g_ioapic_lock);
+    if (!g_ioapic_mmio) {
+        spin_unlock_irqrestore(&g_ioapic_lock, flags);
+        return;
+    }
+    u32 max_redir = (ioapic_read_reg(0x01) >> 16) & 0xFFU;
+    const AcpiInfo *ac = acpi_info();
+    u32 gsi_base = ac->ioapic_count > 0 ? ac->ioapics[0].gsi_base : 0;
+    if (gsi < gsi_base || (gsi - gsi_base) > max_redir) {
+        spin_unlock_irqrestore(&g_ioapic_lock, flags);
+        return;
+    }
     u32 idx = gsi - gsi_base;
 
     u32 lo = (u32)vector;
@@ -162,18 +186,28 @@ void ioapic_route_gsi(u32 gsi, u8 vector, u32 dest_apic_id, bool active_low, boo
 
     ioapic_write_reg(0x10 + idx * 2 + 1, hi);
     ioapic_write_reg(0x10 + idx * 2 + 0, lo);
+    spin_unlock_irqrestore(&g_ioapic_lock, flags);
 }
 
 void ioapic_mask_gsi(u32 gsi, bool mask) {
-    if (!g_ioapic_mmio) return;
+    u64 flags = spin_lock_irqsave(&g_ioapic_lock);
+    if (!g_ioapic_mmio) {
+        spin_unlock_irqrestore(&g_ioapic_lock, flags);
+        return;
+    }
+    u32 max_redir = (ioapic_read_reg(0x01) >> 16) & 0xFFU;
     const AcpiInfo *ac = acpi_info();
     u32 gsi_base = ac->ioapic_count > 0 ? ac->ioapics[0].gsi_base : 0;
-    if (gsi < gsi_base) return;
+    if (gsi < gsi_base || (gsi - gsi_base) > max_redir) {
+        spin_unlock_irqrestore(&g_ioapic_lock, flags);
+        return;
+    }
     u32 idx = gsi - gsi_base;
     u32 lo = ioapic_read_reg(0x10 + idx * 2);
     if (mask) lo |= (1U << 16);
     else      lo &= ~(1U << 16);
     ioapic_write_reg(0x10 + idx * 2, lo);
+    spin_unlock_irqrestore(&g_ioapic_lock, flags);
 }
 
 void apic_init_ap(void) {

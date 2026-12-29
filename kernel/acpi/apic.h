@@ -31,5 +31,6 @@ void apic_broadcast_halt(void);
 
 u32  ioapic_irq_to_gsi(u8 isa_irq);
 void ioapic_isa_irq_info(u8 isa_irq, u32 *out_gsi, bool *out_active_low, bool *out_level);
+bool ioapic_gsi_valid(u32 gsi);
 void ioapic_route_gsi(u32 gsi, u8 vector, u32 dest_apic_id, bool active_low, bool level);
 void ioapic_mask_gsi(u32 gsi, bool mask);

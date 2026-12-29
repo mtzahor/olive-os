@@ -2019,14 +2019,14 @@ i32 occ_cmd_cc(PosixShell *sh, int argc, char **argv, PshBuf *out, PshBuf *err) 
 
     char abs_src[PSH_MAX_PATH];
     psh_resolve_path(sh, src_path, abs_src, sizeof(abs_src));
-    i64 src_len = psh_vfs_read(sh, abs_src, sh->cmd_tmp_a.data, PSH_IO_CAP);
+    i64 src_len = psh_vfs_read(sh, abs_src, sh->cmd_tmp_c.data, PSH_IO_CAP);
     if (src_len < 0) {
         psh_buf_puts(err, "cc: "); psh_buf_puts(err, src_path); psh_buf_puts(err, ": No such file\n");
         return 1;
     }
 
     OccResult res;
-    if (!occ_compile(sh, sh->cmd_tmp_a.data, (usize)src_len, g_cc_elf_buf, sizeof(g_cc_elf_buf), &res)) {
+    if (!occ_compile(sh, sh->cmd_tmp_c.data, (usize)src_len, g_cc_elf_buf, sizeof(g_cc_elf_buf), &res)) {
         psh_buf_puts(err, "cc: error: ");
         psh_buf_puts(err, res.err);
         psh_buf_putc(err, '\n');

@@ -32,7 +32,7 @@ static void irq_cap_destroy(CapObject *obj) {
 
 IrqCapObj *irq_cap_create(u32 gsi, u8 vector, NotifyObj *target, u64 signal_bit) {
     /* Restrict to dedicated unreserved IRQ vectors (keep keyboard/mouse/IPI/spurious safe) */
-    if (vector < 48 || vector >= 0xF0 || vector == IRQ_VEC_SPURIOUS || !target) return NULL;
+    if (vector < 48 || vector >= 0xF0 || vector == IRQ_VEC_SPURIOUS || !target || !ioapic_gsi_valid(gsi)) return NULL;
     IrqCapObj *ic = (IrqCapObj *)kzalloc(sizeof(IrqCapObj));
     if (!ic) return NULL;
     cap_obj_init(&ic->header, CAP_IRQ, irq_cap_destroy);

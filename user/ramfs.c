@@ -18,7 +18,7 @@ static u64 now_sec(void) {
 }
 
 static void zero_bytes(void *p, usize n) {
-    u8 *b = (u8 *)p;
+    volatile u8 *b = (volatile u8 *)p;
     while (n--) *b++ = 0;
 }
 
@@ -28,7 +28,19 @@ static void copy_bytes(void *dst, const void *src, usize n) {
     while (n--) *d++ = *s++;
 }
 
+static usize normalize_path(const u8 *src, usize src_len, char *out, usize out_cap) {
+    usize i = 0;
+    while (i < src_len && src[i] == '/') i++;
+    usize n = 0;
+    while (i < src_len && n + 1 < out_cap) {
+        out[n++] = (char)src[i++];
+    }
+    out[n] = 0;
+    return n;
+}
+
 static RamFile *find_file(const char *name) {
+    while (*name == '/') name++;
     for (u32 i = 0; i < RAMFS_MAX_FILES; i++) {
         if (g_files[i].used && u_strcmp(g_files[i].name, name) == 0) {
             return &g_files[i];
@@ -131,9 +143,11 @@ static void handle_read(const OliveMsg *req) {
         return;
     }
     char name[RAMFS_MAX_NAME];
-    usize nlen = req->data_len;
-    copy_bytes(name, req->data, nlen);
-    name[nlen] = 0;
+    usize nlen = normalize_path(req->data, req->data_len, name, sizeof(name));
+    if (nlen == 0) {
+        send_simple(RAMFS_TAG_ERR, "bad name", 8);
+        return;
+    }
 
     RamFile *f = find_file(name);
     if (!f) {
@@ -167,8 +181,10 @@ static void handle_write(const OliveMsg *req) {
         return;
     }
     char name[RAMFS_MAX_NAME];
-    copy_bytes(name, req->data + 1, nlen);
-    name[nlen] = 0;
+    if (normalize_path(req->data + 1, nlen, name, sizeof(name)) == 0) {
+        send_simple(RAMFS_TAG_ERR, "bad name", 8);
+        return;
+    }
 
     u32 clen = req->data_len - (1 + nlen);
     const u8 *content = req->data + 1 + nlen;
@@ -190,6 +206,7 @@ static void handle_write(const OliveMsg *req) {
         return;
     }
     if (clen > 0) copy_bytes(f->data, content, clen);
+    if (clen < f->size) zero_bytes(f->data + clen, f->size - clen);
     f->size = clen;
     f->mtime_s = now_sec();
     send_simple(RAMFS_TAG_DONE, NULL, 0);
@@ -206,8 +223,10 @@ static void handle_append(const OliveMsg *req) {
         return;
     }
     char name[RAMFS_MAX_NAME];
-    copy_bytes(name, req->data + 1, nlen);
-    name[nlen] = 0;
+    if (normalize_path(req->data + 1, nlen, name, sizeof(name)) == 0) {
+        send_simple(RAMFS_TAG_ERR, "bad name", 8);
+        return;
+    }
 
     u32 clen = req->data_len - (1 + nlen);
     const u8 *content = req->data + 1 + nlen;
@@ -240,9 +259,11 @@ static void handle_remove(const OliveMsg *req) {
         return;
     }
     char name[RAMFS_MAX_NAME];
-    usize nlen = req->data_len;
-    copy_bytes(name, req->data, nlen);
-    name[nlen] = 0;
+    usize nlen = normalize_path(req->data, req->data_len, name, sizeof(name));
+    if (nlen == 0) {
+        send_simple(RAMFS_TAG_ERR, "bad name", 8);
+        return;
+    }
 
     RamFile *f = find_file(name);
     if (!f) {
@@ -273,9 +294,11 @@ static void handle_mkdir(const OliveMsg *req) {
         return;
     }
     char name[RAMFS_MAX_NAME];
-    usize nlen = req->data_len;
-    copy_bytes(name, req->data, nlen);
-    name[nlen] = 0;
+    usize nlen = normalize_path(req->data, req->data_len, name, sizeof(name));
+    if (nlen == 0) {
+        send_simple(RAMFS_TAG_ERR, "bad name", 8);
+        return;
+    }
 
     RamFile *f = find_file(name);
     if (f) {
@@ -302,8 +325,10 @@ static void handle_chmod(const OliveMsg *req) {
         return;
     }
     char name[RAMFS_MAX_NAME];
-    copy_bytes(name, req->data + 2, nlen);
-    name[nlen] = 0;
+    if (normalize_path(req->data + 2, nlen, name, sizeof(name)) == 0) {
+        send_simple(RAMFS_TAG_ERR, "bad name", 8);
+        return;
+    }
 
     RamFile *f = find_file(name);
     if (!f) {
@@ -321,9 +346,11 @@ static void handle_touch(const OliveMsg *req) {
         return;
     }
     char name[RAMFS_MAX_NAME];
-    usize nlen = req->data_len;
-    copy_bytes(name, req->data, nlen);
-    name[nlen] = 0;
+    usize nlen = normalize_path(req->data, req->data_len, name, sizeof(name));
+    if (nlen == 0) {
+        send_simple(RAMFS_TAG_ERR, "bad name", 8);
+        return;
+    }
 
     RamFile *f = find_file(name);
     if (f) {

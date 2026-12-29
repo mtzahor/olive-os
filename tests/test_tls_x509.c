@@ -657,6 +657,19 @@ int main(void) {
         ok = tls_connect(&tls, &dummy_tcp, "ed.olive.test", err, sizeof(err));
         expect(!ok && !tls.open, "tls_connect fails closed when sys_get_wall_time_sec()==0");
         g_test_wall_sec = 1800000000ULL;
+
+        /* HTTP relative redirect resolution & chunked completeness edge cases */
+        char redir_url[256];
+        http_resolve_redirect_url(true, "example.com", 443, "/a/b/page.html", "next.html", redir_url, sizeof(redir_url));
+        expect(strcmp(redir_url, "https://example.com/a/b/next.html") == 0,
+               "http_resolve_redirect_url resolves relative path from current directory");
+        http_resolve_redirect_url(false, "example.com", 8080, "/old/dir/", "/new", redir_url, sizeof(redir_url));
+        expect(strcmp(redir_url, "http://example.com:8080/new") == 0,
+               "http_resolve_redirect_url preserves non-default port for root-relative redirect");
+        expect(http_chunked_is_complete((const u8 *)"5\r\nhello\r\n0\r\n\r\n", 15),
+               "http_chunked_is_complete accepts complete chunked body");
+        expect(!http_chunked_is_complete((const u8 *)"5\r\nhel", 6),
+               "http_chunked_is_complete rejects truncated chunked body");
     }
 
     printf("=== TLS/X.509 Summary: %d passed, %d failed ===\n", g_passes, g_fails);

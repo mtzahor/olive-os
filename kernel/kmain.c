@@ -33,6 +33,8 @@
 #include "cap/cap.h"
 #include "proc/process.h"
 #include "proc/elf_load.h"
+#include "cap/ipc.h"
+#include "acpi/apic.h"
 #include "sched/thread.h"
 #include "sched/sched.h"
 #include "lib/string.h"
@@ -107,6 +109,55 @@ static void kernel_selftest(void) {
     /* ACPI table descriptor/checksum/telemetry self-test */
     kassert(acpi_selftest());
     kprintf("[TEST] ACPI self-tests: PASS\n");
+
+    /* IPC channel self-send rejection, deep chain destroy, and IOAPIC GSI bounds
+     * (uses stack Process cap tables so init keeps pid=1 and selftest-pf keeps pid=2) */
+    {
+        ChannelObj *a = NULL, *b = NULL;
+        kassert(channel_create_pair(&a, &b) == OLIVE_OK);
+        Process tp;
+        memset(&tp, 0, sizeof(tp));
+        cap_table_init(&tp.caps);
+        cap_obj_ref(&b->header);
+        u32 hb = cap_table_insert(&tp.caps, &b->header, RIGHT_SEND | RIGHT_RECV | RIGHT_GRANT);
+        kassert(hb != 0);
+        OliveMsg sm;
+        memset(&sm, 0, sizeof(sm));
+        sm.cap_count = 1;
+        sm.caps[0] = hb;
+        kassert(channel_send(a, &tp, &sm) == OLIVE_ERR_INVAL);
+        cap_table_destroy(&tp.caps);
+        cap_obj_unref(&a->header);
+        cap_obj_unref(&b->header);
+
+        /* 32-deep nested channel chain destroy (verifies iterative non-recursive destroy) */
+        ChannelObj *prev_a = NULL;
+        Process cp;
+        memset(&cp, 0, sizeof(cp));
+        cap_table_init(&cp.caps);
+        for (int i = 0; i < 32; i++) {
+            ChannelObj *ca = NULL, *cb = NULL;
+            kassert(channel_create_pair(&ca, &cb) == OLIVE_OK);
+            if (prev_a) {
+                /* cap_table_insert takes ownership of prev_a's ref */
+                u32 hprev = cap_table_insert(&cp.caps, &prev_a->header, RIGHT_GRANT);
+                kassert(hprev != 0);
+                OliveMsg cm;
+                memset(&cm, 0, sizeof(cm));
+                cm.cap_count = 1;
+                cm.caps[0] = hprev;
+                kassert(channel_send(cb, &cp, &cm) == OLIVE_OK);
+                cap_table_close(&cp.caps, hprev);
+                prev_a = NULL;
+            }
+            cap_obj_unref(&cb->header);
+            prev_a = ca;
+        }
+        if (prev_a) cap_obj_unref(&prev_a->header);
+        cap_table_destroy(&cp.caps);
+        kassert(!ioapic_gsi_valid(9999U));
+        kprintf("[TEST] IPC self-send, deep chain destroy, IOAPIC GSI bounds: PASS\n");
+    }
 
     kprintf("[TEST] Kernel self-tests passed (PMM, VMM, Heap, HID, WiFiCrypto, RTW89, IntelXe, HDA, Storage, ACPI)\n");
 }

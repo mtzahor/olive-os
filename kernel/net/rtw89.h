@@ -117,9 +117,11 @@ typedef struct {
     /* Stage 3: TX, 802.11 STA connection, WPA2-PSK/CCMP, data bridge telemetry */
     bool connected;
     bool encrypted;
+    u8   link_state;
     u8   assoc_ch;
     u8   assoc_sec;
     u16  assoc_aid;
+    u16  tx_rate_hw;
     i8   assoc_rssi;
     u8   assoc_bssid[6];
     char assoc_ssid[33];
@@ -132,12 +134,19 @@ typedef struct {
     u32  rx_ccmp_err;
     u32  eapol_rx;
     u32  eapol_tx;
+    u32  reconnect_count;
+    u32  keepalive_tx;
+    u32  keepalive_fail;
+    u32  ptk_rekeys;
+    u32  gtk_rekeys;
+    u32  dup_rx_dropped;
     char conn_status[96];
 
     char status[96];
 } Rtw89State;
 
 void rtw89_init(u64 fw_phys, u64 fw_size);
+void rtw89_start_bg_thread(void);
 const Rtw89State *rtw89_state(void);
 void rtw89_fill_net_info(OliveNetInfo *out);
 u32  rtw89_status_text(char *buf, usize max_len);

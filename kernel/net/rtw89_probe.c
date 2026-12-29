@@ -9,6 +9,7 @@
 void net_hw_init(u64 rtw_fw_phys, u64 rtw_fw_size) {
     (void)e1000_init();
     rtw89_init(rtw_fw_phys, rtw_fw_size);
+    rtw89_start_bg_thread();
     if (!e1000_present() && !rtw89_state()->found) {
         kprintf("[NET]  No active Ethernet NIC found\n");
     }

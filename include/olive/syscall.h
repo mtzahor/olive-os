@@ -181,7 +181,7 @@ typedef struct {
     u32 type;   /* OliveCapType */
     u32 rights;
     u32 refcount;
-    u32 reserved;
+    u32 size_bytes;
 } OliveCapStat;
 
 typedef struct {

@@ -266,9 +266,15 @@ bool elf_resolve_symbol(const ElfFuncSym *syms, u32 cnt, const char *names, usiz
 }
 
 bool elf_resolve_proc_symbol(const Process *p, u64 addr, char *out_name, usize out_cap, u64 *out_off) {
+    if (out_name && out_cap > 0) out_name[0] = 0;
+    if (out_off) *out_off = 0;
     if (!p) return false;
-    return elf_resolve_symbol(p->syms, p->sym_count, p->sym_names, p->sym_names_size,
-                              addr, out_name, out_cap, out_off);
+    Process *mp = (Process *)p;
+    u64 flags = spin_lock_irqsave(&mp->lock);
+    bool ok = elf_resolve_symbol(mp->syms, mp->sym_count, mp->sym_names, mp->sym_names_size,
+                                 addr, out_name, out_cap, out_off);
+    spin_unlock_irqrestore(&mp->lock, flags);
+    return ok;
 }
 
 bool elf_resolve_kernel_symbol(u64 addr, char *out_name, usize out_cap, u64 *out_off) {
@@ -419,9 +425,23 @@ bool elf_load_user(Process *proc, const u8 *data, usize size, u64 *out_entry) {
     }
     spin_unlock_irqrestore(&proc->lock, lflags);
 
-    elf_free_proc_syms(proc);
-    elf_extract_func_syms(data, size, &proc->syms, &proc->sym_count,
-                          &proc->sym_names, &proc->sym_names_size);
+    ElfFuncSym *new_syms = NULL;
+    u32 new_cnt = 0;
+    char *new_names = NULL;
+    usize new_nsz = 0;
+    elf_extract_func_syms(data, size, &new_syms, &new_cnt, &new_names, &new_nsz);
+
+    lflags = spin_lock_irqsave(&proc->lock);
+    ElfFuncSym *old_syms = proc->syms;
+    char *old_names = proc->sym_names;
+    proc->syms = new_syms;
+    proc->sym_count = new_cnt;
+    proc->sym_names = new_names;
+    proc->sym_names_size = new_nsz;
+    spin_unlock_irqrestore(&proc->lock, lflags);
+
+    if (old_syms) kfree(old_syms);
+    if (old_names) kfree(old_names);
 
     *out_entry = eh->e_entry;
     return true;

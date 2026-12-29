@@ -151,20 +151,44 @@ static inline void user_access_end(void) {
     if (cpu_features()->has_smap) clac();
 }
 
+static bool uaccess_copy(void *dst, const void *src, usize len) {
+    if (len == 0) return true;
+    Thread *cur = sched_current();
+    volatile u64 *slot = cur ? &cur->uaccess_fault_rip : NULL;
+    u32 err = 0;
+    user_access_begin();
+    if (slot) {
+        void *d = dst;
+        const void *s = src;
+        usize n = len;
+        __asm__ volatile(
+            "leaq 2f(%%rip), %%rax\n\t"
+            "movq %%rax, (%[slot])\n\t"
+            "rep movsb\n\t"
+            "xorl %[err], %[err]\n\t"
+            "jmp 3f\n\t"
+            "2:\n\t"
+            "movl $1, %[err]\n\t"
+            "3:\n\t"
+            "movq $0, (%[slot])\n\t"
+            : "+D"(d), "+S"(s), "+c"(n), [err]"=&r"(err)
+            : [slot]"r"(slot)
+            : "rax", "memory", "cc");
+    } else {
+        memcpy(dst, src, len);
+    }
+    user_access_end();
+    return err == 0;
+}
+
 static bool copy_from_user(Process *p, void *dst, u64 user_va, usize len) {
     if (!vmm_validate_user_range(p->pml4_phys, user_va, len, false)) return false;
-    user_access_begin();
-    memcpy(dst, (const void *)user_va, len);
-    user_access_end();
-    return true;
+    return uaccess_copy(dst, (const void *)user_va, len);
 }
 
 static bool copy_to_user(Process *p, u64 user_va, const void *src, usize len) {
     if (!vmm_validate_user_range(p->pml4_phys, user_va, len, true)) return false;
-    user_access_begin();
-    memcpy((void *)user_va, src, len);
-    user_access_end();
-    return true;
+    return uaccess_copy((void *)user_va, src, len);
 }
 
 static NORETURN void do_acpi_poweroff(void) {
@@ -272,7 +296,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         return OLIVE_OK;
 
     case SYS_EXIT:
-        if (!sched_process_has_live_threads(proc, cur)) {
+        if (process_decrement_live_thread(cur)) {
             proc->exit_code = (i64)a0;
             cap_table_destroy(&proc->caps);
             process_kill_descendants(proc->pid, -15);
@@ -321,11 +345,19 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         CapSlot s;
         i64 rc = cap_table_lookup_any_ref(&proc->caps, (u32)a0, &s);
         if (rc != OLIVE_OK) return rc;
+        u32 sz_bytes = 0;
+        if (s.obj->type == CAP_VMO) {
+            usize bytes = ((VmoObj *)s.obj)->num_pages * PAGE_SIZE;
+            sz_bytes = bytes > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (u32)bytes;
+        } else if (s.obj->type == CAP_MMIO) {
+            usize bytes = ((MmioCapObj *)s.obj)->size_bytes;
+            sz_bytes = bytes > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (u32)bytes;
+        }
         OliveCapStat st = {
             .type = (u32)s.obj->type,
             .rights = s.rights,
             .refcount = s.obj->refcount,
-            .reserved = 0,
+            .size_bytes = sz_bytes,
         };
         cap_obj_unref(s.obj);
         if (!copy_to_user(proc, a1, &st, sizeof(st))) return OLIVE_ERR_FAULT;

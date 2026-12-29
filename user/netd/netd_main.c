@@ -26,6 +26,7 @@ static void handle_status(void) {
         g_net.mask = 0;
         g_net.gateway = 0;
         g_net.dns = 0;
+        net_stack_flush_caches();
     }
     OliveNetStatus st;
     n_memset(&st, 0, sizeof(st));
@@ -108,6 +109,14 @@ static void handle_fetch(const OliveMsg *req) {
         return;
     }
     u32 vmo = req->caps[0];
+    OliveCapStat cst;
+    n_memset(&cst, 0, sizeof(cst));
+    if (sys_cap_stat(vmo, &cst) != OLIVE_OK || cst.type != CAP_VMO || cst.size_bytes < OLIVE_HTTP_VMO_SIZE) {
+        sys_cap_close(vmo);
+        send_resp(NET_TAG_ERR, "Invalid fetch VMO", 17);
+        return;
+    }
+    usize map_sz = cst.size_bytes;
     u64 va = 0;
     if (sys_vmo_map(vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK || va == 0) {
         sys_cap_close(vmo);
@@ -118,7 +127,7 @@ static void handle_fetch(const OliveMsg *req) {
     resp->final_url[sizeof(resp->final_url) - 1] = 0;
     http_fetch_url(resp->final_url, resp);
 
-    sys_vmo_unmap(va, OLIVE_HTTP_VMO_SIZE);
+    sys_vmo_unmap(va, map_sz);
     sys_cap_close(vmo);
     send_resp(NET_TAG_OK, NULL, 0);
 }

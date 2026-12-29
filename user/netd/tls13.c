@@ -9,28 +9,40 @@ static u8 g_hs_buf[18432];
 static u8 g_ch_buf[512];
 static u8 g_tls_tx_buf[16448];
 
-static bool tcp_read_exact(TcpConn *tcp, u8 *out, usize len, u32 timeout_ms) {
+/* Returns: 1 = full read, 0 = clean EOF before any bytes, -1 = truncated EOF, -2 = timeout */
+static int tcp_read_exact(TcpConn *tcp, u8 *out, usize len, u32 timeout_ms) {
     usize got = 0;
     u64 dl = sys_get_time_ns() + (u64)timeout_ms * 1000000ULL;
     while (got < len) {
-        if (sys_get_time_ns() >= dl) return false;
-        i64 n = tcp_recv(tcp, out + got, len - got, 1500);
+        u64 now = sys_get_time_ns();
+        if (now >= dl) return -2;
+        u64 rem_ms = (dl - now + 999999ULL) / 1000000ULL;
+        if (rem_ms > 1500ULL) rem_ms = 1500ULL;
+        if (rem_ms == 0ULL) rem_ms = 1ULL;
+        i64 n = tcp_recv(tcp, out + got, len - got, (u32)rem_ms);
         if (n > 0) got += (usize)n;
-        else if (n == 0) return false;
+        else if (n == 0) return (got == 0) ? 0 : -1;
+        else if (n == -2) continue;
+        else return -1;
     }
-    return true;
+    return 1;
 }
 
-static bool tls_read_record(TcpConn *tcp, u8 out_hdr[5], u8 *out_type, u8 *out_payload, usize *out_len, usize cap, u32 timeout_ms) {
+/* Returns: 1 = ok, 0 = clean EOF before header, -1 = framing/truncated error, -2 = timeout */
+static int tls_read_record(TcpConn *tcp, u8 out_hdr[5], u8 *out_type, u8 *out_payload, usize *out_len, usize cap, u32 timeout_ms) {
     u8 hdr[5];
-    if (!tcp_read_exact(tcp, hdr, 5, timeout_ms)) return false;
+    int rc = tcp_read_exact(tcp, hdr, 5, timeout_ms);
+    if (rc != 1) return rc;
     if (out_hdr) n_memcpy(out_hdr, hdr, 5);
     *out_type = hdr[0];
     u16 rlen = be16(hdr + 3);
-    if (rlen > cap) return false;
-    if (rlen > 0 && !tcp_read_exact(tcp, out_payload, rlen, timeout_ms)) return false;
+    if (rlen > cap) return -1;
+    if (rlen > 0) {
+        int prc = tcp_read_exact(tcp, out_payload, rlen, timeout_ms);
+        if (prc != 1) return (prc == 0) ? -1 : prc;
+    }
     *out_len = rlen;
-    return true;
+    return 1;
 }
 
 static void tls_build_nonce(const u8 iv[12], u64 seq, u8 out[12]) {
@@ -82,27 +94,30 @@ static bool tls_write_encrypted(TcpConn *tcp, u16 cipher, const u8 *key, const u
     return true;
 }
 
-static bool tls_read_encrypted(TcpConn *tcp, u16 cipher, const u8 *key, const u8 iv[12], u64 *seq,
-                               u8 *out_inner_type, u8 *out_pt, usize *out_len, u32 timeout_ms) {
+/* Returns: 1 = ok, -1 = decrypt/EOF/record error, -2 = timeout */
+static int tls_read_encrypted(TcpConn *tcp, u16 cipher, const u8 *key, const u8 iv[12], u64 *seq,
+                              u8 *out_inner_type, u8 *out_pt, usize *out_len, u32 timeout_ms) {
     for (;;) {
         u8 hdr[5] = {0};
         u8 rtype = 0;
         usize rlen = 0;
-        if (!tls_read_record(tcp, hdr, &rtype, g_rec_raw, &rlen, sizeof(g_rec_raw), timeout_ms)) return false;
+        int rc = tls_read_record(tcp, hdr, &rtype, g_rec_raw, &rlen, sizeof(g_rec_raw), timeout_ms);
+        if (rc == -2) return -2;
+        if (rc != 1) return -1;
         if (rtype == 20) continue; /* middlebox compatibility ChangeCipherSpec */
-        if (rtype != 23 || rlen < 17) return false;
+        if (rtype != 23 || rlen < 17) return -1;
 
         usize ct_len = rlen - 16;
         if (!tls_aead_decrypt(cipher, key, iv, *seq, hdr, 5, g_rec_raw, ct_len, g_rec_raw + ct_len, out_pt)) {
-            return false;
+            return -1;
         }
         (*seq)++;
         /* Strip zero padding and extract inner content type byte */
         while (ct_len > 0 && out_pt[ct_len - 1] == 0) ct_len--;
-        if (ct_len == 0) return false;
+        if (ct_len == 0) return -1;
         *out_inner_type = out_pt[ct_len - 1];
         *out_len = ct_len - 1;
-        return true;
+        return 1;
     }
 }
 
@@ -260,9 +275,14 @@ bool tls_connect_ex(TlsConn *tls, TcpConn *tcp, const char *sni_host,
     /* 3. Receive ServerHello */
     u8 rtype = 0;
     usize rlen = 0;
-    if (!tls_read_record(tcp, NULL, &rtype, g_rec_raw, &rlen, sizeof(g_rec_raw), 5000) ||
+    if (tls_read_record(tcp, NULL, &rtype, g_rec_raw, &rlen, sizeof(g_rec_raw), 5000) != 1 ||
         rtype != 22 || rlen < 42 || g_rec_raw[0] != 2) {
         n_strcpy_lim(err_out, "Invalid ServerHello", err_cap);
+        return false;
+    }
+    usize sh_ml = ((usize)g_rec_raw[1] << 16) | ((usize)g_rec_raw[2] << 8) | g_rec_raw[3];
+    if (4 + sh_ml != rlen) {
+        n_strcpy_lim(err_out, "Malformed ServerHello length", err_cap);
         return false;
     }
     sha256_update(&transcript, g_rec_raw, rlen);
@@ -339,6 +359,9 @@ bool tls_connect_ex(TlsConn *tls, TcpConn *tcp, const char *sni_host,
     /* 5. Receive & strictly verify EncryptedExtensions -> Certificate -> CertificateVerify -> Finished */
     usize hs_len = 0;
     bool got_ee = false;
+    bool got_cert_req = false;
+    u8   cert_req_ctx[64];
+    u8   cert_req_ctx_len = 0;
     bool got_cert = false;
     bool got_cv = false;
     bool got_srv_fin = false;
@@ -350,7 +373,7 @@ bool tls_connect_ex(TlsConn *tls, TcpConn *tcp, const char *sni_host,
     while (!got_srv_fin) {
         u8 inner = 0;
         usize pt_len = 0;
-        if (!tls_read_encrypted(tcp, cipher, s_hs_key, s_hs_iv, &s_hs_seq, &inner, g_rec_pt, &pt_len, 5000)) {
+        if (tls_read_encrypted(tcp, cipher, s_hs_key, s_hs_iv, &s_hs_seq, &inner, g_rec_pt, &pt_len, 5000) != 1) {
             n_strcpy_lim(err_out, "TLS handshake decrypt failed", err_cap);
             return false;
         }
@@ -423,12 +446,21 @@ bool tls_connect_ex(TlsConn *tls, TcpConn *tcp, const char *sni_host,
                 sha256_final(&pf, pre_fin_hash);
                 n_memcpy(srv_fin_verify, msg + 4, 32);
                 got_srv_fin = true;
-            } else if (ht == 13) { /* CertificateRequest (optional, ignore) */
+            } else if (ht == 13) { /* CertificateRequest (RFC 8446: send empty Client Certificate) */
                 if (!got_ee || got_cert) {
                     u8 al[2] = { 2, 10 };
                     (void)tls_write_encrypted(tcp, cipher, c_hs_key, c_hs_iv, &c_hs_seq, 21, al, 2);
                     n_strcpy_lim(err_out, "Unexpected CertificateRequest", err_cap);
                     return false;
+                }
+                got_cert_req = true;
+                cert_req_ctx_len = 0;
+                if (ml >= 1) {
+                    u8 cl = msg[4];
+                    if (1U + cl <= ml && cl <= sizeof(cert_req_ctx)) {
+                        cert_req_ctx_len = cl;
+                        if (cl > 0) n_memcpy(cert_req_ctx, msg + 5, cl);
+                    }
                 }
             } else {
                 u8 al[2] = { 2, 10 };
@@ -470,11 +502,34 @@ bool tls_connect_ex(TlsConn *tls, TcpConn *tcp, const char *sni_host,
     hkdf_expand_label(s_ap_sec, "key", NULL, 0, tls->server_key, key_len);
     hkdf_expand_label(s_ap_sec, "iv",  NULL, 0, tls->server_iv, 12);
 
-    /* 7. Send client Finished encrypted under client handshake key */
+    /* 7. If server sent CertificateRequest, send empty Certificate (RFC 8446 §4.4.2) */
+    if (got_cert_req) {
+        u8 ccert[4 + 1 + 64 + 3];
+        usize cbody = 1U + (usize)cert_req_ctx_len + 3U;
+        ccert[0] = 11; /* Certificate */
+        ccert[1] = (u8)(cbody >> 16);
+        ccert[2] = (u8)(cbody >> 8);
+        ccert[3] = (u8)(cbody & 0xFFU);
+        ccert[4] = cert_req_ctx_len;
+        if (cert_req_ctx_len > 0) n_memcpy(ccert + 5, cert_req_ctx, cert_req_ctx_len);
+        usize zp = 5U + (usize)cert_req_ctx_len;
+        ccert[zp] = 0; ccert[zp + 1] = 0; ccert[zp + 2] = 0; /* empty certificate_list */
+        usize clen = 4U + cbody;
+        if (!tls_write_encrypted(tcp, cipher, c_hs_key, c_hs_iv, &c_hs_seq, 22, ccert, clen)) {
+            n_strcpy_lim(err_out, "Failed to send empty client Certificate", err_cap);
+            return false;
+        }
+        sha256_update(&transcript, ccert, clen);
+    }
+
+    /* 8. Send client Finished encrypted under client handshake key */
+    u8 c_fin_hash[32];
+    Sha256Ctx cf_ctx = transcript;
+    sha256_final(&cf_ctx, c_fin_hash);
     u8 c_fin_key[32], c_fin_msg[36];
     hkdf_expand_label(c_hs_sec, "finished", NULL, 0, c_fin_key, 32);
     c_fin_msg[0] = 20; c_fin_msg[1] = 0; c_fin_msg[2] = 0; c_fin_msg[3] = 32;
-    hmac_sha256(c_fin_key, 32, sf_hash, 32, c_fin_msg + 4);
+    hmac_sha256(c_fin_key, 32, c_fin_hash, 32, c_fin_msg + 4);
     if (!tls_write_encrypted(tcp, cipher, c_hs_key, c_hs_iv, &c_hs_seq, 22, c_fin_msg, 36)) {
         n_strcpy_lim(err_out, "Failed to send client Finished", err_cap);
         return false;
@@ -500,18 +555,25 @@ i64 tls_send(TlsConn *tls, const u8 *data, usize len) {
     return (i64)sent;
 }
 
+/* Returns: >0 bytes, 0 ONLY on clean close_notify, -1 on alert/AEAD/EOF error, -2 on timeout */
 i64 tls_recv(TlsConn *tls, u8 *out, usize max_len, u32 timeout_ms) {
     if (!tls->open) return 0;
     while (tls->dec_pos >= tls->dec_len) {
         u8 inner = 0;
         usize pt_len = 0;
-        if (!tls_read_encrypted(tls->tcp, tls->cipher, tls->server_key, tls->server_iv,
-                                &tls->server_seq, &inner, tls->dec_buf, &pt_len, timeout_ms)) {
+        int rc = tls_read_encrypted(tls->tcp, tls->cipher, tls->server_key, tls->server_iv,
+                                    &tls->server_seq, &inner, tls->dec_buf, &pt_len, timeout_ms);
+        if (rc == -2) return -2;
+        if (rc != 1) {
             tls->open = false;
-            return 0;
+            return -1;
         }
         if (inner == 22) continue; /* ignore NewSessionTicket */
-        if (inner == 21) { tls->open = false; return 0; } /* Alert / close_notify */
+        if (inner == 21) {
+            tls->open = false;
+            if (pt_len >= 2 && tls->dec_buf[1] == 0) return 0; /* clean close_notify */
+            return -1; /* fatal or unexpected TLS alert */
+        }
         if (inner == 23) {
             tls->dec_pos = 0;
             tls->dec_len = pt_len;

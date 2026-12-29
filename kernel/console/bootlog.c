@@ -462,13 +462,15 @@ void bootlog_watchdog_tick(u64 rip) {
         u64 limit = __atomic_load_n(&g_wd_timeout_ticks, __ATOMIC_RELAXED);
         if (limit > 0 && missed >= limit) {
             if (__atomic_exchange_n(&g_wd_fired, 1U, __ATOMIC_SEQ_CST) == 0) {
+                cli();
                 __atomic_store_n(&g_wd_enabled, 0U, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&g_wd_desktop_enabled, 0U, __ATOMIC_SEQ_CST);
+                apic_broadcast_halt();
                 char sym[96];
                 u64 sym_off = 0;
                 bool has_sym = elf_resolve_kernel_symbol(rip, sym, sizeof(sym), &sym_off);
-                kprintf("\n[WATCHDOG] Hang detected (no heartbeat for %lus, rip=0x%016lx (%s+0x%lx), commit=%s) — triggering warm reset\n",
-                        limit / TIMER_HZ, rip, has_sym ? sym : "<unknown>", has_sym ? sym_off : 0ULL, OLIVE_BUILD_COMMIT);
+                kprintf_panic("\n[WATCHDOG] Hang detected (no heartbeat for %lus, rip=0x%016lx (%s+0x%lx), commit=%s) — triggering warm reset\n",
+                              limit / TIMER_HZ, rip, has_sym ? sym : "<unknown>", has_sym ? sym_off : 0ULL, OLIVE_BUILD_COMMIT);
                 bootlog_warm_reset(OLIVE_BOOTLOG_FLAG_WATCHDOG);
             }
         }
@@ -478,14 +480,16 @@ void bootlog_watchdog_tick(u64 rip) {
         u64 dlimit = __atomic_load_n(&g_wd_desktop_timeout_ticks, __ATOMIC_RELAXED);
         if (dlimit > 0 && dmissed >= dlimit) {
             if (__atomic_exchange_n(&g_wd_fired, 1U, __ATOMIC_SEQ_CST) == 0) {
+                cli();
                 __atomic_store_n(&g_wd_enabled, 0U, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&g_wd_desktop_enabled, 0U, __ATOMIC_SEQ_CST);
+                apic_broadcast_halt();
                 char sym[96];
                 u64 sym_off = 0;
                 bool has_sym = elf_resolve_kernel_symbol(rip, sym, sizeof(sym), &sym_off);
                 u64 kpets = __atomic_load_n(&g_wd_kernel_pets, __ATOMIC_RELAXED);
-                kprintf("\n[WATCHDOG] Desktop hang detected (no desktop heartbeat for %lus, kernel_pets=%lu, rip=0x%016lx (%s+0x%lx), commit=%s) — triggering warm reset\n",
-                        dlimit / TIMER_HZ, kpets, rip, has_sym ? sym : "<unknown>", has_sym ? sym_off : 0ULL, OLIVE_BUILD_COMMIT);
+                kprintf_panic("\n[WATCHDOG] Desktop hang detected (no desktop heartbeat for %lus, kernel_pets=%lu, rip=0x%016lx (%s+0x%lx), commit=%s) — triggering warm reset\n",
+                              dlimit / TIMER_HZ, kpets, rip, has_sym ? sym : "<unknown>", has_sym ? sym_off : 0ULL, OLIVE_BUILD_COMMIT);
                 bootlog_warm_reset(OLIVE_BOOTLOG_FLAG_WATCHDOG);
             }
         }
