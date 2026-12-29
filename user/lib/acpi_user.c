@@ -5,7 +5,7 @@
  * Zero float/SSE, zero libc dependencies, bounded op-budget & scope stack. */
 
 #define UACPI_SCOPE_MAX 24
-#define UACPI_OP_BUDGET 524288U
+#define UACPI_OP_BUDGET 2097152U
 
 typedef struct {
     usize end_off;
@@ -231,6 +231,8 @@ static bool read_aml_int(const u8 *aml, usize len, usize *pos, u64 *out_val) {
         if (i + 8 > len) return false;
         for (int b = 0; b < 8; b++) v |= (u64)aml[i + (usize)b] << (b * 8);
         i += 8;
+    } else if (op == 0xFF) { /* OnesOp */
+        v = 0xFFFFFFFFFFFFFFFFULL;
     } else {
         return false;
     }
@@ -414,6 +416,62 @@ static bool skip_aml_simple_term(const u8 *aml, usize end, usize *pos) {
     return false;
 }
 
+static bool is_ec_guard_field(const char seg[5]) {
+    return ua_eq4(seg, "ECAV") || ua_eq4(seg, "ECON") || ua_eq4(seg, "ECOK") ||
+           ua_eq4(seg, "ECFL") || ua_eq4(seg, "ECRD") || ua_eq4(seg, "FLG0");
+}
+
+static bool decode_hid_value(const u8 *aml, usize len, usize *pos, char hid[16]) {
+    usize p = *pos;
+    ua_memset(hid, 0, 16);
+    if (p < len && aml[p] == 0x0D) { /* StringPrefix */
+        p++;
+        usize hp = 0;
+        while (p < len && aml[p] != 0 && hp + 1 < 16) {
+            u8 c = aml[p++];
+            hid[hp++] = (c >= 0x20 && c < 0x7F) ? (char)c : '?';
+        }
+        if (p < len && aml[p] == 0) p++;
+        *pos = p;
+        return hid[0] != 0;
+    }
+    u64 val = 0;
+    if (read_aml_int(aml, len, &p, &val) && val != 0 && val <= 0xFFFFFFFFULL) {
+        char eisa[8];
+        uacpi_decode_eisa_id((u32)val, eisa);
+        ua_strcpy(hid, eisa, 16);
+        *pos = p;
+        return hid[0] != 0;
+    }
+    return false;
+}
+
+static void record_hid_on_scope(UAcpiAmlSummary *out, const AmlScope *stk, int sp,
+                                const char *hid, const char *fallback_name) {
+    if (!hid || !hid[0]) return;
+    u32 kind = classify_hid(hid, false);
+    i32 didx = current_dev_idx(stk, sp);
+    if (didx >= 0 && didx < (i32)out->dev_count && out->devs[didx].hid[0] == 0) {
+        ua_strcpy(out->devs[didx].hid, hid, sizeof(out->devs[didx].hid));
+        out->devs[didx].kind = classify_hid(hid, out->devs[didx].is_thermal_zone != 0);
+    }
+    record_special_hid(out, kind, hid, fallback_name);
+}
+
+static void scan_hid_method(const u8 *aml, usize m_start, usize m_end,
+                            UAcpiAmlSummary *out, const AmlScope *stk, int sp,
+                            const char *fallback_name) {
+    for (usize i = m_start; i < m_end; i++) {
+        if (aml[i] != 0xA4) continue; /* ReturnOp */
+        usize p = i + 1;
+        char hid[16];
+        if (decode_hid_value(aml, m_end, &p, hid)) {
+            record_hid_on_scope(out, stk, sp, hid, fallback_name);
+            return;
+        }
+    }
+}
+
 static void scan_battery_method(const char last_seg[5], const u8 *aml, usize m_start, usize m_end,
                                 UAcpiAmlSummary *out) {
     int kind = 0; /* 1=BST, 2=BIF, 3=BIX, 4=PSR */
@@ -433,27 +491,86 @@ static void scan_battery_method(const char last_seg[5], const u8 *aml, usize m_s
     if (out->ec_field_count == 0) return;
 
     UAcpiBatMap *bm = &out->bat_map;
+    i16 loc_lo[8], loc_hi[8];
+    for (int k = 0; k < 8; k++) { loc_lo[k] = -1; loc_hi[k] = -1; }
+    i16 psr_fallback = -1;
+
     u32 limit_ops = 0;
     for (usize i = m_start; i < m_end && limit_ops < 4096U; i++, limit_ops++) {
         if (kind == 4) {
-            if (bm->ac_bit < 0 && i + 4 <= m_end && is_name_lead_char(aml[i])) {
+            if (bm->ac_bit >= 0) return;
+            /* Priority 1: ReturnOp (0xA4) <ec_field | LocalN> */
+            if (aml[i] == 0xA4) {
+                usize q = i + 1;
+                if (q < m_end && aml[q] >= 0x60 && aml[q] <= 0x67) {
+                    i16 lf = loc_lo[aml[q] - 0x60];
+                    if (lf >= 0 && !is_ec_guard_field(out->ec_fields[lf].name)) {
+                        bm->ac_bit = lf;
+                        return;
+                    }
+                } else {
+                    char nm[16], seg[5];
+                    if (read_name_string(aml, m_end, &q, nm, seg)) {
+                        i32 fi = find_ec_field(out, seg);
+                        if (fi >= 0 && !is_ec_guard_field(seg)) {
+                            bm->ac_bit = (i16)fi;
+                            return;
+                        }
+                    }
+                }
+            }
+            /* Track StoreOp (0x70) <ec_field> LocalN */
+            if (aml[i] == 0x70) {
+                usize p = i + 1;
+                i16 flo = -1, fhi = -1;
+                if (match_ec_expr(aml, m_end, &p, out, &flo, &fhi) &&
+                    flo >= 0 && !is_ec_guard_field(out->ec_fields[flo].name) &&
+                    p < m_end && aml[p] >= 0x60 && aml[p] <= 0x67) {
+                    u8 li = (u8)(aml[p] - 0x60);
+                    loc_lo[li] = flo;
+                    loc_hi[li] = fhi;
+                    if (psr_fallback < 0) psr_fallback = flo;
+                    i = p;
+                    continue;
+                }
+            }
+            /* Lowest priority: first non-guard EC field mentioned in _PSR */
+            if (psr_fallback < 0 && i + 4 <= m_end && is_name_lead_char(aml[i])) {
                 char seg[5];
                 usize q = i;
                 if (read_name_seg(aml, m_end, &q, seg)) {
                     i32 fi = find_ec_field(out, seg);
-                    if (fi >= 0) {
-                        bm->ac_bit = (i16)fi;
-                        return;
+                    if (fi >= 0 && !is_ec_guard_field(seg)) {
+                        psr_fallback = (i16)fi;
                     }
                 }
             }
             continue;
         }
-        /* StoreOp (0x70) <expr> IndexOp (0x88) <pkg> <idx> */
+
+        /* StoreOp (0x70) <ec_expr | LocalN> (LocalM | [DerefOf] IndexOp (0x88) <pkg> <idx>) */
         if (aml[i] != 0x70) continue;
         usize p = i + 1;
         i16 flo = -1, fhi = -1;
-        if (!match_ec_expr(aml, m_end, &p, out, &flo, &fhi)) continue;
+        if (p < m_end && aml[p] >= 0x60 && aml[p] <= 0x67) {
+            u8 li = (u8)(aml[p] - 0x60);
+            if (loc_lo[li] < 0) continue;
+            flo = loc_lo[li];
+            fhi = loc_hi[li];
+            p++;
+        } else if (!match_ec_expr(aml, m_end, &p, out, &flo, &fhi)) {
+            continue;
+        }
+
+        if (p < m_end && aml[p] >= 0x60 && aml[p] <= 0x67) {
+            u8 dst_l = (u8)(aml[p] - 0x60);
+            loc_lo[dst_l] = flo;
+            loc_hi[dst_l] = fhi;
+            i = p;
+            continue;
+        }
+
+        if (p < m_end && aml[p] == 0x83) p++; /* Optional DerefOfOp */
         if (p >= m_end || aml[p] != 0x88) continue; /* IndexOp */
         p++;
         if (!skip_aml_simple_term(aml, m_end, &p)) continue;
@@ -474,21 +591,26 @@ static void scan_battery_method(const char last_seg[5], const u8 *aml, usize m_s
         }
         if (p > i) i = p - 1;
     }
+
+    if (kind == 4 && bm->ac_bit < 0 && psr_fallback >= 0) {
+        bm->ac_bit = psr_fallback;
+    }
 }
 
-static void parse_ec_field_list(const u8 *aml, usize field_start, usize field_end,
+static bool parse_ec_field_list(const u8 *aml, usize field_start, usize field_end,
                                 u32 base_byte_off, UAcpiAmlSummary *out) {
     usize p = field_start;
-    if (p >= field_end) return;
+    if (p >= field_end) return false;
     char reg_name[16], reg_seg[5];
-    if (!read_name_string(aml, field_end, &p, reg_name, reg_seg)) return;
+    if (!read_name_string(aml, field_end, &p, reg_name, reg_seg)) return false;
     i32 ridx = find_ec_region(out, reg_seg);
-    if (ridx < 0) return;
-    if (p >= field_end) return;
+    if (ridx < 0) return false;
+    if (p >= field_end) return false;
     p++; /* FieldFlags byte */
 
     u32 bit_pos = ((u32)out->ec_region_base[ridx] + base_byte_off) * 8U;
     u32 guard = 0;
+    u32 parsed_items = 0;
     while (p < field_end && guard < 1024U) {
         guard++;
         u8 b = aml[p];
@@ -498,14 +620,17 @@ static void parse_ec_field_list(const u8 *aml, usize field_start, usize field_en
             if (!read_pkg_length(aml, field_end, &p, &skip_bits)) break;
             if (skip_bits > 4096U || bit_pos > 2048U) break;
             bit_pos += (u32)skip_bits;
+            parsed_items++;
         } else if (b == 0x01) { /* AccessField */
             if (p + 3 > field_end) break;
             p += 3;
+            parsed_items++;
         } else if (b == 0x02) { /* ConnectField */
             break;
         } else if (b == 0x03) { /* ExtendedAccessField */
             if (p + 4 > field_end) break;
             p += 4;
+            parsed_items++;
         } else if (is_name_lead_char(b)) { /* NamedField */
             char seg[5];
             if (!read_name_seg(aml, field_end, &p, seg)) break;
@@ -522,11 +647,39 @@ static void parse_ec_field_list(const u8 *aml, usize field_start, usize field_en
                     f->bit_len = (u8)bit_len;
                 }
             }
+            parsed_items++;
             if (bit_pos > 2048U - (u32)bit_len) break;
             bit_pos += (u32)bit_len;
         } else {
             break;
         }
+    }
+    return parsed_items > 0 || p == field_end;
+}
+
+void uacpi_aml_scan_methods(const u8 *aml, usize len, UAcpiAmlSummary *out) {
+    if (!aml || !out || len == 0 || out->ec_field_count == 0) return;
+    init_bat_map_once(out);
+    u32 ops = 0;
+    usize i = 0;
+    while (i < len && ops < UACPI_OP_BUDGET) {
+        ops++;
+        if (aml[i] == 0x14) { /* MethodOp */
+            usize p = i + 1;
+            usize pkg_start = p;
+            usize pkg_len = 0;
+            if (read_pkg_length(aml, len, &p, &pkg_len) && pkg_len <= len - pkg_start) {
+                usize m_end = pkg_start + pkg_len;
+                char name[16], last_seg[5];
+                if (read_name_string(aml, m_end, &p, name, last_seg) && p < m_end) {
+                    p++; /* MethodFlags */
+                    scan_battery_method(last_seg, aml, p, m_end, out);
+                    i = p;
+                    continue;
+                }
+            }
+        }
+        i++;
     }
 }
 
@@ -569,7 +722,7 @@ void uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out) {
             }
         }
 
-        /* MethodOp (0x14): inspect _BST, _BIF, _BIX, _PSR for EC field references */
+        /* MethodOp (0x14): inspect _HID/_CID, _BST, _BIF, _BIX, _PSR */
         if (op == 0x14) {
             usize p = i + 1;
             usize pkg_start = p;
@@ -579,7 +732,11 @@ void uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out) {
                 char name[16], last_seg[5];
                 if (read_name_string(aml, m_end, &p, name, last_seg) && p < m_end) {
                     p++; /* MethodFlags */
-                    scan_battery_method(last_seg, aml, p, m_end, out);
+                    if (ua_eq(last_seg, "_HID") || ua_eq(last_seg, "_CID")) {
+                        scan_hid_method(aml, p, m_end, out, stk, sp, name);
+                    } else {
+                        scan_battery_method(last_seg, aml, p, m_end, out);
+                    }
                     i = p;
                     continue;
                 }
@@ -611,17 +768,20 @@ void uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out) {
                     }
                 }
             }
-            /* FieldOp (0x5B 0x81) */
+            /* FieldOp (0x5B 0x81): only advance to f_end if valid EC FieldOp! */
             if (sub == 0x81) {
                 usize p = i + 2;
                 usize pkg_start = p;
                 usize pkg_len = 0;
                 if (read_pkg_length(aml, len, &p, &pkg_len) && pkg_len <= len - pkg_start) {
                     usize f_end = pkg_start + pkg_len;
-                    parse_ec_field_list(aml, p, f_end, 0, out);
-                    i = f_end;
-                    continue;
+                    if (parse_ec_field_list(aml, p, f_end, 0, out)) {
+                        i = f_end;
+                        continue;
+                    }
                 }
+                i += 2;
+                continue;
             }
             /* DeviceOp (0x82), ProcessorOp (0x83), PowerResOp (0x84), ThermalZoneOp (0x85) */
             if (sub == 0x82 || sub == 0x83 || sub == 0x84 || sub == 0x85) {
@@ -663,34 +823,34 @@ void uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out) {
             char name[16], last_seg[5];
             if (read_name_string(aml, len, &p, name, last_seg)) {
                 if (ua_eq(last_seg, "_HID") || ua_eq(last_seg, "_CID")) {
-                    char hid[16];
-                    ua_memset(hid, 0, sizeof(hid));
-                    if (p < len && aml[p] == 0x0D) { /* StringPrefix */
-                        p++;
-                        usize hp = 0;
-                        while (p < len && aml[p] != 0 && hp + 1 < sizeof(hid)) {
-                            u8 c = aml[p++];
-                            hid[hp++] = (c >= 0x20 && c < 0x7F) ? (char)c : '?';
+                    if (p < len && aml[p] == 0x12) { /* PackageOp: Name(_CID, Package{...}) */
+                        usize qp = p + 1;
+                        usize pkg_start = qp;
+                        usize pkg_len = 0;
+                        if (read_pkg_length(aml, len, &qp, &pkg_len) && pkg_len <= len - pkg_start) {
+                            usize pkg_end = pkg_start + pkg_len;
+                            if (qp < pkg_end) {
+                                u8 num_elem = aml[qp++];
+                                bool any = false;
+                                for (u32 e = 0; e < num_elem && qp < pkg_end; e++) {
+                                    char hid[16];
+                                    if (!decode_hid_value(aml, pkg_end, &qp, hid)) break;
+                                    record_hid_on_scope(out, stk, sp, hid, name);
+                                    any = true;
+                                }
+                                if (any) {
+                                    i = pkg_end;
+                                    continue;
+                                }
+                            }
                         }
-                        if (p < len && aml[p] == 0) p++;
                     } else {
-                        u64 val = 0;
-                        if (read_aml_int(aml, len, &p, &val) && val != 0 && val <= 0xFFFFFFFFULL) {
-                            char eisa[8];
-                            uacpi_decode_eisa_id((u32)val, eisa);
-                            ua_strcpy(hid, eisa, sizeof(hid));
+                        char hid[16];
+                        if (decode_hid_value(aml, len, &p, hid)) {
+                            record_hid_on_scope(out, stk, sp, hid, name);
+                            i = p;
+                            continue;
                         }
-                    }
-                    if (hid[0]) {
-                        u32 kind = classify_hid(hid, false);
-                        i32 didx = current_dev_idx(stk, sp);
-                        if (didx >= 0 && didx < (i32)out->dev_count && out->devs[didx].hid[0] == 0) {
-                            ua_strcpy(out->devs[didx].hid, hid, sizeof(out->devs[didx].hid));
-                            out->devs[didx].kind = classify_hid(hid, out->devs[didx].is_thermal_zone != 0);
-                        }
-                        record_special_hid(out, kind, hid, name);
-                        i = p;
-                        continue;
                     }
                 } else if (last_seg[0] == '_' && last_seg[1] == 'S' &&
                            last_seg[2] >= '0' && last_seg[2] <= '5' && last_seg[3] == '_') {
@@ -715,6 +875,11 @@ void uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out) {
             }
         }
         i++;
+    }
+
+    /* Pass 2 inside single AML table: resolve methods placed before OperationRegion/Field */
+    if (out->ec_field_count > 0) {
+        uacpi_aml_scan_methods(aml, len, out);
     }
 }
 
@@ -753,7 +918,8 @@ void uacpi_resolve_bat_map(UAcpiAmlSummary *aml) {
     static const char *const k_rem[] = {
         "B0RC", "B1RC", "B0C3", "B1C3", "B0RM", "B1RM", "BRC0", "BRC1",
         "BRCM", "BREM", "BARC", "RMCP", "RMC0", "BRCP", "CAPR", "BRCA",
-        "B0CA", "B1CA", "MB0R", "MBRC", "R0RC", "LBRC"
+        "B0CA", "B1CA", "MB0R", "MBRC", "R0RC", "LBRC",
+        "B0CR", "B0PR", "B0RP", "B0CC"
     };
     static const char *const k_rem_pairs[][2] = {
         { "B0RL", "B0RH" }, { "B1RL", "B1RH" }, { "BRCL", "BRCH" },
@@ -763,7 +929,8 @@ void uacpi_resolve_bat_map(UAcpiAmlSummary *aml) {
     static const char *const k_full[] = {
         "B0FC", "B1FC", "B0LF", "B1LF", "BFC0", "BFC1", "BFCM", "BAFC",
         "FCC0", "FCCA", "LFCC", "B0MC", "B1MC", "BMFC", "MB0F", "MBFC",
-        "R0FC", "LBFC"
+        "R0FC", "LBFC",
+        "BFCP", "B0CF"
     };
     static const char *const k_full_pairs[][2] = {
         { "B0FL", "B0FH" }, { "B1FL", "B1FH" }, { "BFCL", "BFCH" },
@@ -771,14 +938,16 @@ void uacpi_resolve_bat_map(UAcpiAmlSummary *aml) {
         { "LFL0", "LFH0" }
     };
     static const char *const k_design[] = {
-        "B0DC", "B1DC", "BDC0", "DCAP", "B0DG"
+        "B0DC", "B1DC", "BDC0", "DCAP", "B0DG",
+        "BDCP", "B0DV"
     };
     static const char *const k_design_pairs[][2] = {
         { "BDCL", "BDCH" }, { "B0DL", "B0DH" }, { "B1DL", "B1DH" }
     };
     static const char *const k_state[] = {
         "B0ST", "B1ST", "B0C1", "B1C1", "BST0", "BST1", "BAST", "BSTS",
-        "BTST", "B0SB", "B1SB", "BCST"
+        "BTST", "B0SB", "B1SB", "BCST",
+        "BSTA", "B0MD", "B0BS", "BATP", "BT0P"
     };
     static const char *const k_chg[] = { "B0CH", "CHRG" };
     static const char *const k_dis[] = { "B0DS", "DISC" };
@@ -791,7 +960,8 @@ void uacpi_resolve_bat_map(UAcpiAmlSummary *aml) {
     };
     static const char *const k_ac[] = {
         "ACST", "ADPT", "AC0P", "ACIN", "ADPR", "APWR", "ACPS", "ACON",
-        "RACP", "EACP", "PWRS", "RPWR", "EXAC", "ACEX", "ADP0", "ACOK"
+        "RACP", "EACP", "PWRS", "RPWR", "EXAC", "ACEX", "ADP0", "ACOK",
+        "B0AC", "BACS", "CHGA", "ACFL", "ADPN", "AC0S", "ADP1", "AC0_", "PWR0"
     };
 
     if (bm->rsoc < 0) bm->rsoc = pick_first_field(aml, k_rsoc, sizeof(k_rsoc) / sizeof(k_rsoc[0]));
@@ -828,7 +998,7 @@ bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
     }
     (void)sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_TELEMETRY, (u64)&out->tel, 0);
 
-    /* Parse DSDT and all SSDT tables in userspace via temporary VMO */
+    /* Pass 1: Parse DSDT and all SSDT tables in userspace via temporary VMO */
     for (u32 t = 0; t < out->info.table_count; t++) {
         const OliveAcpiTableDesc *d = &out->info.tables[t];
         if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
@@ -849,6 +1019,31 @@ bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
         sys_vmo_unmap(va, aml_len);
         sys_cap_close((u32)vmo);
     }
+
+    /* Pass 2: cross-table method scan so SSDTs referencing DSDT EC regions resolve */
+    if (out->aml.ec_field_count > 0) {
+        for (u32 t = 0; t < out->info.table_count; t++) {
+            const OliveAcpiTableDesc *d = &out->info.tables[t];
+            if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
+            if (d->length <= 36 || d->length > OLIVE_ACPI_MAX_TABLE_READ) continue;
+            u32 aml_len = d->length - 36;
+            i64 vmo = sys_vmo_create(aml_len);
+            if (vmo <= 0) continue;
+            u64 va = 0;
+            if (sys_vmo_map((u32)vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK) {
+                sys_cap_close((u32)vmo);
+                continue;
+            }
+            OliveAcpiReadReq req = { .offset = 36, .max_len = aml_len, .buf_ptr = va };
+            i64 got = sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_READ_TABLE, t, (u64)&req);
+            if (got > 0) {
+                uacpi_aml_scan_methods((const u8 *)va, (usize)got, &out->aml);
+            }
+            sys_vmo_unmap(va, aml_len);
+            sys_cap_close((u32)vmo);
+        }
+    }
+
     uacpi_resolve_bat_map(&out->aml);
     return true;
 }
@@ -938,7 +1133,10 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
     out->has_ec = (st->info.ec_present || found_ec) ? 1 : 0;
     out->ec_status = st->tel.ec_status;
 
-    if (!out->has_battery) {
+    bool is_mobile = (st->info.preferred_pm_profile == 2U || st->info.preferred_pm_profile == 8U);
+    bool orig_has_bat = (out->has_battery != 0);
+
+    if (!orig_has_bat && !is_mobile && !(out->has_ec && st->aml.ec_field_count > 0)) {
         out->ac_online = 1;
         ua_strcpy(out->source, "AC Power (ACPI)", sizeof(out->source));
         ua_strcpy(out->status_text, "AC Power", sizeof(out->status_text));
@@ -946,8 +1144,17 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
         return;
     }
 
-    ua_strcpy(out->source, "ACPI BAT0 (AML)", sizeof(out->source));
-    ua_strcpy(out->status_text, "Battery Unknown", sizeof(out->status_text));
+    if (orig_has_bat) {
+        ua_strcpy(out->source, "ACPI BAT0 (AML)", sizeof(out->source));
+        ua_strcpy(out->status_text, "Battery Unknown", sizeof(out->status_text));
+    } else if (is_mobile) {
+        out->has_battery = 1;
+        ua_strcpy(out->source, "Mobile EC (ACPI)", sizeof(out->source));
+        ua_strcpy(out->status_text, "Power Unknown", sizeof(out->status_text));
+    } else {
+        ua_strcpy(out->source, "ACPI EC", sizeof(out->source));
+        ua_strcpy(out->status_text, "Power Unknown", sizeof(out->status_text));
+    }
 
     if (!st->info.ec_present || sysinfo_cap == 0) {
         ua_strcpy(out->diag_reg, "EC none", sizeof(out->diag_reg));
@@ -975,6 +1182,7 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
                 out->cap_valid = 1;
                 out->rem_cap = (u16)(rem > 65535U ? 65535U : rem);
                 out->full_cap = (u16)full;
+                out->has_battery = 1;
                 ua_strcpy(out->source, "BAT0 (DSDT EC)", sizeof(out->source));
                 fmt_diag_field(out->diag_reg, &dp, sizeof(out->diag_reg), aml, bm->rem_lo);
                 ua_append_ch(out->diag_reg, &dp, sizeof(out->diag_reg), '/');
@@ -988,6 +1196,7 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
             if (read_ec_field_u32(sysinfo_cap, aml, bm->rsoc, &rsoc) && rsoc <= 100U) {
                 out->pct_valid = 1;
                 out->pct = (u8)rsoc;
+                out->has_battery = 1;
                 ua_strcpy(out->source, "BAT0 (DSDT EC)", sizeof(out->source));
                 dp = 0;
                 fmt_diag_field(out->diag_reg, &dp, sizeof(out->diag_reg), aml, bm->rsoc);
@@ -1020,25 +1229,38 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
         }
 
         if (out->charging) {
+            out->has_battery = 1;
             out->ac_online = 1;
             ua_strcpy(out->status_text, "Charging", sizeof(out->status_text));
         } else if (out->discharging) {
+            out->has_battery = 1;
             ua_strcpy(out->status_text, "Discharging", sizeof(out->status_text));
-        } else if (out->full || (out->pct_valid && out->pct >= 99)) {
+        } else if (out->full || (out->pct_valid && out->pct >= 99 && (!has_acv || out->ac_online))) {
             out->full = 1;
             out->ac_online = 1;
             ua_strcpy(out->status_text, "Fully Charged", sizeof(out->status_text));
         } else if (out->pct_valid) {
             ua_strcpy(out->status_text, out->ac_online ? "On AC Power" : "On Battery", sizeof(out->status_text));
+        } else if (has_acv) {
+            ua_strcpy(out->status_text, out->ac_online ? "On AC Power" : "On Battery", sizeof(out->status_text));
+        } else if (!orig_has_bat && !is_mobile) {
+            out->ac_online = 1;
+            ua_strcpy(out->source, "AC Power (ACPI)", sizeof(out->source));
+            ua_strcpy(out->status_text, "AC Power", sizeof(out->status_text));
         }
 
         if (dp == 0) {
-            /* Diagnostic breadcrumb: show discovered EC field count / first few names */
-            ua_append(out->diag_reg, &dp, sizeof(out->diag_reg), "EC:");
-            ua_append_u64(out->diag_reg, &dp, sizeof(out->diag_reg), aml->ec_field_count);
-            for (u32 i = 0; i < aml->ec_field_count && i < 3 && dp + 6 < sizeof(out->diag_reg); i++) {
-                ua_append_ch(out->diag_reg, &dp, sizeof(out->diag_reg), ' ');
-                ua_append(out->diag_reg, &dp, sizeof(out->diag_reg), aml->ec_fields[i].name);
+            if (!orig_has_bat && is_mobile) {
+                ua_append(out->diag_reg, &dp, sizeof(out->diag_reg), "no PNP0C0A (ECf=");
+                ua_append_u64(out->diag_reg, &dp, sizeof(out->diag_reg), aml->ec_field_count);
+                ua_append_ch(out->diag_reg, &dp, sizeof(out->diag_reg), ')');
+            } else {
+                ua_append(out->diag_reg, &dp, sizeof(out->diag_reg), "EC:");
+                ua_append_u64(out->diag_reg, &dp, sizeof(out->diag_reg), aml->ec_field_count);
+                for (u32 i = 0; i < aml->ec_field_count && i < 3 && dp + 6 < sizeof(out->diag_reg); i++) {
+                    ua_append_ch(out->diag_reg, &dp, sizeof(out->diag_reg), ' ');
+                    ua_append(out->diag_reg, &dp, sizeof(out->diag_reg), aml->ec_fields[i].name);
+                }
             }
         }
         return;
@@ -1058,6 +1280,7 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
     if (ok_rsoc && rsoc >= 1 && rsoc <= 100) {
         out->pct_valid = 1;
         out->pct = rsoc;
+        out->has_battery = 1;
         ua_strcpy(out->source, "BAT0 (ACPI EC)", sizeof(out->source));
         ua_append(out->diag_reg, &dp, sizeof(out->diag_reg), "reg 0x");
         ua_append_hex(out->diag_reg, &dp, sizeof(out->diag_reg), used_reg, 2);
@@ -1069,15 +1292,20 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
         } else if (ok_st && (bstat & 0x01U)) {
             out->discharging = 1;
             ua_strcpy(out->status_text, "Discharging", sizeof(out->status_text));
-        } else if (out->pct >= 99) {
+        } else if (out->pct >= 99 && (!ok_ac || out->ac_online)) {
             out->full = 1;
             out->ac_online = 1;
             ua_strcpy(out->status_text, "Fully Charged", sizeof(out->status_text));
         } else {
             ua_strcpy(out->status_text, out->ac_online ? "On AC Power" : "On Battery", sizeof(out->status_text));
         }
+    } else if (!orig_has_bat && !is_mobile) {
+        out->ac_online = 1;
+        ua_strcpy(out->source, "AC Power (ACPI)", sizeof(out->source));
+        ua_strcpy(out->status_text, "AC Power", sizeof(out->status_text));
+        ua_strcpy(out->diag_reg, "no PNP0C0A", sizeof(out->diag_reg));
     } else {
-        ua_strcpy(out->diag_reg, "no EC map", sizeof(out->diag_reg));
+        ua_strcpy(out->diag_reg, !orig_has_bat ? "no PNP0C0A (ECf=0)" : "no EC map", sizeof(out->diag_reg));
     }
 }
 
@@ -1119,6 +1347,16 @@ usize uacpi_fmt_battery(const UAcpiState *st, const UAcpiBattery *bat, char *buf
     }
     if (st) {
         ua_append(buf, &p, cap, "  Profile="); ua_append(buf, &p, cap, uacpi_profile_name(st->info.preferred_pm_profile));
+        ua_append(buf, &p, cap, "\n  AML:      tables=");
+        ua_append_u64(buf, &p, cap, st->aml.tables_parsed);
+        ua_append(buf, &p, cap, " (");
+        ua_append_u64(buf, &p, cap, st->aml.aml_bytes_parsed);
+        ua_append(buf, &p, cap, " B) devs=");
+        ua_append_u64(buf, &p, cap, st->aml.dev_count);
+        ua_append(buf, &p, cap, " ec_regs=");
+        ua_append_u64(buf, &p, cap, st->aml.ec_region_count);
+        ua_append(buf, &p, cap, " ec_fields=");
+        ua_append_u64(buf, &p, cap, st->aml.ec_field_count);
     }
     ua_append(buf, &p, cap, "\n");
     return p;

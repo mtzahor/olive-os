@@ -397,7 +397,7 @@ static void parse_dsdt_s5(u64 dsdt_phys) {
     if (dsdt_phys == 0) return;
     const SdtHeader *hdr_tmp = (const SdtHeader *)acpi_map_table_ro(dsdt_phys, sizeof(SdtHeader));
     if (!hdr_tmp || memcmp(hdr_tmp->signature, "DSDT", 4) != 0 ||
-        hdr_tmp->length < sizeof(SdtHeader) || hdr_tmp->length > 0x100000) {
+        hdr_tmp->length < sizeof(SdtHeader) || hdr_tmp->length > OLIVE_ACPI_MAX_TABLE_READ) {
         return;
     }
     const SdtHeader *dsdt = (const SdtHeader *)acpi_map_table_ro(dsdt_phys, hdr_tmp->length);
@@ -528,7 +528,7 @@ static void parse_fadt(const SdtHeader *hdr) {
 static void inspect_table(u64 phys) {
     if (phys == 0) return;
     const SdtHeader *hdr_tmp = (const SdtHeader *)acpi_map_table_ro(phys, sizeof(SdtHeader));
-    if (!hdr_tmp || hdr_tmp->length < sizeof(SdtHeader) || hdr_tmp->length > 0x100000) return;
+    if (!hdr_tmp || hdr_tmp->length < sizeof(SdtHeader) || hdr_tmp->length > OLIVE_ACPI_MAX_TABLE_READ) return;
     const SdtHeader *hdr = (const SdtHeader *)acpi_map_table_ro(phys, hdr_tmp->length);
     if (!hdr) return;
     bool ok = checksum_ok(hdr, hdr->length);

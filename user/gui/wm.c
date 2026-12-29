@@ -1360,7 +1360,7 @@ static u32 battery_accent_color(void) {
         if (g_battery.pct < 40U) return g_th->warn;
         return g_th->ok;
     }
-    if (g_battery.has_battery) return g_th->text_muted;
+    if (g_battery.has_battery || !g_battery.ac_online) return g_th->text_muted;
     return g_th->accent;
 }
 
@@ -1527,7 +1527,7 @@ static void draw_menubar(void) {
     }
     u32 bcol = battery_accent_color();
     i32 bpct = (g_battery.has_battery && g_battery.pct_valid) ? (i32)g_battery.pct
-               : (g_battery.has_battery ? -1 : -2);
+               : ((g_battery.has_battery || !g_battery.ac_online) ? -1 : -2);
     draw_battery_glyph(bb.x + 6, bb.y + (bb.h - 11) / 2, 20, 11, 2, 5, bcol, bpct, g_battery.charging != 0);
     char btxt[12]; usize bp = 0;
     if (g_battery.has_battery && g_battery.pct_valid) {
@@ -1535,11 +1535,13 @@ static void draw_menubar(void) {
         g_append(btxt, &bp, sizeof(btxt), "%");
     } else if (g_battery.has_battery) {
         g_append(btxt, &bp, sizeof(btxt), "BAT?");
+    } else if (!g_battery.ac_online) {
+        g_append(btxt, &bp, sizeof(btxt), "PWR?");
     } else {
         g_append(btxt, &bp, sizeof(btxt), "AC");
     }
     gfx_draw_text(&g_font_ui12, bb.x + 31, (MENUBAR_H - g_font_ui12.line_height) / 2, btxt,
-                  (g_battery.has_battery && !g_battery.pct_valid) ? g_th->text_muted : g_th->text_secondary);
+                  ((g_battery.has_battery && !g_battery.pct_valid) || !g_battery.ac_online) ? g_th->text_muted : g_th->text_secondary);
 
     Rect tb = menubar_theme_btn_rect();
     if (g_theme_menu || pt_in_rect(g_cur_x, g_cur_y, tb)) gfx_fill_rrect(tb.x, tb.y, tb.w, tb.h, 6, g_th->surface_hover);
@@ -1876,14 +1878,14 @@ static void draw_menus(void) {
 
         u32 bcol = battery_accent_color();
         i32 bpct = (g_battery.has_battery && g_battery.pct_valid) ? (i32)g_battery.pct
-                   : (g_battery.has_battery ? -1 : -2);
+                   : ((g_battery.has_battery || !g_battery.ac_online) ? -1 : -2);
         draw_battery_glyph(hx + 12, hy + 44, 44, 22, 3, 10, bcol, bpct, g_battery.charging != 0);
 
         char hero[28]; usize hp = 0;
         if (g_battery.has_battery && g_battery.pct_valid) {
             hp += g_fmt_u64(hero + hp, sizeof(hero) - hp, g_battery.pct);
             g_append(hero, &hp, sizeof(hero), "%");
-        } else if (g_battery.has_battery) {
+        } else if (g_battery.has_battery || !g_battery.ac_online) {
             g_append(hero, &hp, sizeof(hero), "Unknown");
         } else {
             g_append(hero, &hp, sizeof(hero), "AC Power");

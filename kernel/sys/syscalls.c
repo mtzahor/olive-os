@@ -1455,15 +1455,28 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
             if (req.max_len == 0) return 0;
             u32 want = req.max_len;
             if (want > OLIVE_ACPI_MAX_TABLE_READ) want = OLIVE_ACPI_MAX_TABLE_READ;
-            u8 *tmp = (u8 *)kmalloc(want);
+            u32 chunk_cap = want < 4096U ? want : 4096U;
+            u8 *tmp = (u8 *)kmalloc(chunk_cap);
             if (!tmp) return OLIVE_ERR_NOMEM;
-            i64 got = acpi_read_table_bytes((u32)a2, req.offset, tmp, want);
-            if (got > 0 && !copy_to_user(proc, req.buf_ptr, tmp, (usize)got)) {
-                kfree(tmp);
-                return OLIVE_ERR_FAULT;
+            u32 total = 0;
+            while (total < want) {
+                u32 ask = want - total;
+                if (ask > chunk_cap) ask = chunk_cap;
+                i64 got = acpi_read_table_bytes((u32)a2, req.offset + total, tmp, ask);
+                if (got < 0) {
+                    kfree(tmp);
+                    return got;
+                }
+                if (got == 0) break;
+                if (!copy_to_user(proc, req.buf_ptr + total, tmp, (usize)got)) {
+                    kfree(tmp);
+                    return OLIVE_ERR_FAULT;
+                }
+                total += (u32)got;
+                if ((u32)got < ask) break;
             }
             kfree(tmp);
-            return got;
+            return (i64)total;
         }
         case OLIVE_ACPI_OP_TELEMETRY: {
             OliveAcpiTelemetry tel;

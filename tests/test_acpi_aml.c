@@ -330,11 +330,217 @@ static void test_split_pair_and_rsoc(void) {
     check(b.pct_valid == 1 && b.pct == 42, "direct RSOC == 42%");
 }
 
+static void test_false_field_op_in_buffer(void) {
+    AmlBuf aml;
+    memset(&aml, 0, sizeof(aml));
+
+    /* Fake 0x5B 0x81 <huge 2-byte PkgLength=0x0100> with unregistered region name */
+    ab_u8(&aml, 0x5B);
+    ab_u8(&aml, 0x81);
+    ab_u8(&aml, 0x40);
+    ab_u8(&aml, 0x10); /* pkg_len = 256 bytes, must NOT jump over BAT0/AC0/LID0! */
+    ab_seg(&aml, "NOPE");
+
+    AmlBuf bat, ac, lid;
+    memset(&bat, 0, sizeof(bat));
+    memset(&ac, 0, sizeof(ac));
+    memset(&lid, 0, sizeof(lid));
+    ab_name_hid_eisa(&bat, 0x0A0CD041U);
+    ab_name_hid_eisa(&ac, 0x00000000U);
+    ac.len = 0;
+    ab_u8(&ac, 0x08); ab_seg(&ac, "_HID"); ab_u8(&ac, 0x0D); ab_bytes(&ac, "ACPI0003", 9);
+    ab_name_hid_eisa(&lid, 0x0D0CD041U);
+
+    ab_device(&aml, "BAT0", bat.buf, bat.len);
+    ab_device(&aml, "AC0_", ac.buf, ac.len);
+    ab_device(&aml, "LID0", lid.buf, lid.len);
+
+    UAcpiState st;
+    memset(&st, 0, sizeof(st));
+    st.info.valid = 1;
+    st.info.ec_present = 1;
+    uacpi_aml_parse(aml.buf, aml.len, &st.aml);
+
+    check(st.aml.has_battery == 1, "false 0x5B 0x81 does not skip BAT0");
+    check(st.aml.has_ac == 1, "false 0x5B 0x81 does not skip AC0");
+    check(st.aml.has_lid == 1, "false 0x5B 0x81 does not skip LID0");
+}
+
+static void test_many_ec_fields(void) {
+    AmlBuf aml, fl;
+    memset(&aml, 0, sizeof(aml));
+    memset(&fl, 0, sizeof(fl));
+    memset(g_ec, 0, sizeof(g_ec));
+
+    AmlBuf bat;
+    memset(&bat, 0, sizeof(bat));
+    ab_name_hid_eisa(&bat, 0x0A0CD041U);
+    ab_device(&aml, "BAT0", bat.buf, bat.len);
+
+    ab_opreg_ec(&aml, "EC0_", 0x00, 0xFF);
+    /* Emit 160 dummy 1-bit fields (20 bytes) before battery fields */
+    for (int i = 0; i < 160; i++) {
+        char nm[5] = {
+            'F',
+            (char)('A' + (i / 26)),
+            (char)('A' + (i % 26)),
+            (char)('0' + (i % 10)),
+            0,
+        };
+        ab_fname(&fl, nm, 1);
+    }
+    /* Byte offset is 20 (0x14): ACST:8 (0x14), B0RC:16 (0x15..0x16), B0FC:16 (0x17..0x18) */
+    ab_fname(&fl, "ACST", 8);
+    ab_fname(&fl, "B0RC", 16);
+    ab_fname(&fl, "B0FC", 16);
+    ab_field_begin(&aml, "EC0_", fl.buf, fl.len);
+
+    g_ec[0x14] = 0x00; /* AC offline */
+    g_ec[0x15] = (u8)(2000 & 0xFF); g_ec[0x16] = (u8)(2000 >> 8);
+    g_ec[0x17] = (u8)(4000 & 0xFF); g_ec[0x18] = (u8)(4000 >> 8);
+
+    UAcpiState st;
+    memset(&st, 0, sizeof(st));
+    st.info.valid = 1;
+    st.info.ec_present = 1;
+    uacpi_aml_parse(aml.buf, aml.len, &st.aml);
+    uacpi_resolve_bat_map(&st.aml);
+
+    UAcpiBattery b;
+    uacpi_read_battery(1, &st, &b);
+    check(st.aml.ec_field_count >= 163, "160+ EC fields parsed without truncation");
+    check(b.pct_valid == 1 && b.pct == 50, "field #161+ battery read: 2000/4000 == 50%");
+    check(b.ac_online == 0, "field #160 ACST offline");
+}
+
+static void test_out_of_order_local_deref_and_psr(void) {
+    AmlBuf aml, fl, mb;
+    memset(&aml, 0, sizeof(aml));
+    memset(&fl, 0, sizeof(fl));
+    memset(&mb, 0, sizeof(mb));
+    memset(g_ec, 0, sizeof(g_ec));
+
+    /* Place _BST, _BIF, and _PSR BEFORE OperationRegion/Field (2-pass scan!) */
+    /* _BST: Store(ZRC0, Local0); Store(Local0, DerefOf(Index(PBST, 2))) */
+    ab_u8(&mb, 0x00);
+    ab_u8(&mb, 0x70); ab_seg(&mb, "ZRC0"); ab_u8(&mb, 0x60); /* Local0 */
+    ab_u8(&mb, 0x70); ab_u8(&mb, 0x60); ab_u8(&mb, 0x83); ab_u8(&mb, 0x88); ab_seg(&mb, "PBST"); ab_u8(&mb, 0x0A); ab_u8(&mb, 0x02);
+    ab_u8(&aml, 0x14); ab_pkg_len(&aml, 4 + mb.len); ab_seg(&aml, "_BST"); ab_bytes(&aml, mb.buf, mb.len);
+
+    memset(&mb, 0, sizeof(mb));
+    ab_u8(&mb, 0x00);
+    ab_u8(&mb, 0x70); ab_seg(&mb, "ZFC0"); ab_u8(&mb, 0x88); ab_seg(&mb, "PBIF"); ab_u8(&mb, 0x0A); ab_u8(&mb, 0x02);
+    ab_u8(&aml, 0x14); ab_pkg_len(&aml, 4 + mb.len); ab_seg(&aml, "_BIF"); ab_bytes(&aml, mb.buf, mb.len);
+
+    /* _PSR checks ECOK guard first, then returns ZAC0 */
+    memset(&mb, 0, sizeof(mb));
+    ab_u8(&mb, 0x00);
+    ab_u8(&mb, 0xA0); ab_u8(&mb, 0x09); ab_seg(&mb, "ECOK"); ab_u8(&mb, 0xA4); ab_seg(&mb, "ZAC0");
+    ab_u8(&aml, 0x14); ab_pkg_len(&aml, 4 + mb.len); ab_seg(&aml, "_PSR"); ab_bytes(&aml, mb.buf, mb.len);
+
+    /* Now declare BAT0 + OperationRegion + Field AFTER the methods */
+    AmlBuf bat;
+    memset(&bat, 0, sizeof(bat));
+    ab_name_hid_eisa(&bat, 0x0A0CD041U);
+    ab_device(&aml, "BAT0", bat.buf, bat.len);
+
+    ab_opreg_ec(&aml, "ERAM", 0x00, 0xFF);
+    ab_fskip(&fl, 0x30 * 8);
+    ab_fname(&fl, "ECOK", 1);
+    ab_fname(&fl, "ZAC0", 1);
+    ab_fskip(&fl, 6);
+    ab_fname(&fl, "ZRC0", 16);
+    ab_fname(&fl, "ZFC0", 16);
+    ab_field_begin(&aml, "ERAM", fl.buf, fl.len);
+
+    g_ec[0x30] = 0x01; /* ECOK=1, ZAC0=0 (unplugged!) */
+    g_ec[0x31] = (u8)(4000 & 0xFF); g_ec[0x32] = (u8)(4000 >> 8);
+    g_ec[0x33] = (u8)(4000 & 0xFF); g_ec[0x34] = (u8)(4000 >> 8);
+
+    UAcpiState st;
+    memset(&st, 0, sizeof(st));
+    st.info.valid = 1;
+    st.info.ec_present = 1;
+    st.info.preferred_pm_profile = 2; /* Mobile */
+    uacpi_aml_parse(aml.buf, aml.len, &st.aml);
+    uacpi_resolve_bat_map(&st.aml);
+
+    UAcpiBattery b;
+    uacpi_read_battery(1, &st, &b);
+    check(b.pct_valid == 1 && b.pct == 100, "2-pass Local0+DerefOf: 4000/4000 == 100%");
+    check(b.ac_online == 0, "unplugged at 100% with _PSR skipping ECOK reports ac_online==0");
+    check(strcmp(b.status_text, "On Battery") == 0, "unplugged at 100% reports 'On Battery'");
+}
+
+static void test_method_hid_and_cid_pkg(void) {
+    AmlBuf aml, bat, ac;
+    memset(&aml, 0, sizeof(aml));
+    memset(&bat, 0, sizeof(bat));
+    memset(&ac, 0, sizeof(ac));
+
+    /* Method (_HID, 0) { Return (EisaId("PNP0C0A")) } */
+    ab_u8(&bat, 0x14);
+    ab_pkg_len(&bat, 4 + 1 + 1 + 5);
+    ab_seg(&bat, "_HID");
+    ab_u8(&bat, 0x00);
+    ab_u8(&bat, 0xA4); /* ReturnOp */
+    ab_u8(&bat, 0x0C); /* DWordPrefix */
+    ab_u8(&bat, 0x41); ab_u8(&bat, 0xD0); ab_u8(&bat, 0x0C); ab_u8(&bat, 0x0A);
+    ab_device(&aml, "BAT1", bat.buf, bat.len);
+
+    /* Name (_CID, Package(1) { "ACPI0003" }) */
+    ab_u8(&ac, 0x08);
+    ab_seg(&ac, "_CID");
+    ab_u8(&ac, 0x12);
+    ab_pkg_len(&ac, 1 + 10);
+    ab_u8(&ac, 1); /* num_elem */
+    ab_u8(&ac, 0x0D);
+    ab_bytes(&ac, "ACPI0003", 9);
+    ab_device(&aml, "ADP1", ac.buf, ac.len);
+
+    UAcpiState st;
+    memset(&st, 0, sizeof(st));
+    st.info.valid = 1;
+    uacpi_aml_parse(aml.buf, aml.len, &st.aml);
+
+    check(st.aml.has_battery == 1, "Method(_HID) returning EisaId PNP0C0A detected");
+    check(st.aml.has_ac == 1, "Name(_CID, Package{'ACPI0003'}) detected");
+}
+
+static void test_mobile_unknown_vs_desktop_ac(void) {
+    UAcpiState st;
+    UAcpiBattery b;
+
+    /* Mobile profile without PNP0C0A and unmapped EC must NOT claim AC Power */
+    memset(&st, 0, sizeof(st));
+    st.info.valid = 1;
+    st.info.ec_present = 1;
+    st.info.preferred_pm_profile = 2; /* Mobile */
+    memset(g_ec, 0, sizeof(g_ec));
+    uacpi_read_battery(1, &st, &b);
+    check(b.ac_online == 0, "Mobile unmapped EC: ac_online==0 (never lies AC Power)");
+    check(strcmp(b.status_text, "Power Unknown") == 0, "Mobile unmapped EC: status=='Power Unknown'");
+
+    /* Desktop/QEMU profile without PNP0C0A still reports AC Power */
+    memset(&st, 0, sizeof(st));
+    st.info.valid = 1;
+    st.info.ec_present = 0;
+    st.info.preferred_pm_profile = 0;
+    uacpi_read_battery(1, &st, &b);
+    check(b.ac_online == 1, "Desktop/QEMU: ac_online==1");
+    check(strcmp(b.status_text, "AC Power") == 0, "Desktop/QEMU: status=='AC Power'");
+}
+
 int main(void) {
     test_many_devs_and_scope();
     test_named_ec_fields_cap();
     test_method_dataflow_unknown_names();
     test_split_pair_and_rsoc();
+    test_false_field_op_in_buffer();
+    test_many_ec_fields();
+    test_out_of_order_local_deref_and_psr();
+    test_method_hid_and_cid_pkg();
+    test_mobile_unknown_vs_desktop_ac();
     printf("[ACPI-TEST] %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
