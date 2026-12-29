@@ -506,7 +506,30 @@ static bool parse_u32_hex_or_dec(const char *s, u32 *out) {
 
 static void term_batdebug_emit(void *ctx, const char *line) {
     (void)ctx;
-    term_println_c(line, 0);
+    if (!line) return;
+    /* Bypass g_hook_out (8 KiB PshBuf) so full batdebug reaches Terminal & LOG.TXT */
+    char cur[TERM_MAX_COLS];
+    usize p = 0;
+    for (usize i = 0; line[i]; i++) {
+        if (line[i] == '\n' || p + 1 >= TERM_MAX_COLS) {
+            cur[p] = 0;
+            push_line(cur, 0);
+            p = 0;
+            if (line[i] != '\n') cur[p++] = line[i];
+        } else if (line[i] != '\r') {
+            cur[p++] = line[i];
+        }
+    }
+    if (p > 0) {
+        cur[p] = 0;
+        push_line(cur, 0);
+    }
+    g_scroll = 0;
+    if (g_mirror_serial) {
+        usize sl = u_strlen(line);
+        serial_write_chunked(line, sl);
+        if (sl == 0 || line[sl - 1] != '\n') sys_debug_write(APP_CAP_CONSOLE, "\n", 1);
+    }
 }
 
 static void cmd_acpi(const char *arg) {

@@ -586,10 +586,20 @@ static void test_batdebug_aml(void) {
     /* OEM space OEMR @ 0 len 0x10 */
     ab_u8(&ec, 0x5B); ab_u8(&ec, 0x80); ab_seg(&ec, "OEMR"); ab_u8(&ec, 0xFF);
     ab_u8(&ec, 0x00); ab_u8(&ec, 0x0A); ab_u8(&ec, 0x10);
+    /* PCI_Config PCIR @ 0 len 0x100 (MUST be counted in histogram, NOT emitted!) */
+    ab_u8(&ec, 0x5B); ab_u8(&ec, 0x80); ab_seg(&ec, "PCIR"); ab_u8(&ec, 0x02);
+    ab_u8(&ec, 0x00); ab_u8(&ec, 0x0B); ab_u8(&ec, 0x00); ab_u8(&ec, 0x01);
     /* Field(ERAM) with B0RC */
     ab_fname(&items, "B0RC", 16);
     ab_fname(&items, "B0ST", 8);
     ab_field_begin(&ec, "ERAM", items.buf, items.len);
+    /* Field(PCIR) with DVID (MUST NOT be emitted!) */
+    {
+        AmlBuf pitems;
+        memset(&pitems, 0, sizeof(pitems));
+        ab_fname(&pitems, "DVID", 16);
+        ab_field_begin(&ec, "PCIR", pitems.buf, pitems.len);
+    }
     /* IndexField(IDX0, DAT0) with IXBT */
     ab_u8(&ec, 0x5B); ab_u8(&ec, 0x86);
     ab_pkg_len(&ec, 4 + 4 + 1 + 5);
@@ -614,8 +624,11 @@ static void test_batdebug_aml(void) {
 
     check(strstr(cap.buf, "SysMem=1") != NULL, "batdebug histogram reports SysMem=1");
     check(strstr(cap.buf, "SysIO=1") != NULL, "batdebug histogram reports SysIO=1");
+    check(strstr(cap.buf, "PCI=1") != NULL, "batdebug histogram reports PCI=1");
     check(strstr(cap.buf, "GSB=1") != NULL, "batdebug histogram reports GSB=1");
     check(strstr(cap.buf, "OEM=1") != NULL, "batdebug histogram reports OEM=1");
+    check(strstr(cap.buf, "OpReg PCIR") == NULL && strstr(cap.buf, "Field PCIR") == NULL,
+          "batdebug suppresses PCI_Config OpReg/Field spam");
     check(strstr(cap.buf, "OpReg ERAM") != NULL && strstr(cap.buf, "off=0xfe000000 len=0x0100") != NULL,
           "batdebug emits interesting SysMem ERAM with full 32-bit offset/len");
     check(strstr(cap.buf, "OpReg ECIO") != NULL, "batdebug emits SysIO ECIO");
