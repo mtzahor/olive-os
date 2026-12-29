@@ -112,6 +112,8 @@ typedef struct {
     char diag_reg[32];
 } UAcpiBattery;
 
+typedef void (*UAcpiEmitFn)(void *ctx, const char *line);
+
 void        uacpi_decode_eisa_id(u32 eisa, char out[8]);
 void        uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out);
 void        uacpi_aml_scan_methods(const u8 *aml, usize len, UAcpiAmlSummary *out);
@@ -119,6 +121,9 @@ void        uacpi_resolve_bat_map(UAcpiAmlSummary *aml);
 bool        uacpi_query(u32 sysinfo_cap, UAcpiState *out);
 bool        uacpi_poll_power_button(u32 sysinfo_cap, OliveAcpiTelemetry *out_tel);
 void        uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out);
+void        uacpi_batdebug_aml(const u8 *aml, usize len, u32 table_idx,
+                               const char *table_label, UAcpiEmitFn emit, void *ctx);
+void        uacpi_batdebug(u32 sysinfo_cap, const UAcpiState *st, UAcpiEmitFn emit, void *ctx);
 const char *uacpi_profile_name(u8 profile);
 const char *uacpi_dev_kind_name(u32 kind);
 

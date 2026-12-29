@@ -531,6 +531,107 @@ static void test_mobile_unknown_vs_desktop_ac(void) {
     check(strcmp(b.status_text, "AC Power") == 0, "Desktop/QEMU: status=='AC Power'");
 }
 
+typedef struct {
+    char buf[16384];
+    size_t len;
+} BdCap;
+
+static void bd_capture(void *ctx, const char *line) {
+    BdCap *c = (BdCap *)ctx;
+    size_t n = strlen(line);
+    if (c->len + n + 2 <= sizeof(c->buf)) {
+        memcpy(c->buf + c->len, line, n);
+        c->len += n;
+        c->buf[c->len++] = '\n';
+        c->buf[c->len] = 0;
+    }
+}
+
+static void test_stray_5b_before_opreg(void) {
+    AmlBuf aml, ec;
+    memset(&aml, 0, sizeof(aml));
+    memset(&ec, 0, sizeof(ec));
+    /* Stray 0x5B byte right before OperationRegion(ERAM, EmbeddedControl, 0, 0xFF) */
+    ab_u8(&ec, 0x5B);
+    ab_opreg_ec(&ec, "ERAM", 0, 0xFF);
+    ab_device(&aml, "EC0_", ec.buf, ec.len);
+
+    UAcpiState st;
+    memset(&st, 0, sizeof(st));
+    st.info.valid = 1;
+    uacpi_aml_parse(aml.buf, aml.len, &st.aml);
+    check(st.aml.ec_region_count == 1, "stray 0x5B before 0x5B 0x80 does not skip OperationRegion");
+}
+
+static void test_batdebug_aml(void) {
+    AmlBuf aml, ec, bat, items, mbody;
+    memset(&aml, 0, sizeof(aml));
+    memset(&ec, 0, sizeof(ec));
+    memset(&bat, 0, sizeof(bat));
+    memset(&items, 0, sizeof(items));
+    memset(&mbody, 0, sizeof(mbody));
+
+    /* EC0 with PNP0C09 + SysMem/SysIO/GSB/OEM OperationRegions + Field + IndexField */
+    ab_name_hid_eisa(&ec, 0x090CD041U);
+    /* SystemMemory ERAM @ 0xFE000000 len 0x100 */
+    ab_u8(&ec, 0x5B); ab_u8(&ec, 0x80); ab_seg(&ec, "ERAM"); ab_u8(&ec, 0x00);
+    ab_u8(&ec, 0x0C); ab_u8(&ec, 0x00); ab_u8(&ec, 0x00); ab_u8(&ec, 0x00); ab_u8(&ec, 0xFE);
+    ab_u8(&ec, 0x0B); ab_u8(&ec, 0x00); ab_u8(&ec, 0x01);
+    /* SystemIO ECIO @ 0x62 len 8 */
+    ab_u8(&ec, 0x5B); ab_u8(&ec, 0x80); ab_seg(&ec, "ECIO"); ab_u8(&ec, 0x01);
+    ab_u8(&ec, 0x0A); ab_u8(&ec, 0x62); ab_u8(&ec, 0x0A); ab_u8(&ec, 0x08);
+    /* GenericSerialBus I2CR @ 0 len 0x40 */
+    ab_u8(&ec, 0x5B); ab_u8(&ec, 0x80); ab_seg(&ec, "I2CR"); ab_u8(&ec, 0x09);
+    ab_u8(&ec, 0x00); ab_u8(&ec, 0x0A); ab_u8(&ec, 0x40);
+    /* OEM space OEMR @ 0 len 0x10 */
+    ab_u8(&ec, 0x5B); ab_u8(&ec, 0x80); ab_seg(&ec, "OEMR"); ab_u8(&ec, 0xFF);
+    ab_u8(&ec, 0x00); ab_u8(&ec, 0x0A); ab_u8(&ec, 0x10);
+    /* Field(ERAM) with B0RC */
+    ab_fname(&items, "B0RC", 16);
+    ab_fname(&items, "B0ST", 8);
+    ab_field_begin(&ec, "ERAM", items.buf, items.len);
+    /* IndexField(IDX0, DAT0) with IXBT */
+    ab_u8(&ec, 0x5B); ab_u8(&ec, 0x86);
+    ab_pkg_len(&ec, 4 + 4 + 1 + 5);
+    ab_seg(&ec, "IDX0"); ab_seg(&ec, "DAT0"); ab_u8(&ec, 0x01);
+    ab_fname(&ec, "IXBT", 8);
+    ab_device(&aml, "EC0_", ec.buf, ec.len);
+
+    /* BAT0 with PNP0C0A + Method(_BST) referencing B0RC/B0ST */
+    ab_name_hid_eisa(&bat, 0x0A0CD041U);
+    ab_u8(&mbody, 0x70); ab_seg(&mbody, "B0RC"); ab_u8(&mbody, 0x60);
+    ab_u8(&mbody, 0x70); ab_seg(&mbody, "B0ST"); ab_u8(&mbody, 0x61);
+    ab_u8(&mbody, 0xA4); ab_u8(&mbody, 0x60);
+    ab_u8(&bat, 0x14);
+    ab_pkg_len(&bat, 4 + 1 + mbody.len);
+    ab_seg(&bat, "_BST"); ab_u8(&bat, 0x00);
+    ab_bytes(&bat, mbody.buf, mbody.len);
+    ab_device(&aml, "BAT0", bat.buf, bat.len);
+
+    static BdCap cap;
+    memset(&cap, 0, sizeof(cap));
+    uacpi_batdebug_aml(aml.buf, aml.len, 0, "DSDT", bd_capture, &cap);
+
+    check(strstr(cap.buf, "SysMem=1") != NULL, "batdebug histogram reports SysMem=1");
+    check(strstr(cap.buf, "SysIO=1") != NULL, "batdebug histogram reports SysIO=1");
+    check(strstr(cap.buf, "GSB=1") != NULL, "batdebug histogram reports GSB=1");
+    check(strstr(cap.buf, "OEM=1") != NULL, "batdebug histogram reports OEM=1");
+    check(strstr(cap.buf, "OpReg ERAM") != NULL && strstr(cap.buf, "off=0xfe000000 len=0x0100") != NULL,
+          "batdebug emits interesting SysMem ERAM with full 32-bit offset/len");
+    check(strstr(cap.buf, "OpReg ECIO") != NULL, "batdebug emits SysIO ECIO");
+    check(strstr(cap.buf, "OpReg I2CR") != NULL, "batdebug emits GSB I2CR");
+    check(strstr(cap.buf, "OpReg OEMR") != NULL, "batdebug emits OEM OEMR");
+    check(strstr(cap.buf, "IndexField idx=IDX0 data=DAT0") != NULL, "batdebug emits IndexField");
+    check(strstr(cap.buf, "IXBT@0x00.0:8") != NULL, "batdebug emits IndexField member");
+    check(strstr(cap.buf, "Field ERAM") != NULL && strstr(cap.buf, "B0RC@0x00.0:16") != NULL,
+          "batdebug emits Field ERAM members");
+    check(strstr(cap.buf, "Dev EC0 HID=PNP0C09") != NULL, "batdebug emits EC0 device");
+    check(strstr(cap.buf, "Dev BAT0 HID=PNP0C0A") != NULL, "batdebug emits BAT0 device");
+    check(strstr(cap.buf, "Method _BST") != NULL, "batdebug emits _BST method");
+    check(strstr(cap.buf, "refs: B0RC B0ST") != NULL, "batdebug emits _BST refs");
+    check(strstr(cap.buf, "hex: 70 42 30 52 43") != NULL, "batdebug emits _BST bytecode hex");
+}
+
 int main(void) {
     test_many_devs_and_scope();
     test_named_ec_fields_cap();
@@ -541,6 +642,8 @@ int main(void) {
     test_out_of_order_local_deref_and_psr();
     test_method_hid_and_cid_pkg();
     test_mobile_unknown_vs_desktop_ac();
+    test_stray_5b_before_opreg();
+    test_batdebug_aml();
     printf("[ACPI-TEST] %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

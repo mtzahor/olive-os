@@ -522,6 +522,12 @@ static void sh_power(void *ctx, u32 act) {
     else sys_poweroff(INIT_CAP_SYSINFO);
 }
 
+static void shell_batdebug_emit(void *ctx, const char *line) {
+    (void)ctx;
+    sout(line);
+    sout("\n");
+}
+
 static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **argv,
                              const PshBuf *in, PshBuf *out, PshBuf *err) {
     (void)ctx; (void)raw_cmd; (void)in;
@@ -539,8 +545,23 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
     } else if (u_strcmp(c, "acpi") == 0) {
         static UAcpiState s_ac;
         if (uacpi_query(INIT_CAP_SYSINFO, &s_ac)) {
-            uacpi_fmt_summary(&s_ac, g_diag, sizeof(g_diag) - 1);
-            sout(g_diag);
+            if (argc >= 2 && u_strcmp(argv[1], "batdebug") == 0) {
+                uacpi_batdebug(INIT_CAP_SYSINFO, &s_ac, shell_batdebug_emit, NULL);
+            } else if (argc >= 2 && u_strcmp(argv[1], "battery") == 0) {
+                UAcpiBattery bat;
+                uacpi_read_battery(INIT_CAP_SYSINFO, &s_ac, &bat);
+                uacpi_fmt_battery(&s_ac, &bat, g_diag, sizeof(g_diag) - 1);
+                sout(g_diag);
+            } else if (argc >= 2 && u_strcmp(argv[1], "tables") == 0) {
+                uacpi_fmt_tables(&s_ac.info, g_diag, sizeof(g_diag) - 1);
+                sout(g_diag);
+            } else if (argc >= 2 && u_strcmp(argv[1], "devices") == 0) {
+                uacpi_fmt_devices(&s_ac.aml, g_diag, sizeof(g_diag) - 1);
+                sout(g_diag);
+            } else {
+                uacpi_fmt_summary(&s_ac, g_diag, sizeof(g_diag) - 1);
+                sout(g_diag);
+            }
         } else {
             sout("  ACPI unavailable\n");
         }

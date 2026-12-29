@@ -504,6 +504,11 @@ static bool parse_u32_hex_or_dec(const char *s, u32 *out) {
     return true;
 }
 
+static void term_batdebug_emit(void *ctx, const char *line) {
+    (void)ctx;
+    term_println_c(line, 0);
+}
+
 static void cmd_acpi(const char *arg) {
     if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
     const char *sub = skip_ws(arg);
@@ -543,6 +548,8 @@ static void cmd_acpi(const char *arg) {
         uacpi_read_battery(APP_CAP_SYSINFO, &s_acpi, &bat);
         uacpi_fmt_battery(&s_acpi, &bat, s_out, sizeof(s_out));
         term_println_c(s_out, 0);
+    } else if (u_strcmp(sub, "batdebug") == 0) {
+        uacpi_batdebug(APP_CAP_SYSINFO, &s_acpi, term_batdebug_emit, NULL);
     } else if (starts_with(sub, "ec")) {
         const char *rest = skip_ws(sub + 2);
         if (!*rest) {
@@ -606,7 +613,7 @@ static void cmd_acpi(const char *arg) {
         uacpi_fmt_hex_dump(raw, (usize)got, 0, s_out, sizeof(s_out));
         term_println_c(s_out, 0);
     } else {
-        term_println_c("  usage: acpi [info|tables|devices|thermal|battery|ec [reg]|dump <SIG>|poweroff|reboot]", 4);
+        term_println_c("  usage: acpi [info|tables|devices|thermal|battery|batdebug|ec [reg]|dump <SIG>|poweroff|reboot]", 4);
     }
 }
 

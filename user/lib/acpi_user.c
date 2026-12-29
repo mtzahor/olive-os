@@ -780,7 +780,7 @@ void uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out) {
                         continue;
                     }
                 }
-                i += 2;
+                i++;
                 continue;
             }
             /* DeviceOp (0x82), ProcessorOp (0x83), PowerResOp (0x84), ThermalZoneOp (0x85) */
@@ -813,7 +813,7 @@ void uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out) {
                     }
                 }
             }
-            i += 2;
+            i++;
             continue;
         }
 
@@ -1612,4 +1612,928 @@ usize uacpi_fmt_hex_dump(const u8 *data, usize len, u32 base_off, char *buf, usi
     }
     (void)ua_strlen;
     return p;
+}
+
+/* ==================== ACPI Battery & EC Diagnostic (batdebug) ==================== */
+
+#define BD_SCOPE_MAX       24
+#define BD_MAX_INT_REGS    48
+#define BD_MAX_DEVS_EMIT   40
+#define BD_MAX_METH_EMIT   24
+#define BD_MAX_FAIL_EMIT   8
+#define BD_MAX_METH_HEX    160
+
+typedef struct {
+    usize end_off;
+    char  name[16];
+    u8    is_dev;
+} BdScope;
+
+static char g_bd_int_regs[BD_MAX_INT_REGS][5];
+static u32  g_bd_int_reg_cnt = 0;
+static char g_bd_line[256];
+static char g_bd_refs[24][5];
+
+static char bd_upper(char c) {
+    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+}
+
+static bool bd_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    for (usize i = 0; hay[i]; i++) {
+        usize j = 0;
+        while (needle[j] && hay[i + j] && bd_upper(hay[i + j]) == bd_upper(needle[j])) j++;
+        if (!needle[j]) return true;
+    }
+    return false;
+}
+
+static bool bd_starts_ci(const char *s, const char *pfx) {
+    while (*pfx) {
+        if (bd_upper(*s++) != bd_upper(*pfx++)) return false;
+    }
+    return true;
+}
+
+static const char *bd_rspace_name(u8 sp) {
+    switch (sp) {
+    case 0x00: return "SysMem";
+    case 0x01: return "SysIO";
+    case 0x02: return "PCI";
+    case 0x03: return "EC";
+    case 0x04: return "SMBus";
+    case 0x05: return "CMOS";
+    case 0x06: return "PciBar";
+    case 0x07: return "IPMI";
+    case 0x08: return "GPIO";
+    case 0x09: return "GSB";
+    case 0x0A: return "PCC";
+    default:   return (sp >= 0x80U) ? "OEM" : "Unk";
+    }
+}
+
+static bool bd_is_interesting_name(const char *s) {
+    static const char *const k_kw[] = {
+        "EC", "ERAM", "RAM", "BAT", "ADP", "AC0", "AC_", "PWR", "CHG",
+        "SMB", "I2C", "GSB", "ASUS", "ATKD", "LID", "ESPI", "LPCB",
+        "SIO", "WM", "NVS"
+    };
+    for (usize i = 0; i < sizeof(k_kw) / sizeof(k_kw[0]); i++) {
+        if (bd_contains_ci(s, k_kw[i])) return true;
+    }
+    return false;
+}
+
+static bool bd_is_interesting_dev(const char *name, const char *hid, const char *cid) {
+    const char *ids[2] = { hid, cid };
+    for (int k = 0; k < 2; k++) {
+        const char *id = ids[k];
+        if (!id || !id[0]) continue;
+        if (ua_eq(id, "PNP0C09") || ua_eq(id, "PNP0C0A") || ua_eq(id, "ACPI0003") ||
+            ua_eq(id, "PNP0C0D") || ua_eq(id, "ACPI0001") || ua_eq(id, "ACPI0002") ||
+            bd_starts_ci(id, "INTC") || bd_starts_ci(id, "INT3") || bd_starts_ci(id, "8086")) {
+            return true;
+        }
+    }
+    static const char *const k_dkw[] = {
+        "EC", "BAT", "ADP", "AC0", "CHG", "LID", "SMB", "I2C", "LPCB", "ESPI", "ATKD"
+    };
+    for (usize i = 0; i < sizeof(k_dkw) / sizeof(k_dkw[0]); i++) {
+        if (bd_contains_ci(name, k_dkw[i])) return true;
+    }
+    return false;
+}
+
+static bool bd_is_interesting_method(const char seg[5], const char *scope_path) {
+    if (ua_eq4(seg, "_DSM") || ua_eq4(seg, "_OSC")) return false;
+    bool in_pwr = bd_contains_ci(scope_path, "BAT") || bd_contains_ci(scope_path, "EC0") ||
+                  bd_contains_ci(scope_path, "EC_") || bd_contains_ci(scope_path, "ADP") ||
+                  bd_contains_ci(scope_path, "AC0") || bd_contains_ci(scope_path, "CHG");
+    if (ua_eq4(seg, "_STA") || ua_eq4(seg, "_CRS") || ua_eq4(seg, "_REG")) {
+        return in_pwr;
+    }
+    static const char *const k_ms[] = {
+        "_BST", "_BIF", "_BIX", "_BTP", "_PSR",
+        "FBST", "FBIF", "FBIX", "UPBS", "UPBI", "GBST", "GBIF",
+        "RBYT", "WBYT", "RECB", "RE1B", "ECRD", "ECWR", "RAMR", "RAMW",
+        "BSTA", "BTST", "ACST", "BIF0", "BST0", "BIX0", "RBAT", "GBAT",
+        "SBRW", "ECBR", "MHPF", "RDEC", "WREC", "EC0R", "SMBR", "SMBW"
+    };
+    for (usize i = 0; i < sizeof(k_ms) / sizeof(k_ms[0]); i++) {
+        if (ua_eq4(seg, k_ms[i])) return true;
+    }
+    return in_pwr;
+}
+
+static void bd_scope_fmt(const BdScope *stk, int sp, char *out, usize cap) {
+    if (!cap) return;
+    usize p = 0;
+    out[0] = 0;
+    for (int i = 0; i < sp; i++) {
+        if (!stk[i].name[0]) continue;
+        if (p > 0) ua_append_ch(out, &p, cap, '.');
+        ua_append(out, &p, cap, stk[i].name);
+    }
+    if (p == 0) ua_strcpy(out, "\\", cap);
+}
+
+static bool bd_has_int_reg(const char seg[5]) {
+    for (u32 i = 0; i < g_bd_int_reg_cnt; i++) {
+        if (ua_eq4(g_bd_int_regs[i], seg)) return true;
+    }
+    return false;
+}
+
+static void bd_add_int_reg(const char seg[5]) {
+    if (g_bd_int_reg_cnt >= BD_MAX_INT_REGS || bd_has_int_reg(seg)) return;
+    ua_memcpy(g_bd_int_regs[g_bd_int_reg_cnt++], seg, 5);
+}
+
+static void bd_append_raw_hex(char *dst, usize *pos, usize cap, const u8 *p, usize avail, usize max_n) {
+    usize n = avail < max_n ? avail : max_n;
+    for (usize i = 0; i < n; i++) {
+        if (i > 0) ua_append_ch(dst, pos, cap, ' ');
+        ua_append_hex(dst, pos, cap, p[i], 2);
+    }
+}
+
+static void bd_emit_field_entries(const u8 *aml, usize p, usize f_end, u32 max_items,
+                                  UAcpiEmitFn emit, void *ctx) {
+    u32 bit_pos = 0;
+    u32 emitted = 0;
+    u32 on_line = 0;
+    u32 guard = 0;
+    usize lp = 0;
+    g_bd_line[0] = 0;
+    while (p < f_end && guard < 1024U && emitted < max_items) {
+        guard++;
+        u8 b = aml[p];
+        if (b == 0x00) { /* ReservedField */
+            p++;
+            usize skip = 0;
+            if (!read_pkg_length(aml, f_end, &p, &skip) || skip > 8192U) break;
+            bit_pos += (u32)skip;
+        } else if (b == 0x01) {
+            if (p + 3 > f_end) break;
+            p += 3;
+        } else if (b == 0x02) {
+            break;
+        } else if (b == 0x03) {
+            if (p + 4 > f_end) break;
+            p += 4;
+        } else if (is_name_lead_char(b)) {
+            char seg[5];
+            if (!read_name_seg(aml, f_end, &p, seg)) break;
+            usize blen = 0;
+            if (!read_pkg_length(aml, f_end, &p, &blen) || blen == 0 || blen > 4096U) break;
+            if (on_line == 0) {
+                lp = 0;
+                ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  ");
+            } else {
+                ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+            }
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), seg);
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), "@0x");
+            ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), bit_pos / 8U, 2);
+            ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), '.');
+            ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), bit_pos % 8U);
+            ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ':');
+            ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), blen);
+            emitted++;
+            on_line++;
+            if (on_line >= 6) {
+                emit(ctx, g_bd_line);
+                on_line = 0;
+            }
+            bit_pos += (u32)blen;
+        } else {
+            break;
+        }
+    }
+    if (on_line > 0) emit(ctx, g_bd_line);
+}
+
+static bool bd_read_hid_or_cid(const u8 *aml, usize end, usize *pos, char out[16]) {
+    usize p = *pos;
+    if (p < end && aml[p] == 0x12) { /* PackageOp */
+        p++;
+        usize pstart = p, plen = 0;
+        if (read_pkg_length(aml, end, &p, &plen) && plen <= end - pstart) {
+            usize pend = pstart + plen;
+            if (p < pend) {
+                u8 n = aml[p++];
+                if (n > 0 && decode_hid_value(aml, pend, &p, out)) {
+                    *pos = pend;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    return decode_hid_value(aml, end, pos, out);
+}
+
+static void bd_scan_dev_info(const u8 *aml, usize dstart, usize dend,
+                             char hid[16], char cid[16],
+                             u16 ios[4], u32 *io_cnt,
+                             u32 mems[4], u32 *mem_cnt) {
+    hid[0] = 0; cid[0] = 0;
+    *io_cnt = 0; *mem_cnt = 0;
+    for (usize i = dstart; i < dend; i++) {
+        /* Stop descending into child DeviceOp blocks */
+        if (aml[i] == 0x5B && i + 1 < dend && aml[i + 1] == 0x82) {
+            usize p = i + 2, ps = p, pl = 0;
+            if (read_pkg_length(aml, dend, &p, &pl) && pl <= dend - ps && ps + pl > i) {
+                i = ps + pl - 1;
+                continue;
+            }
+        }
+        if (aml[i] == 0x08 && i + 5 < dend) {
+            usize p = i + 1;
+            char nm[16], seg[5];
+            if (read_name_string(aml, dend, &p, nm, seg)) {
+                if (ua_eq4(seg, "_HID") && !hid[0]) {
+                    (void)bd_read_hid_or_cid(aml, dend, &p, hid);
+                } else if (ua_eq4(seg, "_CID") && !cid[0]) {
+                    (void)bd_read_hid_or_cid(aml, dend, &p, cid);
+                } else if (ua_eq4(seg, "_CRS") && p < dend && aml[p] == 0x11) {
+                    usize q = p + 1, qs = q, ql = 0;
+                    if (read_pkg_length(aml, dend, &q, &ql) && ql <= dend - qs) {
+                        usize qe = qs + ql;
+                        for (usize r = q; r < qe; r++) {
+                            if (aml[r] == 0x47 && r + 8 <= qe && *io_cnt < 4) {
+                                u16 lo = (u16)aml[r + 2] | ((u16)aml[r + 3] << 8);
+                                u16 hi = (u16)aml[r + 4] | ((u16)aml[r + 5] << 8);
+                                u8 ln = aml[r + 7];
+                                if (lo == hi && ln >= 1 && lo >= 0x10 && lo <= 0xFFF) {
+                                    ios[(*io_cnt)++] = lo;
+                                    r += 7;
+                                }
+                            } else if (aml[r] == 0x86 && r + 12 <= qe && *mem_cnt < 4) {
+                                u32 base = (u32)aml[r + 4] | ((u32)aml[r + 5] << 8) |
+                                           ((u32)aml[r + 6] << 16) | ((u32)aml[r + 7] << 24);
+                                if (base >= 0x10000U) {
+                                    mems[(*mem_cnt)++] = base;
+                                    r += 11;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (aml[i] == 0x14 && (!hid[0] || !cid[0])) {
+            usize p = i + 1, ps = p, pl = 0;
+            if (read_pkg_length(aml, dend, &p, &pl) && pl <= dend - ps) {
+                usize me = ps + pl;
+                char nm[16], seg[5];
+                if (read_name_string(aml, me, &p, nm, seg) && p < me) {
+                    p++;
+                    if (ua_eq4(seg, "_HID") && !hid[0]) {
+                        for (usize j = p; j < me; j++) {
+                            if (aml[j] == 0xA4) {
+                                usize q = j + 1;
+                                if (decode_hid_value(aml, me, &q, hid)) break;
+                            }
+                        }
+                    } else if (ua_eq4(seg, "_CID") && !cid[0]) {
+                        for (usize j = p; j < me; j++) {
+                            if (aml[j] == 0xA4) {
+                                usize q = j + 1;
+                                if (decode_hid_value(aml, me, &q, cid)) break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static bool bd_ref_seen(u32 cnt, const char seg[5]) {
+    for (u32 i = 0; i < cnt; i++) {
+        if (ua_eq4(g_bd_refs[i], seg)) return true;
+    }
+    return false;
+}
+
+static void bd_emit_method_refs(const u8 *aml, usize start, usize end, UAcpiEmitFn emit, void *ctx) {
+    u32 cnt = 0;
+    for (usize i = start; i + 4 <= end && cnt < 24; i++) {
+        u8 b = aml[i];
+        if (b == 0x0D) { /* Skip StringPrefix */
+            i++;
+            while (i < end && aml[i] != 0) i++;
+            continue;
+        }
+        if (b == 0x0A && i + 1 < end) { i += 1; continue; }
+        if (b == 0x0B && i + 2 < end) { i += 2; continue; }
+        if (b == 0x0C && i + 4 < end) { i += 4; continue; }
+        if (b == 0x0E && i + 8 < end) { i += 8; continue; }
+        if (is_name_lead_char(b) && is_name_char(aml[i + 1]) &&
+            is_name_char(aml[i + 2]) && is_name_char(aml[i + 3])) {
+            char seg[5];
+            ua_memcpy(seg, aml + i, 4);
+            seg[4] = 0;
+            if (!bd_ref_seen(cnt, seg)) {
+                ua_memcpy(g_bd_refs[cnt++], seg, 5);
+            }
+            i += 3;
+        }
+    }
+    if (cnt == 0) return;
+    usize lp = 0;
+    g_bd_line[0] = 0;
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  refs:");
+    for (u32 i = 0; i < cnt; i++) {
+        ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), g_bd_refs[i]);
+    }
+    emit(ctx, g_bd_line);
+}
+
+void uacpi_batdebug_aml(const u8 *aml, usize len, u32 table_idx,
+                        const char *table_label, UAcpiEmitFn emit, void *ctx) {
+    if (!aml || !emit || len == 0) return;
+    g_bd_int_reg_cnt = 0;
+
+    static BdScope stk[BD_SCOPE_MAX];
+    char scope_path[64];
+    int sp = 0;
+
+    u32 cnt_opreg = 0, cnt_field = 0, cnt_idxfield = 0, cnt_bankfield = 0;
+    u32 cnt_datareg = 0, cnt_dev = 0;
+    u32 hist[13]; /* 0..10=spaces, 11=OEM(>=0x80), 12=Other/Fail */
+    u32 parse_fail = 0, fail_emitted = 0, opreg_emitted = 0;
+    ua_memset(hist, 0, sizeof(hist));
+
+    /* ---- Pass A: Linear byte-by-byte OpRegion, IndexField, BankField, Field, DataRegion ---- */
+    for (usize i = 0; i < len; i++) {
+        while (sp > 0 && i >= stk[sp - 1].end_off) sp--;
+        u8 op = aml[i];
+
+        if (op == 0x10) { /* ScopeOp */
+            usize p = i + 1, ps = p, pl = 0;
+            if (read_pkg_length(aml, len, &p, &pl) && pl <= len - ps) {
+                usize se = ps + pl;
+                char nm[16], seg[5];
+                if (read_name_string(aml, se, &p, nm, seg) && sp < BD_SCOPE_MAX && se > p) {
+                    stk[sp].end_off = se;
+                    ua_strcpy(stk[sp].name, nm, sizeof(stk[sp].name));
+                    stk[sp].is_dev = 0;
+                    sp++;
+                }
+            }
+            continue;
+        }
+        if (op != 0x5B || i + 1 >= len) continue;
+        u8 sub = aml[i + 1];
+
+        if (sub == 0x82) { /* DeviceOp */
+            cnt_dev++;
+            usize p = i + 2, ps = p, pl = 0;
+            if (read_pkg_length(aml, len, &p, &pl) && pl <= len - ps) {
+                usize se = ps + pl;
+                char nm[16], seg[5];
+                if (read_name_string(aml, se, &p, nm, seg) && sp < BD_SCOPE_MAX && se > p) {
+                    stk[sp].end_off = se;
+                    ua_strcpy(stk[sp].name, nm, sizeof(stk[sp].name));
+                    stk[sp].is_dev = 1;
+                    sp++;
+                }
+            }
+            continue;
+        }
+
+        if (sub == 0x80) { /* OperationRegionOp */
+            cnt_opreg++;
+            bd_scope_fmt(stk, sp, scope_path, sizeof(scope_path));
+            usize p = i + 2;
+            char nm[16], seg[5];
+            if (!read_name_string(aml, len, &p, nm, seg) || p >= len) {
+                parse_fail++;
+                if (fail_emitted < BD_MAX_FAIL_EMIT) {
+                    usize lp = 0;
+                    g_bd_line[0] = 0;
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  t");
+                    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), table_idx);
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " OpReg-PARSEFAIL @0x");
+                    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), i, 5);
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " raw=");
+                    bd_append_raw_hex(g_bd_line, &lp, sizeof(g_bd_line), aml + i, len - i, 16);
+                    emit(ctx, g_bd_line);
+                    fail_emitted++;
+                }
+                continue;
+            }
+            u8 rspace = aml[p++];
+            if (rspace <= 10) hist[rspace]++;
+            else if (rspace >= 0x80U) hist[11]++;
+            else hist[12]++;
+
+            u64 roff = 0, rlen = 0;
+            bool got_off = read_aml_int(aml, len, &p, &roff);
+            bool got_len = got_off ? read_aml_int(aml, len, &p, &rlen) : false;
+            bool interesting = (rspace != 0x00 && rspace != 0x02) ||
+                               bd_is_interesting_name(nm) ||
+                               bd_is_interesting_name(scope_path) ||
+                               (got_off && got_len && rlen <= 0x1000ULL &&
+                                (roff >= 0xF0000000ULL || roff == 0));
+            if (interesting) {
+                bd_add_int_reg(seg);
+                if (opreg_emitted < BD_MAX_INT_REGS) {
+                    usize lp = 0;
+                    g_bd_line[0] = 0;
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  t");
+                    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), table_idx);
+                    ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), scope_path);
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " OpReg ");
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), nm);
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " sp=0x");
+                    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), rspace, 2);
+                    ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), '(');
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), bd_rspace_name(rspace));
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), ") off=");
+                    if (got_off) {
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), "0x");
+                        ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), roff,
+                                      roff > 0xFFFFFFFFULL ? 16 : (roff > 0xFFFFULL ? 8 : 4));
+                    } else ua_append(g_bd_line, &lp, sizeof(g_bd_line), "expr");
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " len=");
+                    if (got_len) {
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), "0x");
+                        ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), rlen,
+                                      rlen > 0xFFFFULL ? 8 : (rlen > 0xFFULL ? 4 : 2));
+                    } else ua_append(g_bd_line, &lp, sizeof(g_bd_line), "expr");
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " raw=");
+                    bd_append_raw_hex(g_bd_line, &lp, sizeof(g_bd_line), aml + i, len - i, 12);
+                    emit(ctx, g_bd_line);
+                    opreg_emitted++;
+                }
+            }
+            continue;
+        }
+
+        if (sub == 0x86) { /* IndexFieldOp */
+            cnt_idxfield++;
+            bd_scope_fmt(stk, sp, scope_path, sizeof(scope_path));
+            usize p = i + 2, ps = p, pl = 0;
+            if (read_pkg_length(aml, len, &p, &pl) && pl <= len - ps) {
+                usize fe = ps + pl;
+                char inm[16], iseg[5], dnm[16], dseg[5];
+                if (read_name_string(aml, fe, &p, inm, iseg) &&
+                    read_name_string(aml, fe, &p, dnm, dseg) && p < fe) {
+                    u8 flags = aml[p++];
+                    usize lp = 0;
+                    g_bd_line[0] = 0;
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  t");
+                    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), table_idx);
+                    ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), scope_path);
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " IndexField idx=");
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), inm);
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " data=");
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), dnm);
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " flags=0x");
+                    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), flags, 2);
+                    emit(ctx, g_bd_line);
+                    bd_emit_field_entries(aml, p, fe, 20, emit, ctx);
+                }
+            }
+            continue;
+        }
+
+        if (sub == 0x87) { /* BankFieldOp */
+            cnt_bankfield++;
+            bd_scope_fmt(stk, sp, scope_path, sizeof(scope_path));
+            usize p = i + 2, ps = p, pl = 0;
+            if (read_pkg_length(aml, len, &p, &pl) && pl <= len - ps) {
+                usize fe = ps + pl;
+                char rnm[16], rseg[5], bnm[16], bseg[5];
+                u64 bval = 0;
+                if (read_name_string(aml, fe, &p, rnm, rseg) &&
+                    read_name_string(aml, fe, &p, bnm, bseg) &&
+                    read_aml_int(aml, fe, &p, &bval) && p < fe) {
+                    u8 flags = aml[p++];
+                    usize lp = 0;
+                    g_bd_line[0] = 0;
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  t");
+                    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), table_idx);
+                    ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), scope_path);
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " BankField reg=");
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), rnm);
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " bank=");
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), bnm);
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), "=0x");
+                    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), bval, 2);
+                    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " flags=0x");
+                    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), flags, 2);
+                    emit(ctx, g_bd_line);
+                    bd_emit_field_entries(aml, p, fe, 20, emit, ctx);
+                }
+            }
+            continue;
+        }
+
+        if (sub == 0x81) { /* FieldOp */
+            cnt_field++;
+            bd_scope_fmt(stk, sp, scope_path, sizeof(scope_path));
+            usize p = i + 2, ps = p, pl = 0;
+            if (read_pkg_length(aml, len, &p, &pl) && pl <= len - ps) {
+                usize fe = ps + pl;
+                char rnm[16], rseg[5];
+                if (read_name_string(aml, fe, &p, rnm, rseg) && p < fe) {
+                    u8 flags = aml[p++];
+                    if (bd_has_int_reg(rseg) || bd_is_interesting_name(rnm) ||
+                        bd_contains_ci(scope_path, "EC") || bd_contains_ci(scope_path, "BAT") ||
+                        bd_contains_ci(scope_path, "ADP")) {
+                        usize lp = 0;
+                        g_bd_line[0] = 0;
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  t");
+                        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), table_idx);
+                        ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), scope_path);
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " Field ");
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), rnm);
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " flags=0x");
+                        ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), flags, 2);
+                        emit(ctx, g_bd_line);
+                        bd_emit_field_entries(aml, p, fe, 36, emit, ctx);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (sub == 0x88) { /* DataRegionOp */
+            cnt_datareg++;
+            bd_scope_fmt(stk, sp, scope_path, sizeof(scope_path));
+            usize p = i + 2;
+            char nm[16], seg[5];
+            if (read_name_string(aml, len, &p, nm, seg)) {
+                usize lp = 0;
+                g_bd_line[0] = 0;
+                ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  t");
+                ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), table_idx);
+                ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+                ua_append(g_bd_line, &lp, sizeof(g_bd_line), scope_path);
+                ua_append(g_bd_line, &lp, sizeof(g_bd_line), " DataRegion ");
+                ua_append(g_bd_line, &lp, sizeof(g_bd_line), nm);
+                emit(ctx, g_bd_line);
+            }
+            continue;
+        }
+    }
+
+    /* Emit per-table opcode summary + RegionSpace histogram */
+    {
+        usize lp = 0;
+        g_bd_line[0] = 0;
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), "[BATDEBUG] t");
+        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), table_idx);
+        ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), table_label ? table_label : "AML");
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " len=");
+        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), len);
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " opreg=");
+        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), cnt_opreg);
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " fld=");
+        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), cnt_field);
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " idx=");
+        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), cnt_idxfield);
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " bnk=");
+        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), cnt_bankfield);
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " dreg=");
+        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), cnt_datareg);
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " dev=");
+        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), cnt_dev);
+        emit(ctx, g_bd_line);
+
+        static const char *const k_hn[13] = {
+            "SysMem", "SysIO", "PCI", "EC", "SMBus", "CMOS",
+            "PciBar", "IPMI", "GPIO", "GSB", "PCC", "OEM", "Other"
+        };
+        lp = 0;
+        g_bd_line[0] = 0;
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  spaces:");
+        bool any = false;
+        for (int h = 0; h < 13; h++) {
+            if (!hist[h]) continue;
+            ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), k_hn[h]);
+            ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), '=');
+            ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), hist[h]);
+            any = true;
+        }
+        if (parse_fail) {
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), " ParseFail=");
+            ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), parse_fail);
+            any = true;
+        }
+        if (!any) ua_append(g_bd_line, &lp, sizeof(g_bd_line), " (none)");
+        emit(ctx, g_bd_line);
+    }
+
+    /* ---- Pass B: Interesting Devices (uncapped >256) ---- */
+    sp = 0;
+    u32 dev_emitted = 0;
+    for (usize i = 0; i < len && dev_emitted < BD_MAX_DEVS_EMIT; i++) {
+        while (sp > 0 && i >= stk[sp - 1].end_off) sp--;
+        u8 op = aml[i];
+        if (op == 0x10) {
+            usize p = i + 1, ps = p, pl = 0;
+            if (read_pkg_length(aml, len, &p, &pl) && pl <= len - ps) {
+                usize se = ps + pl;
+                char nm[16], seg[5];
+                if (read_name_string(aml, se, &p, nm, seg) && sp < BD_SCOPE_MAX && se > p) {
+                    stk[sp].end_off = se;
+                    ua_strcpy(stk[sp].name, nm, sizeof(stk[sp].name));
+                    stk[sp].is_dev = 0;
+                    sp++;
+                }
+            }
+            continue;
+        }
+        if (op == 0x5B && i + 1 < len && aml[i + 1] == 0x82) {
+            usize p = i + 2, ps = p, pl = 0;
+            if (read_pkg_length(aml, len, &p, &pl) && pl <= len - ps) {
+                usize se = ps + pl;
+                char nm[16], seg[5];
+                if (read_name_string(aml, se, &p, nm, seg)) {
+                    char hid[16], cid[16];
+                    u16 ios[4]; u32 io_cnt = 0;
+                    u32 mems[4]; u32 mem_cnt = 0;
+                    bd_scan_dev_info(aml, p, se, hid, cid, ios, &io_cnt, mems, &mem_cnt);
+                    if (bd_is_interesting_dev(nm, hid, cid)) {
+                        bd_scope_fmt(stk, sp, scope_path, sizeof(scope_path));
+                        usize lp = 0;
+                        g_bd_line[0] = 0;
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  t");
+                        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), table_idx);
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " Dev ");
+                        if (!ua_eq(scope_path, "\\")) {
+                            ua_append(g_bd_line, &lp, sizeof(g_bd_line), scope_path);
+                            ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), '.');
+                        }
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), nm);
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " HID=");
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), hid[0] ? hid : "-");
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " CID=");
+                        ua_append(g_bd_line, &lp, sizeof(g_bd_line), cid[0] ? cid : "-");
+                        if (io_cnt > 0) {
+                            ua_append(g_bd_line, &lp, sizeof(g_bd_line), " IO=[");
+                            for (u32 k = 0; k < io_cnt; k++) {
+                                if (k > 0) ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ',');
+                                ua_append(g_bd_line, &lp, sizeof(g_bd_line), "0x");
+                                ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), ios[k], 2);
+                            }
+                            ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ']');
+                        }
+                        if (mem_cnt > 0) {
+                            ua_append(g_bd_line, &lp, sizeof(g_bd_line), " MEM=[");
+                            for (u32 k = 0; k < mem_cnt; k++) {
+                                if (k > 0) ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ',');
+                                ua_append(g_bd_line, &lp, sizeof(g_bd_line), "0x");
+                                ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), mems[k], 8);
+                            }
+                            ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ']');
+                        }
+                        emit(ctx, g_bd_line);
+                        dev_emitted++;
+                    }
+                    if (sp < BD_SCOPE_MAX && se > p) {
+                        stk[sp].end_off = se;
+                        ua_strcpy(stk[sp].name, nm, sizeof(stk[sp].name));
+                        stk[sp].is_dev = 1;
+                        sp++;
+                    }
+                }
+            }
+        }
+    }
+
+    /* ---- Pass C: Battery / AC / EC Methods (refs + bytecode hex dump) ---- */
+    sp = 0;
+    u32 meth_emitted = 0;
+    for (usize i = 0; i < len && meth_emitted < BD_MAX_METH_EMIT; i++) {
+        while (sp > 0 && i >= stk[sp - 1].end_off) sp--;
+        u8 op = aml[i];
+        if (op == 0x10 || (op == 0x5B && i + 1 < len && aml[i + 1] == 0x82)) {
+            usize p = (op == 0x10) ? (i + 1) : (i + 2);
+            usize ps = p, pl = 0;
+            if (read_pkg_length(aml, len, &p, &pl) && pl <= len - ps) {
+                usize se = ps + pl;
+                char nm[16], seg[5];
+                if (read_name_string(aml, se, &p, nm, seg) && sp < BD_SCOPE_MAX && se > p) {
+                    stk[sp].end_off = se;
+                    ua_strcpy(stk[sp].name, nm, sizeof(stk[sp].name));
+                    stk[sp].is_dev = (op == 0x5B) ? 1 : 0;
+                    sp++;
+                }
+            }
+            continue;
+        }
+        if (op != 0x14) continue;
+        usize p = i + 1, ps = p, pl = 0;
+        if (!read_pkg_length(aml, len, &p, &pl) || pl > len - ps) continue;
+        usize me = ps + pl;
+        char nm[16], seg[5];
+        if (!read_name_string(aml, me, &p, nm, seg) || p >= me) continue;
+        u8 mflags = aml[p++];
+        bd_scope_fmt(stk, sp, scope_path, sizeof(scope_path));
+        if (!bd_is_interesting_method(seg, scope_path)) continue;
+        usize body_len = me - p;
+        if (body_len == 0 || body_len > 8192U) continue;
+
+        usize lp = 0;
+        g_bd_line[0] = 0;
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  t");
+        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), table_idx);
+        ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), scope_path);
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " Method ");
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), nm);
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " len=");
+        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), body_len);
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " flags=0x");
+        ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), mflags, 2);
+        emit(ctx, g_bd_line);
+
+        bd_emit_method_refs(aml, p, me, emit, ctx);
+
+        usize hlen = body_len < BD_MAX_METH_HEX ? body_len : BD_MAX_METH_HEX;
+        for (usize off = 0; off < hlen; off += 32) {
+            lp = 0;
+            g_bd_line[0] = 0;
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  hex: ");
+            bd_append_raw_hex(g_bd_line, &lp, sizeof(g_bd_line), aml + p + off, hlen - off, 32);
+            emit(ctx, g_bd_line);
+        }
+        meth_emitted++;
+    }
+}
+
+void uacpi_batdebug(u32 sysinfo_cap, const UAcpiState *st, UAcpiEmitFn emit, void *ctx) {
+    if (!st || !emit) return;
+    UAcpiBattery bat;
+    uacpi_read_battery(sysinfo_cap, st, &bat);
+
+    /* Section 1: Hardware & ACPI Tables */
+    emit(ctx, "[BATDEBUG] 1. Hardware & ACPI Tables");
+    usize lp = 0;
+    g_bd_line[0] = 0;
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  profile=");
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), uacpi_profile_name(st->info.preferred_pm_profile));
+    ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), '(');
+    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), st->info.preferred_pm_profile);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), ") hw_reduced=");
+    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), st->info.hw_reduced);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " ec=");
+    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_present);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " cmd=0x");
+    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_cmd_port, 2);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " data=0x");
+    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_data_port, 2);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " st=0x");
+    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->tel.ec_status, 2);
+    if (st->tel.ec_present) {
+        u8 s = st->tel.ec_status;
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), "(");
+        if (s & 0x01) ua_append(g_bd_line, &lp, sizeof(g_bd_line), "OBF ");
+        if (s & 0x02) ua_append(g_bd_line, &lp, sizeof(g_bd_line), "IBF ");
+        if (s & 0x10) ua_append(g_bd_line, &lp, sizeof(g_bd_line), "BURST ");
+        if (s & 0x20) ua_append(g_bd_line, &lp, sizeof(g_bd_line), "SCI ");
+        if (s & 0x40) ua_append(g_bd_line, &lp, sizeof(g_bd_line), "SMI ");
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), ")");
+    }
+    emit(ctx, g_bd_line);
+
+    lp = 0;
+    g_bd_line[0] = 0;
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  bat_src=");
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), bat.source);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " state=");
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), bat.status_text);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " map=");
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), bat.diag_reg[0] ? bat.diag_reg : "-");
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " ec_regs=");
+    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), st->aml.ec_region_count);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " ec_fields=");
+    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), st->aml.ec_field_count);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " devs=");
+    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), st->aml.dev_count);
+    emit(ctx, g_bd_line);
+
+    u32 aml_cnt = 0;
+    u64 aml_bytes = 0;
+    for (u32 t = 0; t < st->info.table_count; t++) {
+        const OliveAcpiTableDesc *d = &st->info.tables[t];
+        if (d->is_dsdt || ua_eq(d->signature, "SSDT")) {
+            aml_cnt++;
+            if (d->length > 36) aml_bytes += (u64)(d->length - 36);
+        }
+        lp = 0;
+        g_bd_line[0] = 0;
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  T");
+        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), t);
+        ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), d->signature);
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " len=");
+        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), d->length);
+        ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), d->oem_id);
+        ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), '/');
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), d->oem_table_id);
+        if (d->is_dsdt) ua_append(g_bd_line, &lp, sizeof(g_bd_line), " DSDT");
+        ua_append(g_bd_line, &lp, sizeof(g_bd_line), d->checksum_ok ? " ok" : " BAD");
+        emit(ctx, g_bd_line);
+    }
+
+    lp = 0;
+    g_bd_line[0] = 0;
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), "[BATDEBUG] 2-4. AML Scan (");
+    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), aml_cnt);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " tables, ");
+    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), aml_bytes);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " B)");
+    emit(ctx, g_bd_line);
+
+    for (u32 t = 0; t < st->info.table_count; t++) {
+        const OliveAcpiTableDesc *d = &st->info.tables[t];
+        if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
+        if (d->length <= 36 || d->length > OLIVE_ACPI_MAX_TABLE_READ) continue;
+        u32 aml_len = d->length - 36;
+        i64 vmo = sys_vmo_create(aml_len);
+        if (vmo <= 0) {
+            emit(ctx, "  [warn] VMO alloc failed for AML table");
+            continue;
+        }
+        u64 va = 0;
+        if (sys_vmo_map((u32)vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK) {
+            sys_cap_close((u32)vmo);
+            emit(ctx, "  [warn] VMO map failed for AML table");
+            continue;
+        }
+        OliveAcpiReadReq req = { .offset = 36, .max_len = aml_len, .buf_ptr = va };
+        i64 got = sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_READ_TABLE, t, (u64)&req);
+        if (got > 0) {
+            uacpi_batdebug_aml((const u8 *)va, (usize)got, t,
+                               d->is_dsdt ? "DSDT" : d->oem_table_id, emit, ctx);
+        }
+        sys_vmo_unmap(va, aml_len);
+        sys_cap_close((u32)vmo);
+    }
+
+    /* Section 5: Live EC Probe */
+    emit(ctx, "[BATDEBUG] 5. Live EC Probe");
+    if (!st->info.ec_present || st->info.ec_cmd_port == 0) {
+        emit(ctx, "  EC not present on this platform");
+    } else {
+        u8 ec_buf[256];
+        u8 ec_ok[256];
+        ua_memset(ec_buf, 0, sizeof(ec_buf));
+        ua_memset(ec_ok, 0, sizeof(ec_ok));
+        u32 consec_fail = 0;
+        u32 ok_cnt = 0;
+        for (u32 r = 0; r < 256; r++) {
+            u8 val = 0;
+            if (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_READ, r, (u64)&val) == OLIVE_OK) {
+                ec_buf[r] = val;
+                ec_ok[r] = 1;
+                ok_cnt++;
+                consec_fail = 0;
+            } else {
+                consec_fail++;
+                if (ok_cnt == 0 && consec_fail >= 4) break;
+            }
+        }
+        if (ok_cnt == 0) {
+            lp = 0;
+            g_bd_line[0] = 0;
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  EC read timed out / unsupported cmd=0x");
+            ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_cmd_port, 2);
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), " data=0x");
+            ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_data_port, 2);
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), " status=0x");
+            ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->tel.ec_status, 2);
+            emit(ctx, g_bd_line);
+        } else {
+            for (u32 row = 0; row < 256; row += 16) {
+                lp = 0;
+                g_bd_line[0] = 0;
+                ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  EC ");
+                ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), row, 2);
+                ua_append(g_bd_line, &lp, sizeof(g_bd_line), ":");
+                for (u32 c = 0; c < 16; c++) {
+                    ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+                    if (ec_ok[row + c]) ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), ec_buf[row + c], 2);
+                    else ua_append(g_bd_line, &lp, sizeof(g_bd_line), "--");
+                }
+                emit(ctx, g_bd_line);
+            }
+        }
+    }
+
+    emit(ctx, "[BATDEBUG] END (run 'savelog' to save full report to \\LOG.TXT)");
 }
