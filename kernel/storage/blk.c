@@ -697,14 +697,25 @@ i64 blk_sync(u32 vol_id, u32 dev_id) {
     if (vol_id == 0xFFFFFFFFU) {
         i64 last_rc = OLIVE_OK;
         for (u32 i = 0; i < OLIVE_BLK_MAX_VOLS; i++) {
+            MountedVol snap;
             Fat32Vol *fv = NULL;
-            if (vol_acquire(i, false, NULL, &fv) != OLIVE_OK) continue;
+            if (vol_acquire(i, false, &snap, &fv) != OLIVE_OK) continue;
+            if (dev_id < OLIVE_BLK_MAX_DEVS && snap.dev_id != dev_id) {
+                vol_release(i);
+                continue;
+            }
             i64 rc = fat32_sync(fv);
-            if (rc != OLIVE_OK) last_rc = rc;
+            if (rc != OLIVE_OK) {
+                kprintf("[BLK]  sync vol%u (dev%u) FAIL rc=%ld\n", i, snap.dev_id, rc);
+                last_rc = rc;
+            }
             vol_release(i);
         }
         if (dev_id < g_dev_count) {
-            if (!blk_flush(&g_devs[dev_id])) last_rc = OLIVE_ERR_FAULT;
+            if (!blk_flush(&g_devs[dev_id])) {
+                kprintf("[BLK]  flush dev%u (%s) FAIL\n", dev_id, g_devs[dev_id].name);
+                last_rc = OLIVE_ERR_FAULT;
+            }
         }
         return last_rc;
     }
@@ -712,6 +723,9 @@ i64 blk_sync(u32 vol_id, u32 dev_id) {
     i64 rc = vol_acquire(vol_id, false, NULL, &fv);
     if (rc != OLIVE_OK) return rc;
     i64 res = fat32_sync(fv);
+    if (res != OLIVE_OK) {
+        kprintf("[BLK]  sync vol%u FAIL rc=%ld\n", vol_id, res);
+    }
     vol_release(vol_id);
     return res;
 }

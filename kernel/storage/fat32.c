@@ -1117,6 +1117,7 @@ i64 fat32_read_file(Fat32Vol *vol, const char *path, u32 offset, u8 *out, u32 ma
 static i64 fat32_write_file_locked(Fat32Vol *vol, const char *path, u32 offset, const u8 *data, u32 len, u32 flags) {
     if (!vol || !path || (len > 0 && !data)) return OLIVE_ERR_INVAL;
     if (vol->read_only) return OLIVE_ERR_ACCESS;
+    vol->vol_dirty = true;
 
     char parent[128], base[64];
     if (!split_parent_base(path, parent, base)) return OLIVE_ERR_INVAL;
@@ -1275,6 +1276,7 @@ i64 fat32_write_file(Fat32Vol *vol, const char *path, u32 offset, const u8 *data
 static i64 fat32_mkdir_locked(Fat32Vol *vol, const char *path) {
     if (!vol || !path) return OLIVE_ERR_INVAL;
     if (vol->read_only) return OLIVE_ERR_ACCESS;
+    vol->vol_dirty = true;
 
     char parent[128], base[64];
     if (!split_parent_base(path, parent, base)) return OLIVE_ERR_INVAL;
@@ -1353,6 +1355,7 @@ static bool non_empty_cb(const Fat32WalkEntry *ent, void *arg) {
 static i64 fat32_unlink_locked(Fat32Vol *vol, const char *path) {
     if (!vol || !path) return OLIVE_ERR_INVAL;
     if (vol->read_only) return OLIVE_ERR_ACCESS;
+    vol->vol_dirty = true;
 
     char parent[128], base[64];
     if (!split_parent_base(path, parent, base)) return OLIVE_ERR_INVAL;
@@ -1394,6 +1397,7 @@ i64 fat32_unlink(Fat32Vol *vol, const char *path) {
 static i64 fat32_rename_locked(Fat32Vol *vol, const char *old_path, const char *new_path) {
     if (!vol || !old_path || !new_path) return OLIVE_ERR_INVAL;
     if (vol->read_only) return OLIVE_ERR_ACCESS;
+    vol->vol_dirty = true;
 
     char op[128], ob[64], np[128], nb[64];
     if (!split_parent_base(old_path, op, ob) || !split_parent_base(new_path, np, nb)) {
@@ -1453,7 +1457,7 @@ i64 fat32_rename(Fat32Vol *vol, const char *old_path, const char *new_path) {
 i64 fat32_sync(Fat32Vol *vol) {
     if (!vol) return OLIVE_ERR_INVAL;
     kmutex_lock(&vol->lock);
-    if (vol->read_only) {
+    if (vol->read_only || (!vol->vol_dirty && !vol->fat_cache_dirty)) {
         kmutex_unlock(&vol->lock);
         return OLIVE_OK;
     }
@@ -1477,6 +1481,7 @@ i64 fat32_sync(Fat32Vol *vol) {
         }
     }
     bool ok = blk_flush(vol->dev);
+    if (ok) vol->vol_dirty = false;
     kmutex_unlock(&vol->lock);
     return ok ? OLIVE_OK : OLIVE_ERR_FAULT;
 }

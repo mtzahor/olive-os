@@ -104,6 +104,7 @@ typedef struct {
 typedef struct {
     UfsCtrl *ctrl;
     u8  lun;
+    bool no_sync_cache;
     u32 sector_size;
     u64 sector_count;
 } UfsLunCtx;
@@ -368,14 +369,50 @@ static bool ufs_blk_write(void *ctx, u64 lba, u32 count, const void *buf) {
 static bool ufs_blk_flush(void *ctx) {
     UfsLunCtx *lc = (UfsLunCtx *)ctx;
     UfsCtrl *c = lc->ctrl;
+    if (lc->no_sync_cache) return true;
     u8 cdb[10];
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x35U; /* SYNCHRONIZE CACHE(10) */
-    u64 flags = spin_lock_irqsave(&c->lock);
-    u8 st = 0xFF;
-    bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb, 10, 0, false, &st, 4000);
-    spin_unlock_irqrestore(&c->lock, flags);
-    return ok;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        u64 flags = spin_lock_irqsave(&c->lock);
+        u8 st = 0xFF;
+        bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb, 10, 0, false, &st, 4000);
+        const u8 *resp = c->ucd + UFS_UCD_RESP_OFF;
+        u8 rsp_hdr = resp[0];
+        u16 dseg_len = (u16)(((u16)resp[10] << 8) | resp[11]);
+        u8 sk = 0xFF, asc = 0, ascq = 0;
+        if (!ok && st == 0x02U && dseg_len >= 16U) {
+            u8 sfmt = resp[34] & 0x7FU;
+            if (sfmt == 0x70U || sfmt == 0x71U) {
+                sk = resp[36] & 0x0FU;
+                asc = resp[46];
+                ascq = resp[47];
+            } else if (sfmt == 0x72U || sfmt == 0x73U) {
+                sk = resp[35] & 0x0FU;
+                asc = resp[36];
+                ascq = resp[37];
+            }
+        }
+        spin_unlock_irqrestore(&c->lock, flags);
+
+        if (ok) return true;
+        if (st == 0x02U && sk == 0x06U) { /* UNIT ATTENTION: retry */
+            timer_busy_wait_us(5000);
+            continue;
+        }
+        if (st == 0x02U && (sk == 0x05U || sk == 0x00U)) { /* ILLEGAL REQUEST / NO SENSE */
+            kprintf("[UFS]  lun%u sync cache unsupported (sk=0x%x asc=0x%x ascq=0x%x) - treating as write-through\n",
+                    lc->lun, sk, asc, ascq);
+            lc->no_sync_cache = true;
+            return true;
+        }
+        kprintf("[UFS]  lun%u sync FAIL (rsp=0x%x st=0x%x sk=0x%x asc=0x%x ascq=0x%x)\n",
+                lc->lun, rsp_hdr, st, sk, asc, ascq);
+        return false;
+    }
+    kprintf("[UFS]  lun%u sync FAIL (unit attention persisted)\n", lc->lun);
+    return false;
 }
 
 static void ufs_probe_lun(UfsCtrl *c, u8 lun) {

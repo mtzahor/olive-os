@@ -1443,8 +1443,11 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
         app_send_action(ACT_BOOTLOG_TEST, OLIVE_REBOOT_TEST_DESKTOP_FREEZE, NULL);
     } else if (u_strcmp(c, "stortest") == 0) {
         i32 dev_id = (argc >= 2 && argv[1][0] >= '0' && argv[1][0] <= '9') ? (argv[1][0] - '0') : 0;
+        i32 mode = 0;
+        if (argc >= 3 && u_strcmp(argv[2], "repair") == 0) mode = 0x100;
+        else if (argc >= 3 && u_strcmp(argv[2], "upgrade") == 0) mode = 0x200;
         term_println_c("Running brokered dual-boot storage verification...", 1);
-        app_send_action(ACT_STOR_TEST, dev_id, NULL);
+        app_send_action(ACT_STOR_TEST, dev_id | mode, NULL);
     } else if (u_strcmp(c, "storguardtest") == 0) {
         i32 dev_id = (argc >= 2 && argv[1][0] >= '0' && argv[1][0] <= '9') ? (argv[1][0] - '0') : 0;
         i32 corrupt = (argc >= 3 && u_strcmp(argv[2], "corrupt") == 0) ? 0x100 : 0;

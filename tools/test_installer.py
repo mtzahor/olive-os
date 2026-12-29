@@ -29,6 +29,7 @@ GPT_ENTRY_SECTORS = (GPT_ENTRY_COUNT * GPT_ENTRY_SIZE) // SECTOR_SIZE
 
 ESP_GUID = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
 LINUX_FS_GUID = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
+BASIC_DATA_GUID = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")
 
 P1_START = 2048
 P1_SECTORS = (64 * 1024 * 1024) // SECTOR_SIZE  # 131072
@@ -37,6 +38,10 @@ P1_END = P1_START + P1_SECTORS - 1
 P2_START = P1_END + 1
 P2_SECTORS = (64 * 1024 * 1024) // SECTOR_SIZE  # 131072
 P2_END = P2_START + P2_SECTORS - 1
+
+P3_START = P2_END + 1
+P3_SECTORS = (64 * 1024 * 1024) // SECTOR_SIZE  # 131072
+P3_END = P3_START + P3_SECTORS - 1
 
 UBUNTU_GRUB_CANARY = b"LINUX_UBUNTU_GRUB_CANARY\n"
 FALLBACK_BOOTX64_CANARY = b"LINUX_GRUB_FALLBACK_DO_NOT_TOUCH\n"
@@ -131,19 +136,37 @@ class LfnFat32Builder(mkimage.Fat32Builder):
         self.dir_entries[parent].append(mkimage.make_dir_entry(short, 0x20, first_cluster, len(data)))
 
     def _ensure_dir_any(self, parent: int, comp: str) -> int:
+        # Check existing directories (both 8.3 short names and LFN entries)
+        lfn_parts: dict[int, str] = {}
+        for ent in self.dir_entries[parent]:
+            attr = ent[11]
+            if attr == 0x0F:
+                seq = ent[0]
+                if seq & 0x40:
+                    lfn_parts.clear()
+                idx = seq & 0x3F
+                chars = ent[1:11] + ent[14:26] + ent[28:32]
+                lfn_parts[idx] = chars.decode("utf-16le", errors="ignore").split("\x00", 1)[0]
+                continue
+            if lfn_parts:
+                name = "".join(lfn_parts[k] for k in sorted(lfn_parts)).strip("\uffff")
+            else:
+                stem = ent[:8].decode("ascii", errors="ignore").rstrip(" ")
+                ext = ent[8:11].decode("ascii", errors="ignore").rstrip(" ")
+                name = f"{stem}.{ext}" if ext else stem
+            lfn_parts.clear()
+            if (attr & 0x10) and name.lower() == comp.lower():
+                hi = struct.unpack_from("<H", ent, 20)[0]
+                lo = struct.unpack_from("<H", ent, 26)[0]
+                return (hi << 16) | lo
+
         try:
             short = mkimage.make_short_name(comp)
             is_exact = (comp == comp.upper())
         except ValueError:
             is_exact = False
             short = None
-        if is_exact and short is not None:
-            for ent in self.dir_entries[parent]:
-                if ent[11] != 0x0F and ent[:11] == short and (ent[11] & 0x10):
-                    hi = struct.unpack_from("<H", ent, 20)[0]
-                    lo = struct.unpack_from("<H", ent, 26)[0]
-                    return (hi << 16) | lo
-        if short is None:
+        if short is None or not is_exact:
             short = self._unique_short(parent, comp, True)
         found = self._alloc_cluster()
         self.dir_entries[found] = [
@@ -162,8 +185,10 @@ def create_simulated_linux_disk(
     sentinel_path: str | None = None,
     sentinel_data: bytes | None = None,
     corrupt_gpt_entries: bool = False,
+    esp_extra_files: dict[str, bytes] | None = None,
+    data_files: dict[str, bytes] | None = None,
 ) -> dict[str, object]:
-    """Create a 256 MiB simulated Linux GPT disk with ESP, ext4 canary, and 126 MiB free tail gap."""
+    """Create a 256 MiB simulated Linux GPT disk with ESP, ext4 canary, optional Olive Data, and free tail gap."""
     total_lbas = (DISK_MIB * 1024 * 1024) // SECTOR_SIZE
     first_usable = 2 + GPT_ENTRY_SECTORS
     last_usable = total_lbas - 2 - GPT_ENTRY_SECTORS
@@ -174,6 +199,9 @@ def create_simulated_linux_disk(
     fat.add_file_any("loader/entries/linux.conf", LINUX_CONF_CANARY)
     if sentinel_path and sentinel_data is not None:
         fat.add_file_any(sentinel_path, sentinel_data)
+    if esp_extra_files:
+        for fp, data in esp_extra_files.items():
+            fat.add_file_any(fp, data)
     esp_bytes = fat.build()
     struct.pack_into("<I", esp_bytes, 28, P1_START)
     struct.pack_into("<I", esp_bytes, 6 * SECTOR_SIZE + 28, P1_START)
@@ -203,6 +231,19 @@ def create_simulated_linux_disk(
         LINUX_FS_GUID.bytes_le, uuid.UUID("B1170001-0001-4000-8000-000000000002").bytes_le,
         P2_START, P2_END, 0, "Linux Root".encode("utf-16le").ljust(72, b"\x00"),
     )
+    p3_bytes: bytes | None = None
+    if data_files is not None:
+        dfat = LfnFat32Builder(P3_SECTORS, volume_label="OLIVE-DATA")
+        for fp, data in data_files.items():
+            dfat.add_file_any(fp, data)
+        p3_bytes = dfat.build()
+        struct.pack_into("<I", p3_bytes, 28, P3_START)
+        struct.pack_into("<I", p3_bytes, 6 * SECTOR_SIZE + 28, P3_START)
+        struct.pack_into(
+            "<16s16sQQQ72s", entries, GPT_ENTRY_SIZE * 2,
+            BASIC_DATA_GUID.bytes_le, uuid.UUID("B1170001-0001-4000-8000-000000000003").bytes_le,
+            P3_START, P3_END, 0, "Olive OS Data".encode("utf-16le").ljust(72, b"\x00"),
+        )
     ent_crc = zlib.crc32(entries) & 0xFFFFFFFF
     disk_guid = uuid.UUID("B1170001-0001-4000-8000-000000000000")
 
@@ -230,6 +271,8 @@ def create_simulated_linux_disk(
 
     disk[P1_START * SECTOR_SIZE : (P1_END + 1) * SECTOR_SIZE] = esp_bytes
     disk[P2_START * SECTOR_SIZE : (P2_END + 1) * SECTOR_SIZE] = ext4
+    if p3_bytes is not None:
+        disk[P3_START * SECTOR_SIZE : (P3_END + 1) * SECTOR_SIZE] = p3_bytes
 
     path.write_bytes(disk)
     return {"ext4_sha256": ext4_sha, "total_lbas": total_lbas, "disk_sha256": hashlib.sha256(disk).hexdigest()}
@@ -554,7 +597,11 @@ def run_qemu(ovmf: str, boot_img: Path, target_img: Path, cmds: list[str], timeo
                 gap = 0.9 if idx == 0 else (1.0 if cmds[idx] != "shutdown" else 0.6)
                 if idx > 0:
                     prev = cmds[idx - 1]
-                    if prev.startswith("stortest") and "[STORTEST]" not in full:
+                    if prev.endswith(" repair") and "[STORTEST-REPAIR]" not in full:
+                        continue
+                    if prev.endswith(" upgrade") and "[STORTEST-UPGRADE]" not in full:
+                        continue
+                    if prev.startswith("stortest") and not prev.endswith(" repair") and not prev.endswith(" upgrade") and "[STORTEST]" not in full:
                         continue
                     if prev.startswith("storguardtest") and "[STORGUARD]" not in full:
                         continue
@@ -728,7 +775,114 @@ def main() -> int:
         if "PERSISTENT_OLIVE_DATA_OK" not in out2 or "Data_3_4.bin" not in out2:
             return fail("Boot 2 failed to read persisted concurrent files from /mnt/olive", out2)
 
-    print("[INSTALLER TEST] PASS: all 4 scenarios verified (refusal, guards, corrupt GPT CRC, 4-core concurrent RW + fsck + reboot)!")
+        core_map = (
+            ("EFI/OLIVE/BOOTX64.EFI", "BOOTX64.EFI"),
+            ("EFI/OLIVE/KERNEL.ELF", "kernel.elf"),
+            ("EFI/OLIVE/INIT.ELF", "init.elf"),
+            ("EFI/OLIVE/SHELL.ELF", "shell.elf"),
+            ("EFI/OLIVE/RAMFS.ELF", "ramfs.elf"),
+            ("EFI/OLIVE/DESKTOP.ELF", "desktop.elf"),
+            ("EFI/OLIVE/APPS.ELF", "apps.elf"),
+            ("EFI/OLIVE/NETD.ELF", "netd.elf"),
+        )
+        user_note_body = b"DO_NOT_ERASE_USER_NOTES\n"
+
+        def verify_repaired_or_upgraded(img_path: Path, orig_sha: str, expect_data: bool, tag: str) -> tuple[bool, str]:
+            raw = img_path.read_bytes()
+            got_sha = hashlib.sha256(raw[P2_START * SECTOR_SIZE : (P2_END + 1) * SECTOR_SIZE]).hexdigest()
+            if got_sha != orig_sha:
+                return False, f"{tag}: LINUX EXT4 PARTITION WAS MODIFIED!"
+            gok2, gmsg2, prts = parse_gpt(raw)
+            want_parts = 3 if expect_data else 2
+            if not gok2 or len(prts) != want_parts:
+                return False, f"{tag}: GPT validation failed: {gmsg2} parts={len(prts)} (want {want_parts})"
+            ep1 = raw[int(prts[0]["first"]) * SECTOR_SIZE : (int(prts[0]["last"]) + 1) * SECTOR_SIZE]
+            efs = Fat32Reader(ep1)
+            if efs.read_file("/EFI/ubuntu/grubx64.efi") != UBUNTU_GRUB_CANARY:
+                return False, f"{tag}: Ubuntu grubx64.efi modified!"
+            if efs.read_file("/EFI/BOOT/BOOTX64.EFI") != FALLBACK_BOOTX64_CANARY:
+                return False, f"{tag}: Non-Olive fallback BOOTX64.EFI overwritten!"
+            if efs.read_file("/loader/entries/linux.conf") != LINUX_CONF_CANARY:
+                return False, f"{tag}: Linux systemd-boot entry modified!"
+            for fat_p, host_name in list(core_map) + [("EFI/OLIVE/BUILDID.TXT", "BUILDID.TXT")]:
+                want = (build_dir / host_name).read_bytes()
+                got = efs.read_file("/" + fat_p)
+                if got != want:
+                    return False, f"{tag}: /{fat_p} mismatch (got {None if got is None else len(got)}B, want {len(want)}B)"
+            oc = efs.read_file("/loader/entries/olive-os.conf")
+            if oc is None or b"/EFI/OLIVE/BOOTX64.EFI" not in oc:
+                return False, f"{tag}: olive-os.conf missing or invalid"
+            ok_e, msg_e = verify_fat32_fsck(ep1, f"{tag}-p1-ESP", args.require_fsck_fat)
+            if not ok_e:
+                return False, msg_e
+            if expect_data:
+                ep3 = raw[int(prts[2]["first"]) * SECTOR_SIZE : (int(prts[2]["last"]) + 1) * SECTOR_SIZE]
+                dfs = Fat32Reader(ep3)
+                if dfs.read_file("/OLIVEOS.TAG") is None:
+                    return False, f"{tag}: p3 missing /OLIVEOS.TAG"
+                if dfs.read_file("/UserNotes/keep.txt") != user_note_body:
+                    return False, f"{tag}: p3 /UserNotes/keep.txt was lost or modified!"
+                ok_d, msg_d = verify_fat32_fsck(ep3, f"{tag}-p3-OLIVE-DATA", args.require_fsck_fat)
+                if not ok_d:
+                    return False, msg_d
+            return True, "ok"
+
+        # ---- Scenario 5a: Corrupt/partial Olive install repair (ESP-only mode) ----
+        print("[INSTALLER TEST] 5/6 Corrupted/partial install repair (ESP-only & Dual-Boot+Data)...")
+        corrupt_esp_files = {
+            "EFI/OLIVE/BOOTX64.EFI": (build_dir / "BOOTX64.EFI").read_bytes(),
+            "EFI/OLIVE/KERNEL.ELF": b"BAD!" + b"\x00" * 508,
+            # INIT.ELF intentionally missing
+            "EFI/OLIVE/BUILDID.TXT": b"",
+            "loader/entries/olive-os.conf": b"",
+        }
+        rep_esp = d / "repair_esp_only.img"
+        m5a = create_simulated_linux_disk(
+            rep_esp, INSTALL_SENTINEL_PATH, INSTALL_SENTINEL_BODY, esp_extra_files=corrupt_esp_files
+        )
+        out5a, ok5a = run_qemu(args.ovmf, Path(args.image), rep_esp, ["stortest 0 repair", "shutdown"], timeout=150.0)
+        if not ok5a or "[STORTEST-REPAIR] PASS" not in out5a:
+            return fail("Scenario 5a (ESP-only repair) failed", out5a)
+        vok, vmsg = verify_repaired_or_upgraded(rep_esp, str(m5a["ext4_sha256"]), False, "repair-esp")
+        if not vok:
+            return fail(vmsg)
+
+        # ---- Scenario 5b: Corrupt/partial Olive install repair (Dual-Boot+Data, missing OLIVEOS.TAG) ----
+        rep_dual = d / "repair_dual.img"
+        m5b = create_simulated_linux_disk(
+            rep_dual,
+            INSTALL_SENTINEL_PATH,
+            INSTALL_SENTINEL_BODY,
+            esp_extra_files=corrupt_esp_files,
+            data_files={"UserNotes/keep.txt": user_note_body},  # /OLIVEOS.TAG intentionally missing
+        )
+        out5b, ok5b = run_qemu(args.ovmf, Path(args.image), rep_dual, ["stortest 0 repair", "shutdown"], timeout=150.0)
+        if not ok5b or "[STORTEST-REPAIR] PASS" not in out5b:
+            return fail("Scenario 5b (Dual-Boot repair) failed", out5b)
+        vok, vmsg = verify_repaired_or_upgraded(rep_dual, str(m5b["ext4_sha256"]), True, "repair-dual")
+        if not vok:
+            return fail(vmsg)
+
+        # ---- Scenario 6: Older Olive image detection & upgrade (preserving user data) ----
+        print("[INSTALLER TEST] 6/6 Older image detection & upgrade...")
+        old_esp_files = {fat_p: (build_dir / host_name).read_bytes() for fat_p, host_name in core_map}
+        old_esp_files["EFI/OLIVE/BUILDID.TXT"] = b"commit=000000000000\n"
+        upg_img = d / "upgrade_dual.img"
+        m6 = create_simulated_linux_disk(
+            upg_img,
+            INSTALL_SENTINEL_PATH,
+            INSTALL_SENTINEL_BODY,
+            esp_extra_files=old_esp_files,
+            data_files={"OLIVEOS.TAG": b"OLIVE_OS_DATA_PARTITION\n", "UserNotes/keep.txt": user_note_body},
+        )
+        out6, ok6 = run_qemu(args.ovmf, Path(args.image), upg_img, ["stortest 0 upgrade", "shutdown"], timeout=150.0)
+        if not ok6 or "[STORTEST-UPGRADE] PASS" not in out6:
+            return fail("Scenario 6 (upgrade) failed", out6)
+        vok, vmsg = verify_repaired_or_upgraded(upg_img, str(m6["ext4_sha256"]), True, "upgrade-dual")
+        if not vok:
+            return fail(vmsg)
+
+    print("[INSTALLER TEST] PASS: all 6 scenarios verified (refusal, guards, corrupt GPT CRC, 4-core concurrent RW + fsck + reboot, repair, upgrade)!")
     return 0
 
 

@@ -2,6 +2,7 @@
 #include "../olive.h"
 #include <olive/ramfs.h>
 #include <olive/net.h>
+#include <olive/install_probe.h>
 
 /* ---- Shared RAMFS & Netd IPC Helpers (Compositor is sole broker) ---- */
 
@@ -1625,6 +1626,188 @@ static void run_stortest_disposable(u32 dev_id) {
     }
 }
 
+static void run_stortest_repair_upgrade_disposable(u32 dev_id, bool is_upgrade) {
+    const char *pfx = is_upgrade ? "[STORTEST-UPGRADE]" : "[STORTEST-REPAIR]";
+    u32 esp_vol = 0xFFFFFFFFU;
+    if (!is_disposable_qemu_disk(dev_id, "/OLIVE_DISPOSABLE_TEST_DISK.TAG",
+                                 "OLIVE_QEMU_DISPOSABLE_TEST_IMAGE\n", &esp_vol, pfx)) {
+        return;
+    }
+
+    static OliveStorageInfo s_si;
+    g_memset(&s_si, 0, sizeof(s_si));
+    if (sys_storage_info(INIT_CAP_SYSINFO, &s_si) != OLIVE_OK) {
+        u_print(pfx); u_print(" FAIL: storage info failed\n");
+        return;
+    }
+    u32 data_vol = 0xFFFFFFFFU;
+    for (u32 v = 0; v < s_si.vol_count; v++) {
+        if (s_si.vols[v].dev_id == dev_id && s_si.vols[v].is_olive_data) {
+            data_vol = v;
+            break;
+        }
+    }
+
+    static OliveInstallProbe s_probe;
+    olive_probe_existing_install(INIT_CAP_SYSINFO, esp_vol, data_vol, &s_probe);
+    if (is_upgrade) {
+        if (s_probe.state != OLIVE_INST_UPGRADE ||
+            !ipr_memeq(s_probe.installed_commit, "000000000000", 12)) {
+            u_print("[STORTEST-UPGRADE] FAIL: expected older image (000000000000), got state/summary: ");
+            u_print(s_probe.summary);
+            u_print("\n");
+            return;
+        }
+    } else {
+        if (s_probe.state != OLIVE_INST_CORRUPT) {
+            u_print("[STORTEST-REPAIR] FAIL: expected corrupt install, got state/summary: ");
+            u_print(s_probe.summary);
+            u_print("\n");
+            return;
+        }
+    }
+
+    /* Ensure /EFI and /EFI/OLIVE directories */
+    OliveStorPathReq emk; g_memset(&emk, 0, sizeof(emk)); emk.vol_id = esp_vol;
+    g_strcpy_lim(emk.path, "/EFI", sizeof(emk.path));
+    (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&emk);
+    g_strcpy_lim(emk.path, "/EFI/OLIVE", sizeof(emk.path));
+    (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&emk);
+
+    if (!is_upgrade) {
+        /* Exact repair sequence: unlink stale/corrupt Olive files before rewriting */
+        for (u32 i = 0; i < OLIVE_PROBE_MOD_CNT; i++) {
+            OliveStorPathReq un; g_memset(&un, 0, sizeof(un));
+            un.vol_id = esp_vol;
+            g_strcpy_lim(un.path, k_olive_probe_mods[i].dst_path, sizeof(un.path));
+            (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_UNLINK, (u64)&un);
+        }
+        OliveStorPathReq un2; g_memset(&un2, 0, sizeof(un2));
+        un2.vol_id = esp_vol;
+        g_strcpy_lim(un2.path, "/EFI/OLIVE/GRUB_40.TXT", sizeof(un2.path));
+        (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_UNLINK, (u64)&un2);
+        g_strcpy_lim(un2.path, "/loader/entries/olive-os.conf", sizeof(un2.path));
+        (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_UNLINK, (u64)&un2);
+    }
+
+    bool ok = true;
+    static u8 s_vbuf[32768];
+    for (u32 mi = 0; mi < OLIVE_PROBE_MOD_CNT; mi++) {
+        const OliveProbeMod *m = &k_olive_probe_mods[mi];
+        u64 msz = 0;
+        if (sys_boot_mod_info(INIT_CAP_SYSINFO, m->mod_idx, &msz) != OLIVE_OK || msz == 0) {
+            if (m->required) { ok = false; break; }
+            continue;
+        }
+        usize vsz = ((usize)msz + 4095U) & ~(usize)4095U;
+        i64 vc = sys_vmo_create(vsz);
+        u64 va = 0;
+        if (vc <= 0 || sys_vmo_map((u32)vc, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK) {
+            if (vc > 0) sys_cap_close((u32)vc);
+            ok = false; break;
+        }
+        if (sys_boot_mod_read(INIT_CAP_SYSINFO, m->mod_idx, (void *)(usize)va, (usize)msz) != (i64)msz) {
+            ok = false;
+        } else {
+            u32 off = 0;
+            while (off < (u32)msz) {
+                u32 chunk = (u32)msz - off;
+                if (chunk > 32768U) chunk = 32768U;
+                OliveStorWriteReq mwr; g_memset(&mwr, 0, sizeof(mwr));
+                mwr.vol_id = esp_vol; mwr.offset = off; mwr.len = chunk;
+                mwr.flags = (off == 0) ? (OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) : 0U;
+                mwr.buf_ptr = va + off;
+                g_strcpy_lim(mwr.path, m->dst_path, sizeof(mwr.path));
+                sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+                if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&mwr) != (i64)chunk) {
+                    ok = false; break;
+                }
+                off += chunk;
+            }
+            /* Read-back verification */
+            if (ok) {
+                const u8 *src = (const u8 *)(usize)va;
+                u32 voff = 0;
+                while (voff < (u32)msz) {
+                    u32 chunk = (u32)msz - voff;
+                    if (chunk > 32768U) chunk = 32768U;
+                    OliveStorReadReq rr; g_memset(&rr, 0, sizeof(rr));
+                    rr.vol_id = esp_vol; rr.offset = voff; rr.max_len = chunk;
+                    rr.buf_ptr = (u64)s_vbuf;
+                    g_strcpy_lim(rr.path, m->dst_path, sizeof(rr.path));
+                    sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+                    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&rr) != (i64)chunk ||
+                        !ipr_memeq(s_vbuf, src + voff, chunk)) {
+                        ok = false; break;
+                    }
+                    voff += chunk;
+                }
+            }
+        }
+        sys_vmo_unmap(va, vsz);
+        sys_cap_close((u32)vc);
+        if (!ok) break;
+    }
+
+    if (ok) {
+        g_strcpy_lim(emk.path, "/loader", sizeof(emk.path));
+        (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&emk);
+        g_strcpy_lim(emk.path, "/loader/entries", sizeof(emk.path));
+        (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&emk);
+        const char *conf = "title   Olive OS\nefi     /EFI/OLIVE/BOOTX64.EFI\n";
+        OliveStorWriteReq cw; g_memset(&cw, 0, sizeof(cw));
+        cw.vol_id = esp_vol; cw.len = (u32)u_strlen(conf);
+        cw.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; cw.buf_ptr = (u64)conf;
+        g_strcpy_lim(cw.path, "/loader/entries/olive-os.conf", sizeof(cw.path));
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&cw) < 0) ok = false;
+
+        const char *guide = "# Olive OS GRUB 40_custom entry\n";
+        OliveStorWriteReq gw; g_memset(&gw, 0, sizeof(gw));
+        gw.vol_id = esp_vol; gw.len = (u32)u_strlen(guide);
+        gw.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; gw.buf_ptr = (u64)guide;
+        g_strcpy_lim(gw.path, "/EFI/OLIVE/GRUB_40.TXT", sizeof(gw.path));
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&gw) < 0) ok = false;
+    }
+
+    if (ok && data_vol != 0xFFFFFFFFU) {
+        OliveDirEntry tst; ipr_zero(&tst, sizeof(tst));
+        if (!ipr_stat(INIT_CAP_SYSINFO, data_vol, "/OLIVEOS.TAG", &tst) || tst.is_dir || tst.size == 0) {
+            const char *tag = "OLIVE_OS_DATA_PARTITION\n";
+            OliveStorWriteReq tw; g_memset(&tw, 0, sizeof(tw));
+            tw.vol_id = data_vol; tw.len = (u32)u_strlen(tag);
+            tw.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; tw.buf_ptr = (u64)tag;
+            g_strcpy_lim(tw.path, "/OLIVEOS.TAG", sizeof(tw.path));
+            if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&tw) < 0) ok = false;
+        }
+    }
+
+    if (ok) {
+        OliveStorSyncReq sy = { .vol_id = 0xFFFFFFFFU, .dev_id = dev_id };
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_SYNC, (u64)&sy) != OLIVE_OK) ok = false;
+    }
+
+    if (ok) {
+        olive_probe_existing_install(INIT_CAP_SYSINFO, esp_vol, data_vol, &s_probe);
+        if (s_probe.state != OLIVE_INST_CURRENT || s_probe.missing_core != 0 ||
+            s_probe.corrupt_cnt != 0 || s_probe.buildid_matches != 1U) {
+            ok = false;
+            u_print(pfx); u_print(" FAIL: post-op probe not current: ");
+            u_print(s_probe.summary); u_print("\n");
+            return;
+        }
+        if (is_upgrade && u_strcmp(s_probe.installed_commit, s_probe.running_commit) != 0) {
+            u_print("[STORTEST-UPGRADE] FAIL: commit mismatch after upgrade\n");
+            return;
+        }
+    }
+
+    if (ok) {
+        u_print(pfx); u_print(" PASS\n");
+    } else {
+        u_print(pfx); u_print(" FAIL: write/verify/sync failed\n");
+    }
+}
+
 static void run_storguard_disposable(u32 dev_id, bool expect_corrupt) {
     u32 esp_vol = 0xFFFFFFFFU;
     if (expect_corrupt) {
@@ -1737,7 +1920,11 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
         break;
     case ACT_STOR_TEST:
         if (meta->needs_sysinfo) {
-            run_stortest_disposable((u32)act->val);
+            u32 dev_id = (u32)(act->val & 0xFF);
+            u32 mode = (u32)(act->val & 0x300);
+            if (mode == 0x100) run_stortest_repair_upgrade_disposable(dev_id, false);
+            else if (mode == 0x200) run_stortest_repair_upgrade_disposable(dev_id, true);
+            else run_stortest_disposable(dev_id);
         }
         break;
     case ACT_STOR_GUARD_TEST:

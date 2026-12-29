@@ -22,6 +22,7 @@ typedef struct {
     u64 data_byte_off;
     u32 total_clusters;
     bool read_only;
+    bool vol_dirty;
     bool fat_cache_valid;
     bool fat_cache_dirty;
     u32  fat_cache_sec;

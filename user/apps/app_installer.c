@@ -1,4 +1,5 @@
 #include "app_sdk.h"
+#include <olive/install_probe.h>
 
 /* ================= OLIVE OS SAFE DUAL-BOOT INSTALLER & PARTITION MANAGER =================
  * Isolated Ring 3 wizard (APP_INSTALLER). All mutating disk & partition calls
@@ -41,11 +42,12 @@ static const InstallModEntry k_install_mods[] = {
 };
 
 #define INSTALL_MOD_CNT ((u32)(sizeof(k_install_mods) / sizeof(k_install_mods[0])))
-#define MAX_LOG_LINES   18
+#define MAX_LOG_LINES   28
 
 /* State (static to avoid large Ring 3 stack frames) */
-static OliveStorageInfo g_si;
-static OliveDiskLayout  g_lay;
+static OliveStorageInfo  g_si;
+static OliveDiskLayout   g_lay;
+static OliveInstallProbe g_probe;
 static i32  g_step = INST_STEP_WELCOME;
 static u32  g_sel_disk = 0;
 static bool g_sel_is_gap = false;
@@ -54,6 +56,7 @@ static u64  g_new_size_mb = 512;
 static bool g_confirm_del = false;
 
 static i32  g_mode = INST_MODE_ESP_ONLY;
+static u32  g_action = OLIVE_ACT_INSTALL;
 static u32  g_opt_systemd = 0;
 static u32  g_opt_grub_guide = 1;
 static u32  g_opt_fallback = 0;
@@ -78,6 +81,8 @@ static u32  g_log_ok[MAX_LOG_LINES];
 
 /* Dynamic hit rects populated cleanly during draw() */
 static ARect g_r_next, g_r_back, g_r_refresh;
+static ARect g_r_quick_act;
+static ARect g_r_act_choice[2];
 static ARect g_r_disk[OLIVE_BLK_MAX_DEVS];
 static ARect g_r_seg_part[OLIVE_BLK_MAX_PARTS];
 static ARect g_r_seg_gap[OLIVE_BLK_MAX_GAPS];
@@ -116,10 +121,34 @@ static void scan_modules(void) {
     }
 }
 
+static void sync_action_for_probe(void) {
+    if (g_probe.state == OLIVE_INST_CORRUPT) {
+        g_action = OLIVE_ACT_REPAIR;
+    } else if (g_probe.state == OLIVE_INST_UPGRADE) {
+        if (g_action != OLIVE_ACT_UPGRADE && g_action != OLIVE_ACT_REPAIR) {
+            g_action = OLIVE_ACT_UPGRADE;
+        }
+    } else if (g_probe.state == OLIVE_INST_CURRENT) {
+        g_action = OLIVE_ACT_REPAIR;
+    } else {
+        g_action = OLIVE_ACT_INSTALL;
+    }
+}
+
+static bool inst_stat_exists(u32 vol_id, const char *path, u32 *size_out) {
+    if (vol_id == 0xFFFFFFFFU || !path || !g_shm->has_sysinfo) return false;
+    OliveDirEntry st;
+    a_memset(&st, 0, sizeof(st));
+    if (!ipr_stat(APP_CAP_SYSINFO, vol_id, path, &st) || st.is_dir) return false;
+    if (size_out) *size_out = st.size;
+    return true;
+}
+
 static void refresh_storage(void) {
     g_confirm_del = false;
     a_memset(&g_si, 0, sizeof(g_si));
     a_memset(&g_lay, 0, sizeof(g_lay));
+    a_memset(&g_probe, 0, sizeof(g_probe));
     if (!g_shm->has_sysinfo) return;
     sys_storage_info(APP_CAP_SYSINFO, &g_si);
     if (g_si.disk_count == 0) return;
@@ -151,7 +180,12 @@ static void refresh_storage(void) {
     } else {
         g_mode = INST_MODE_ESP_ONLY;
     }
-    g_opt_systemd = g_lay.esp_has_systemd_boot ? 1U : 0U;
+
+    olive_probe_existing_install(APP_CAP_SYSINFO, g_target_esp_vol, g_target_data_vol, &g_probe);
+    g_action = OLIVE_ACT_INSTALL;
+    sync_action_for_probe();
+
+    g_opt_systemd = (g_lay.esp_has_systemd_boot || g_probe.has_systemd_entry) ? 1U : 0U;
     if (g_lay.esp_bootx64_is_non_olive) g_opt_fallback = 0U;
 }
 
@@ -211,8 +245,19 @@ static const char *part_kind_label(u32 kind) {
     }
 }
 
+static const char *confirm_keyword(void) {
+    if (g_action == OLIVE_ACT_REPAIR) return "REPAIR";
+    if (g_action == OLIVE_ACT_UPGRADE) return "UPGRADE";
+    return "INSTALL";
+}
+
+static bool confirm_word_ok(void) {
+    return u_strcmp(g_confirm_text, confirm_keyword()) == 0 ||
+           u_strcmp(g_confirm_text, "INSTALL") == 0;
+}
+
 static bool confirm_is_ready(void) {
-    return g_safety_checked && u_strcmp(g_confirm_text, "INSTALL") == 0;
+    return g_safety_checked && confirm_word_ok();
 }
 
 static void draw_stepper(i32 w) {
@@ -258,6 +303,7 @@ static void draw_footer(i32 w, i32 h, bool show_back, bool show_next, const char
 }
 
 static void draw_step_welcome(i32 w, i32 h) {
+    g_r_quick_act = (ARect){ 0, 0, 0, 0 };
     i32 x = 22, cw = w - 44;
     aui_card(x, 58, cw, 118);
     agfx_fill_rrect(x + 20, 74, 54, 54, 14, g_th->accent_soft);
@@ -300,19 +346,54 @@ static void draw_step_welcome(i32 w, i32 h) {
 
     i32 by = 336, bh = h - by - 68;
     if (bh < 108) bh = 108;
-    aui_card(x, by, cw, bh);
-    agfx_draw_text(&g_font_ui14, x + 16, by + 14, "Before You Begin", g_th->text_primary);
-    agfx_draw_text(&g_font_ui12, x + 16, by + 40,
-                   "1. On your Intel N150 laptop, Olive OS never overwrites a non-Olive /EFI/BOOT/BOOTX64.EFI.",
-                   g_th->text_secondary);
-    agfx_draw_text(&g_font_ui12, x + 16, by + 62,
-                   "2. For a dedicated persistent data partition, leave free unallocated space (or shrink once in Linux GParted).",
-                   g_th->text_secondary);
-    agfx_draw_text(&g_font_ui12, x + 16, by + 84,
-                   "3. After install, pick Olive OS from systemd-boot, GRUB, or your UEFI boot menu (Esc / F12).",
-                   g_th->text_secondary);
+    if (g_probe.state != OLIVE_INST_NONE) {
+        u32 bcol = (g_probe.state == OLIVE_INST_CORRUPT) ? g_th->warn : g_th->ok;
+        agfx_fill_rrect(x, by, cw, bh, 12, g_th->card_bg);
+        agfx_stroke_rrect_thick(x, by, cw, bh, 12, 2, bcol);
+        const char *etitle = (g_probe.state == OLIVE_INST_CORRUPT)
+            ? "Partial / Corrupted Olive OS Installation Detected"
+            : ((g_probe.state == OLIVE_INST_UPGRADE)
+                ? "Older Olive OS Image Detected - Upgrade Available"
+                : "Olive OS Already Installed & Up To Date");
+        const char *esub = (g_probe.state == OLIVE_INST_CORRUPT)
+            ? "Repair mode is enabled automatically across all install modes. Linux & user data stay untouched."
+            : ((g_probe.state == OLIVE_INST_UPGRADE)
+                ? "Upgrade updates /EFI/OLIVE/ binaries in place while keeping your Linux & Olive Data files intact."
+                : "All boot binaries are verified. You can still run a Repair / Reinstall if needed.");
+        const char *qbtn = (g_probe.state == OLIVE_INST_CORRUPT)
+            ? "Repair Install ->"
+            : ((g_probe.state == OLIVE_INST_UPGRADE) ? "Upgrade Olive OS ->" : "Repair / Reinstall ->");
+        agfx_fill_rrect(x + 16, by + 16, 8, 22, 4, bcol);
+        agfx_draw_text(&g_font_ui14, x + 32, by + 18, etitle, bcol);
+        agfx_draw_text_trunc(&g_font_ui12, x + 16, by + 48, cw - 210, g_probe.summary, g_th->text_primary);
+        agfx_draw_text_trunc(&g_font_ui12, x + 16, by + 70, cw - 210, esub, g_th->text_secondary);
+        if (!g_lay.read_only && g_target_esp_vol != 0xFFFFFFFFU) {
+            g_r_quick_act = (ARect){ x + cw - 186, by + 46, 170, 34 };
+            aui_button(g_r_quick_act, qbtn, true, false);
+        }
+        if (bh >= 114) {
+            agfx_draw_text_trunc(&g_font_ui12, x + 16, by + 94, cw - 32,
+                                 "Use the button on the right to jump to confirmation, or click below to review partitions.",
+                                 g_th->text_muted);
+        }
+    } else {
+        aui_card(x, by, cw, bh);
+        agfx_draw_text(&g_font_ui14, x + 16, by + 14, "Before You Begin", g_th->text_primary);
+        agfx_draw_text(&g_font_ui12, x + 16, by + 40,
+                       "1. On your Intel N150 laptop, Olive OS never overwrites a non-Olive /EFI/BOOT/BOOTX64.EFI.",
+                       g_th->text_secondary);
+        agfx_draw_text(&g_font_ui12, x + 16, by + 62,
+                       "2. For a dedicated persistent data partition, leave free unallocated space (or shrink once in Linux GParted).",
+                       g_th->text_secondary);
+        agfx_draw_text(&g_font_ui12, x + 16, by + 84,
+                       "3. After install, pick Olive OS from systemd-boot, GRUB, or your UEFI boot menu (Esc / F12).",
+                       g_th->text_secondary);
+    }
 
-    draw_footer(w, h, false, true, "Get Started ->", g_si.disk_count > 0 && g_shm->has_sysinfo);
+    const char *nlabel = (g_probe.state == OLIVE_INST_CORRUPT)
+        ? "Choose Mode / Repair ->"
+        : ((g_probe.state == OLIVE_INST_UPGRADE) ? "Customize / Upgrade ->" : "Get Started ->");
+    draw_footer(w, h, false, true, nlabel, g_si.disk_count > 0 && g_shm->has_sysinfo);
 }
 
 static void draw_step_partitions(i32 w, i32 h) {
@@ -505,8 +586,10 @@ static void draw_step_partitions(i32 w, i32 h) {
 }
 
 static void draw_step_dualboot(i32 w, i32 h) {
+    g_r_quick_act = (ARect){ 0, 0, 0, 0 };
+    g_r_act_choice[0] = g_r_act_choice[1] = (ARect){ 0, 0, 0, 0 };
     i32 x = 22, cw = w - 44;
-    aui_card(x, 62, cw, 78);
+    aui_card(x, 58, cw, 74);
     char el[96]; usize ep = 0;
     a_append(el, &ep, sizeof(el), "Target ESP: ");
     a_append(el, &ep, sizeof(el), g_si.disks[g_sel_disk].name);
@@ -514,15 +597,15 @@ static void draw_step_dualboot(i32 w, i32 h) {
     ep += a_fmt_u64(el + ep, sizeof(el) - ep, g_lay.esp_part_idx);
     a_append(el, &ep, sizeof(el), "  |  Existing bootloaders: ");
     a_append(el, &ep, sizeof(el), g_lay.esp_bootloaders[0] ? g_lay.esp_bootloaders : "(empty)");
-    agfx_draw_text(&g_font_ui14, x + 16, 76, el, g_th->text_primary);
-    agfx_draw_text(&g_font_ui12, x + 16, 106,
+    agfx_draw_text(&g_font_ui14, x + 16, 72, el, g_th->text_primary);
+    agfx_draw_text(&g_font_ui12, x + 16, 100,
                    g_lay.esp_bootx64_is_non_olive
                        ? "Non-Olive /EFI/BOOT/BOOTX64.EFI detected — fallback overwrite is LOCKED OFF for Linux safety."
                        : "Existing ESP boot entries stay untouched. Olive installs cleanly into /EFI/OLIVE/.",
                    g_lay.esp_bootx64_is_non_olive ? g_th->warn : g_th->ok);
 
     /* Mode cards */
-    i32 gap = 12, mw = (cw - gap * 2) / 3, my = 156;
+    i32 gap = 12, mw = (cw - gap * 2) / 3, my = 144;
     static const char *mt[3] = { "Dual-Boot + Data", "ESP Coexist Only", "Dedicated Blank Disk" };
     static const char *md[3] = { "ESP /EFI/OLIVE/ + Olive FAT32", "Zero repartition; /EFI/OLIVE/", "Only for empty new disks" };
     bool men[3] = {
@@ -532,17 +615,44 @@ static void draw_step_dualboot(i32 w, i32 h) {
     };
     for (i32 i = 0; i < 3; i++) {
         i32 mx = x + i * (mw + gap);
-        g_r_mode[i] = (ARect){ mx, my, mw, 78 };
+        g_r_mode[i] = (ARect){ mx, my, mw, 72 };
         bool act = (g_mode == i);
-        agfx_fill_rrect(mx, my, mw, 78, 10, act ? g_th->sel_bg : g_th->card_bg);
-        agfx_stroke_rrect_thick(mx, my, mw, 78, 10, act ? 2 : 1, act ? g_th->accent : g_th->border_subtle);
-        agfx_draw_text(&g_font_ui14, mx + 14, my + 18, mt[i], men[i] ? (act ? g_th->accent_text : g_th->text_primary) : g_th->text_muted);
-        agfx_draw_text(&g_font_ui12, mx + 14, my + 46, md[i], g_th->text_secondary);
+        agfx_fill_rrect(mx, my, mw, 72, 10, act ? g_th->sel_bg : g_th->card_bg);
+        agfx_stroke_rrect_thick(mx, my, mw, 72, 10, act ? 2 : 1, act ? g_th->accent : g_th->border_subtle);
+        agfx_draw_text(&g_font_ui14, mx + 14, my + 16, mt[i], men[i] ? (act ? g_th->accent_text : g_th->text_primary) : g_th->text_muted);
+        agfx_draw_text(&g_font_ui12, mx + 14, my + 42, md[i], g_th->text_secondary);
+    }
+
+    i32 opt_y = 228;
+    if (g_probe.state != OLIVE_INST_NONE) {
+        u32 strip_col = (g_probe.state == OLIVE_INST_CORRUPT) ? g_th->warn : g_th->ok;
+        agfx_fill_rrect(x, 228, cw, 50, 10, g_th->card_bg);
+        agfx_stroke_rrect(x, 228, cw, 50, 10, strip_col);
+        if (g_probe.state == OLIVE_INST_CORRUPT) {
+            agfx_draw_text(&g_font_ui12, x + 14, 237,
+                           "Repair Active (all modes): corrupted/missing Olive files will be unlinked and rewritten.",
+                           g_th->warn);
+            agfx_draw_text_trunc(&g_font_ui12, x + 14, 255, cw - 28, g_probe.summary, g_th->text_secondary);
+        } else if (g_probe.state == OLIVE_INST_UPGRADE) {
+            agfx_draw_text_trunc(&g_font_ui12, x + 14, 245, cw - 360, g_probe.summary, g_th->ok);
+            g_r_act_choice[0] = (ARect){ x + cw - 344, 238, 162, 30 };
+            g_r_act_choice[1] = (ARect){ x + cw - 174, 238, 160, 30 };
+            aui_button(g_r_act_choice[0], "Upgrade Older Image", g_action == OLIVE_ACT_UPGRADE, false);
+            aui_button(g_r_act_choice[1], "Repair / Reinstall", g_action == OLIVE_ACT_REPAIR, false);
+        } else {
+            agfx_draw_text(&g_font_ui12, x + 14, 237,
+                           "Current build already installed - proceeding will verify & repair /EFI/OLIVE/.",
+                           g_th->ok);
+            agfx_draw_text_trunc(&g_font_ui12, x + 14, 255, cw - 28, g_probe.summary, g_th->text_secondary);
+        }
+        opt_y = 288;
     }
 
     /* Bootloader toggles */
-    aui_card(x, 252, cw, 198);
-    agfx_draw_text(&g_font_ui14, x + 16, 266, "Bootloader & Entry Options", g_th->text_primary);
+    i32 opt_h = h - opt_y - 66;
+    if (opt_h < 168) opt_h = 168;
+    aui_card(x, opt_y, cw, opt_h);
+    agfx_draw_text(&g_font_ui14, x + 16, opt_y + 12, "Bootloader & Entry Options", g_th->text_primary);
 
     struct { const char *lbl; bool on; bool locked; ARect *rect; } opts[4] = {
         { "[x]  Install Olive OS binaries into /EFI/OLIVE/ (always required)", true, true, NULL },
@@ -554,7 +664,7 @@ static void draw_step_dualboot(i32 w, i32 h) {
           g_opt_fallback != 0, g_lay.esp_bootx64_is_non_olive != 0, &g_r_chk_fb },
     };
     for (i32 i = 0; i < 4; i++) {
-        i32 oy = 300 + i * 34;
+        i32 oy = opt_y + 42 + i * 32;
         if (opts[i].rect) {
             *opts[i].rect = (ARect){ x + 16, oy, cw - 32, 26 };
             agfx_fill_rrect(x + 16, oy + 4, 18, 18, 4, opts[i].on ? g_th->accent : g_th->card_bg_alt);
@@ -570,24 +680,50 @@ static void draw_step_dualboot(i32 w, i32 h) {
 }
 
 static void draw_step_confirm(i32 w, i32 h) {
+    g_r_quick_act = (ARect){ 0, 0, 0, 0 };
+    g_r_act_choice[0] = g_r_act_choice[1] = (ARect){ 0, 0, 0, 0 };
     i32 x = 22, cw = w - 44, gap = 14, colw = (cw - gap) / 2;
     aui_card(x, 62, colw, 250);
-    agfx_draw_text(&g_font_ui14, x + 16, 78, "Will Be Written", g_th->accent);
+    const char *whead = (g_action == OLIVE_ACT_REPAIR)
+        ? "Will Be Repaired"
+        : ((g_action == OLIVE_ACT_UPGRADE) ? "Will Be Upgraded" : "Will Be Written");
+    agfx_draw_text(&g_font_ui14, x + 16, 78, whead, g_th->accent);
     i32 wy = 108;
-    agfx_draw_text(&g_font_ui12, x + 16, wy, "- /EFI/OLIVE/ (11 boot files, verified)", g_th->text_primary); wy += 22;
-    if (g_opt_systemd) { agfx_draw_text(&g_font_ui12, x + 16, wy, "- /loader/entries/olive-os.conf", g_th->text_primary); wy += 22; }
+    if (g_action == OLIVE_ACT_REPAIR) {
+        agfx_draw_text(&g_font_ui12, x + 16, wy, "- Clean stale/corrupt /EFI/OLIVE/ files", g_th->text_primary); wy += 22;
+        agfx_draw_text(&g_font_ui12, x + 16, wy, "- Rewrite & verify all 11 boot files", g_th->text_primary); wy += 22;
+    } else if (g_action == OLIVE_ACT_UPGRADE) {
+        char chg[64]; usize cp = 0;
+        a_append(chg, &cp, sizeof(chg), "- Upgrade ");
+        a_append(chg, &cp, sizeof(chg), g_probe.installed_commit[0] ? g_probe.installed_commit : "old");
+        a_append(chg, &cp, sizeof(chg), " -> ");
+        a_append(chg, &cp, sizeof(chg), g_probe.running_commit[0] ? g_probe.running_commit : "current");
+        agfx_draw_text_trunc(&g_font_ui12, x + 16, wy, colw - 28, chg, g_th->ok); wy += 22;
+        agfx_draw_text(&g_font_ui12, x + 16, wy, "- Update & verify all 11 /EFI/OLIVE/ files", g_th->text_primary); wy += 22;
+    } else {
+        agfx_draw_text(&g_font_ui12, x + 16, wy, "- /EFI/OLIVE/ (11 boot files, verified)", g_th->text_primary); wy += 22;
+    }
+    if (g_opt_systemd) {
+        agfx_draw_text(&g_font_ui12, x + 16, wy,
+                       g_action == OLIVE_ACT_REPAIR ? "- Repair /loader/entries/olive-os.conf" : "- /loader/entries/olive-os.conf",
+                       g_th->text_primary);
+        wy += 22;
+    }
     if (g_opt_grub_guide) { agfx_draw_text(&g_font_ui12, x + 16, wy, "- /EFI/OLIVE/GRUB_40.TXT", g_th->text_primary); wy += 22; }
     if (g_opt_fallback && !g_lay.esp_bootx64_is_non_olive) {
         agfx_draw_text(&g_font_ui12, x + 16, wy, "- /EFI/BOOT/BOOTX64.EFI", g_th->text_primary); wy += 22;
     }
     if (g_mode == INST_MODE_DUAL_FULL && g_target_data_vol != 0xFFFFFFFFU) {
-        agfx_draw_text(&g_font_ui12, x + 16, wy, "- Olive Data /WELCOME.TXT marker", g_th->text_primary);
+        const char *dline = (g_action == OLIVE_ACT_REPAIR)
+            ? "- Restore /OLIVEOS.TAG (keep user files)"
+            : ((g_action == OLIVE_ACT_UPGRADE) ? "- Keep Olive Data user files intact" : "- Olive Data /WELCOME.TXT marker");
+        agfx_draw_text(&g_font_ui12, x + 16, wy, dline, g_th->text_primary);
     }
 
     aui_card(x + colw + gap, 62, colw, 250);
     agfx_draw_text(&g_font_ui14, x + colw + gap + 16, 78, "Untouched & Protected", g_th->ok);
     i32 py = 108;
-    for (u32 i = 0; i < g_lay.part_count && py < 292; i++) {
+    for (u32 i = 0; i < g_lay.part_count && py < 270; i++) {
         const OlivePartEntry *pe = &g_lay.parts[i];
         if (!pe->is_protected) continue;
         char pl[64]; usize pp = 0;
@@ -600,6 +736,10 @@ static void draw_step_confirm(i32 w, i32 h) {
     }
     if (g_lay.esp_bootx64_is_non_olive) {
         agfx_draw_text(&g_font_ui12, x + colw + gap + 16, py, "- Existing /EFI/BOOT/BOOTX64.EFI", g_th->text_secondary);
+        py += 22;
+    }
+    if (g_target_data_vol != 0xFFFFFFFFU && g_action != OLIVE_ACT_INSTALL && py < 292) {
+        agfx_draw_text(&g_font_ui12, x + colw + gap + 16, py, "- Your files in Olive Data partition", g_th->ok);
     }
 
     /* Confirmation gate */
@@ -611,15 +751,23 @@ static void draw_step_confirm(i32 w, i32 h) {
     agfx_draw_text(&g_font_ui12, x + 44, 354,
                    "I verified my Linux partitions above are protected and will remain untouched.", g_th->text_primary);
 
-    agfx_draw_text(&g_font_ui12, x + 16, 392, "Type INSTALL below to confirm:", g_th->text_secondary);
+    char prompt[64]; usize prp = 0;
+    a_append(prompt, &prp, sizeof(prompt), "Type ");
+    a_append(prompt, &prp, sizeof(prompt), confirm_keyword());
+    if (g_action != OLIVE_ACT_INSTALL) a_append(prompt, &prp, sizeof(prompt), " (or INSTALL)");
+    a_append(prompt, &prp, sizeof(prompt), " below to confirm:");
+    agfx_draw_text(&g_font_ui12, x + 16, 392, prompt, g_th->text_secondary);
     g_r_typebox = (ARect){ x + 16, 414, 220, 32 };
     agfx_fill_rrect(g_r_typebox.x, g_r_typebox.y, g_r_typebox.w, g_r_typebox.h, 7, g_th->card_bg_alt);
     agfx_stroke_rrect(g_r_typebox.x, g_r_typebox.y, g_r_typebox.w, g_r_typebox.h, 7,
-                      u_strcmp(g_confirm_text, "INSTALL") == 0 ? g_th->ok : g_th->accent);
+                      confirm_word_ok() ? g_th->ok : g_th->accent);
     agfx_draw_text(&g_font_mono13, g_r_typebox.x + 10, g_r_typebox.y + 8,
                    g_confirm_len ? g_confirm_text : "", g_th->text_primary);
 
-    draw_footer(w, h, true, true, "Install Olive OS", confirm_is_ready());
+    const char *blbl = (g_action == OLIVE_ACT_REPAIR)
+        ? "Repair Olive OS"
+        : ((g_action == OLIVE_ACT_UPGRADE) ? "Upgrade Olive OS" : "Install Olive OS");
+    draw_footer(w, h, true, true, blbl, confirm_is_ready());
 }
 
 static void draw_step_install(i32 w, i32 h) {
@@ -627,9 +775,24 @@ static void draw_step_install(i32 w, i32 h) {
     g_r_done_files = g_r_done_reboot = (ARect){ 0, 0, 0, 0 };
 
     aui_card(x, 62, cw, 74);
-    const char *hdr = g_install_done
-        ? (g_install_ok ? "Olive OS Installed & Verified!" : "Installation Stopped With Error")
-        : "Installing Olive OS (Byte-for-Byte Verified)...";
+    const char *hdr = NULL;
+    if (g_install_done) {
+        if (g_install_ok) {
+            hdr = (g_action == OLIVE_ACT_REPAIR)
+                ? "Olive OS Repaired & Verified!"
+                : ((g_action == OLIVE_ACT_UPGRADE) ? "Olive OS Upgraded & Verified!" : "Olive OS Installed & Verified!");
+        } else {
+            hdr = (g_action == OLIVE_ACT_REPAIR)
+                ? "Repair Stopped With Error"
+                : ((g_action == OLIVE_ACT_UPGRADE) ? "Upgrade Stopped With Error" : "Installation Stopped With Error");
+        }
+    } else {
+        hdr = (g_action == OLIVE_ACT_REPAIR)
+            ? "Repairing Olive OS (Byte-for-Byte Verified)..."
+            : ((g_action == OLIVE_ACT_UPGRADE)
+                ? "Upgrading Olive OS (Byte-for-Byte Verified)..."
+                : "Installing Olive OS (Byte-for-Byte Verified)...");
+    }
     agfx_draw_text(&g_font_ui17, x + 16, 76, hdr,
                    g_install_done ? (g_install_ok ? g_th->ok : g_th->danger) : g_th->text_primary);
     i32 pbw = cw - 32;
@@ -638,9 +801,13 @@ static void draw_step_install(i32 w, i32 h) {
     if (fw > pbw) fw = pbw;
     if (fw > 4) agfx_fill_rrect(x + 16, 110, fw, 10, 5, g_install_ok || !g_install_done ? g_th->accent : g_th->danger);
 
-    aui_card(x, 150, cw, h - 294);
+    i32 log_h = h - 294;
+    aui_card(x, 150, cw, log_h);
+    i32 max_vis = (log_h - 20) / 16;
+    if (max_vis < 1) max_vis = 1;
+    i32 start_i = (g_log_cnt > max_vis) ? (g_log_cnt - max_vis) : 0;
     i32 ly = 162;
-    for (i32 i = 0; i < g_log_cnt && ly + 16 < h - 150; i++) {
+    for (i32 i = start_i; i < g_log_cnt && ly + 16 < 150 + log_h; i++) {
         u32 c = (g_log_ok[i] == 1) ? g_th->ok : ((g_log_ok[i] == 2) ? g_th->danger : g_th->text_secondary);
         agfx_draw_text_trunc(&g_font_mono13, x + 14, ly, cw - 28, g_log[i], c);
         ly += 16;
@@ -683,7 +850,30 @@ static void inst_step_tick(u64 now_ns) {
     if (ph == 0) {
         (void)rpc_stor_mkdir(g_target_esp_vol, "/EFI");
         (void)rpc_stor_mkdir(g_target_esp_vol, "/EFI/OLIVE");
-        log_push("[OK]   Prepared /EFI/OLIVE/ on ESP", 1);
+        if (g_action == OLIVE_ACT_REPAIR || g_probe.state == OLIVE_INST_CORRUPT) {
+            log_push("[INFO] Repair mode: removing stale/corrupt /EFI/OLIVE/ files...", 0);
+            for (u32 i = 0; i < INSTALL_MOD_CNT; i++) {
+                (void)rpc_stor_unlink(g_target_esp_vol, k_install_mods[i].dst_path);
+            }
+            (void)rpc_stor_unlink(g_target_esp_vol, "/EFI/OLIVE/GRUB_40.TXT");
+            if (g_opt_systemd || g_probe.systemd_corrupt) {
+                (void)rpc_stor_unlink(g_target_esp_vol, "/loader/entries/olive-os.conf");
+            }
+            if (g_opt_fallback && !g_lay.esp_bootx64_is_non_olive) {
+                (void)rpc_stor_unlink(g_target_esp_vol, "/EFI/BOOT/BOOTX64.EFI");
+            }
+            log_push("[OK]   Cleaned stale Olive boot files for repair", 1);
+        } else if (g_action == OLIVE_ACT_UPGRADE) {
+            char uline[80]; usize up = 0;
+            a_append(uline, &up, sizeof(uline), "[INFO] Upgrading Olive OS (");
+            a_append(uline, &up, sizeof(uline), g_probe.installed_commit[0] ? g_probe.installed_commit : "old");
+            a_append(uline, &up, sizeof(uline), " -> ");
+            a_append(uline, &up, sizeof(uline), g_probe.running_commit[0] ? g_probe.running_commit : "current");
+            a_append(uline, &up, sizeof(uline), ") in /EFI/OLIVE/");
+            log_push(uline, 0);
+        } else {
+            log_push("[OK]   Prepared /EFI/OLIVE/ on ESP", 1);
+        }
     } else if (ph >= 1 && ph <= INSTALL_MOD_CNT) {
         const InstallModEntry *me = &k_install_mods[ph - 1];
         u32 bytes = 0;
@@ -694,8 +884,13 @@ static void inst_step_tick(u64 now_ns) {
             a_append(line, &lp, sizeof(line), "[OK]   ");
             a_append(line, &lp, sizeof(line), me->dst_path);
             a_append(line, &lp, sizeof(line), " (");
-            lp += a_fmt_u64(line + lp, sizeof(line) - lp, bytes / 1024U);
-            a_append(line, &lp, sizeof(line), " KiB verified)");
+            if (bytes < 1024U) {
+                lp += a_fmt_u64(line + lp, sizeof(line) - lp, bytes);
+                a_append(line, &lp, sizeof(line), " B verified)");
+            } else {
+                lp += a_fmt_u64(line + lp, sizeof(line) - lp, bytes / 1024U);
+                a_append(line, &lp, sizeof(line), " KiB verified)");
+            }
             log_push(line, 1);
         } else if (rc == OLIVE_ERR_NOTFOUND &&
                    (me->mod_idx == OLIVE_MOD_RTW_FW ||
@@ -762,21 +957,64 @@ static void inst_step_tick(u64 now_ns) {
         }
     } else if (ph == INSTALL_MOD_CNT + 4) {
         if (g_mode == INST_MODE_DUAL_FULL && g_target_data_vol != 0xFFFFFFFFU) {
-            const char *welcome = "Welcome to persistent Olive OS storage!\nFiles in /mnt/olive survive reboots.\n";
-            (void)rpc_stor_write(g_target_data_vol, "/WELCOME.TXT", 0,
-                                 welcome, (u32)u_strlen(welcome), OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC);
+            u32 tsz = 0;
+            if (!inst_stat_exists(g_target_data_vol, "/OLIVEOS.TAG", &tsz) || tsz == 0) {
+                const char *tag = "OLIVE_OS_DATA_PARTITION\n";
+                (void)rpc_stor_write(g_target_data_vol, "/OLIVEOS.TAG", 0,
+                                     tag, (u32)u_strlen(tag), OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC);
+                log_push("[OK]   Restored /OLIVEOS.TAG on Olive Data", 1);
+            }
+            u32 wsz = 0;
+            if (!inst_stat_exists(g_target_data_vol, "/WELCOME.TXT", &wsz)) {
+                const char *welcome = "Welcome to persistent Olive OS storage!\nFiles in /mnt/olive survive reboots.\n";
+                (void)rpc_stor_write(g_target_data_vol, "/WELCOME.TXT", 0,
+                                     welcome, (u32)u_strlen(welcome), OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC);
+            }
         }
         i64 sy = rpc_stor_sync(0xFFFFFFFFU, g_sel_disk);
-        log_push(sy == OLIVE_OK ? "[OK]   Flushed disk cache (Linux partitions untouched!)" : "[FAIL] sync failed",
-                 sy == OLIVE_OK ? 1 : 2);
+        bool ok_final = (sy == OLIVE_OK);
+        if (sy == OLIVE_OK) {
+            olive_probe_existing_install(APP_CAP_SYSINFO, g_target_esp_vol, g_target_data_vol, &g_probe);
+            if (g_probe.state == OLIVE_INST_CURRENT) {
+                if (g_action == OLIVE_ACT_REPAIR) {
+                    log_push("[OK]   Repaired & verified (Linux & data untouched!)", 1);
+                } else if (g_action == OLIVE_ACT_UPGRADE) {
+                    log_push("[OK]   Upgraded & verified (Linux & data untouched!)", 1);
+                } else {
+                    log_push("[OK]   Flushed disk cache (Linux partitions untouched!)", 1);
+                }
+            } else {
+                log_push("[OK]   Flushed disk cache (Linux partitions untouched!)", 1);
+                if (g_probe.summary[0]) log_push(g_probe.summary, 0);
+            }
+        } else {
+            char sline[80]; usize sp = 0;
+            a_append(sline, &sp, sizeof(sline), "[FAIL] sync failed (rc=");
+            sp += a_fmt_i64(sline + sp, sizeof(sline) - sp, sy);
+            a_append(sline, &sp, sizeof(sline), ")");
+            log_push(sline, 2);
+            u_print("[INSTALLER] ");
+            u_print(sline);
+            u_print("\n");
+        }
         g_installing = false;
         g_install_done = true;
-        g_install_ok = (sy == OLIVE_OK);
+        g_install_ok = ok_final;
         app_set_tick(0);
     }
 
     g_install_phase++;
     app_request_redraw();
+}
+
+static void start_install_now(void) {
+    g_step = INST_STEP_INSTALL;
+    g_installing = true;
+    g_install_done = false;
+    g_install_ok = false;
+    g_install_phase = 0;
+    g_log_cnt = 0;
+    app_set_tick(60);
 }
 
 static void inst_key(u32 key, u32 mods) {
@@ -786,6 +1024,10 @@ static void inst_key(u32 key, u32 mods) {
         return;
     }
     if (g_step != INST_STEP_CONFIRM) return;
+    if (key == '\n' || key == '\r') {
+        if (confirm_is_ready()) start_install_now();
+        return;
+    }
     if (key == '\b' || key == 127) {
         if (g_confirm_len > 0) g_confirm_text[--g_confirm_len] = 0;
     } else if (key >= 'a' && key <= 'z' && g_confirm_len + 1 < sizeof(g_confirm_text)) {
@@ -806,18 +1048,28 @@ static void inst_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, 
         g_install_done = false;
         return;
     }
+    if (g_step == INST_STEP_WELCOME && g_r_quick_act.w > 0 && apt_in(x, y, g_r_quick_act)) {
+        if (!g_lay.read_only && g_target_esp_vol != 0xFFFFFFFFU) {
+            if (g_probe.state == OLIVE_INST_UPGRADE) g_action = OLIVE_ACT_UPGRADE;
+            else g_action = OLIVE_ACT_REPAIR;
+            g_safety_checked = false;
+            g_confirm_text[0] = 0;
+            g_confirm_len = 0;
+            g_step = INST_STEP_CONFIRM;
+        }
+        return;
+    }
     if (g_r_next.w > 0 && apt_in(x, y, g_r_next)) {
         if (g_step == INST_STEP_WELCOME && g_si.disk_count > 0) g_step = INST_STEP_PARTITIONS;
         else if (g_step == INST_STEP_PARTITIONS && !g_lay.read_only && g_target_esp_vol != 0xFFFFFFFFU) g_step = INST_STEP_DUALBOOT;
-        else if (g_step == INST_STEP_DUALBOOT && g_target_esp_vol != 0xFFFFFFFFU) g_step = INST_STEP_CONFIRM;
-        else if (g_step == INST_STEP_CONFIRM && confirm_is_ready()) {
-            g_step = INST_STEP_INSTALL;
-            g_installing = true;
-            g_install_done = false;
-            g_install_ok = false;
-            g_install_phase = 0;
-            g_log_cnt = 0;
-            app_set_tick(60);
+        else if (g_step == INST_STEP_DUALBOOT && g_target_esp_vol != 0xFFFFFFFFU) {
+            sync_action_for_probe();
+            g_safety_checked = false;
+            g_confirm_text[0] = 0;
+            g_confirm_len = 0;
+            g_step = INST_STEP_CONFIRM;
+        } else if (g_step == INST_STEP_CONFIRM && confirm_is_ready()) {
+            start_install_now();
         }
         return;
     }
@@ -890,10 +1142,20 @@ static void inst_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, 
             return;
         }
     } else if (g_step == INST_STEP_DUALBOOT) {
-        if (apt_in(x, y, g_r_mode[0]) && g_target_esp_vol != 0xFFFFFFFFU && g_target_data_vol != 0xFFFFFFFFU) g_mode = 0;
-        else if (apt_in(x, y, g_r_mode[1]) && g_target_esp_vol != 0xFFFFFFFFU) g_mode = 1;
-        else if (apt_in(x, y, g_r_mode[2]) && g_lay.is_blank) g_mode = 2;
-        else if (apt_in(x, y, g_r_chk_sd)) g_opt_systemd ^= 1U;
+        if (apt_in(x, y, g_r_mode[0]) && g_target_esp_vol != 0xFFFFFFFFU && g_target_data_vol != 0xFFFFFFFFU) {
+            g_mode = 0;
+            sync_action_for_probe();
+        } else if (apt_in(x, y, g_r_mode[1]) && g_target_esp_vol != 0xFFFFFFFFU) {
+            g_mode = 1;
+            sync_action_for_probe();
+        } else if (apt_in(x, y, g_r_mode[2]) && g_lay.is_blank) {
+            g_mode = 2;
+            sync_action_for_probe();
+        } else if (g_probe.state == OLIVE_INST_UPGRADE && g_r_act_choice[0].w > 0 && apt_in(x, y, g_r_act_choice[0])) {
+            g_action = OLIVE_ACT_UPGRADE;
+        } else if (g_probe.state == OLIVE_INST_UPGRADE && g_r_act_choice[1].w > 0 && apt_in(x, y, g_r_act_choice[1])) {
+            g_action = OLIVE_ACT_REPAIR;
+        } else if (apt_in(x, y, g_r_chk_sd)) g_opt_systemd ^= 1U;
         else if (apt_in(x, y, g_r_chk_grub)) g_opt_grub_guide ^= 1U;
         else if (apt_in(x, y, g_r_chk_fb) && !g_lay.esp_bootx64_is_non_olive) g_opt_fallback ^= 1U;
     } else if (g_step == INST_STEP_CONFIRM) {

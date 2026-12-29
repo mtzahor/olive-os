@@ -124,6 +124,7 @@ typedef struct {
     u8   out_cyc;
     u8  *dma_buf;
     u64  dma_phys;
+    bool no_sync_cache;
     char model[48];
 } MscDev;
 
@@ -736,9 +737,40 @@ static bool msc_blk_flush(void *ctx) {
     MscDev *m = (MscDev *)ctx;
     XhciCtrl *c = m->ctrl;
     if (!m->active || !c) return false;
+    if (m->no_sync_cache) return true;
     u8 cdb[10] = { 0x35U, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    u8 rs[6] = { 0x03U, 0, 0, 0, 18, 0 };
+    bool ok = false;
     xhci_io_acquire(c);
-    bool ok = msc_scsi_cmd_locked(m, cdb, 10, NULL, 0, false, NULL, 4000U);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        u8 csw_st = 0xFF;
+        if (msc_scsi_cmd_locked(m, cdb, 10, NULL, 0, false, &csw_st, 4000U)) {
+            ok = true;
+            break;
+        }
+        if (csw_st == 1U) {
+            u8 sense[18];
+            memset(sense, 0, sizeof(sense));
+            if (msc_scsi_read_locked(m, rs, 6, sense, 18, NULL, 1000U)) {
+                u8 sk = sense[2] & 0x0FU;
+                u8 asc = sense[12];
+                if (sk == 0x06U) { /* UNIT ATTENTION: retry once */
+                    continue;
+                }
+                if (sk == 0x05U || sk == 0x00U) { /* ILLEGAL REQUEST / NO SENSE */
+                    kprintf("[xHCI%u] MSC sync cache unsupported (sk=0x%x asc=0x%x) - write-through\n",
+                            c->index, sk, asc);
+                    m->no_sync_cache = true;
+                    ok = true;
+                    break;
+                }
+                kprintf("[xHCI%u] MSC sync FAIL (sk=0x%x asc=0x%x)\n", c->index, sk, asc);
+                break;
+            }
+        }
+        kprintf("[xHCI%u] MSC sync FAIL (csw_st=0x%x)\n", c->index, csw_st);
+        break;
+    }
     xhci_io_release(c);
     return ok;
 }
