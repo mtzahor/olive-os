@@ -93,6 +93,7 @@ REQUIRED_MARKERS = [
     "posix-if-ok",
     "[DESKTOP] Reaped ",
     "[PWR] Reaped ",
+    "[PWR] Flushed ",
     "posix-arith=42",
     "b2xpdmU=",
     "VI(1)",

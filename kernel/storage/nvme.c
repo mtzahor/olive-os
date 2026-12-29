@@ -234,6 +234,9 @@ static bool nvme_blk_flush(void *ctx) {
                                  &c->iosq_tail, &c->iocq_head, &c->iocq_phase,
                                  &cmd, 4000U);
     spin_unlock_irqrestore(&c->lock, flags);
+    if (!ok) {
+        kprintf("[NVMe] ctrl%u ns%u FLUSH FAIL\n", c->index, ns->nsid);
+    }
     return ok;
 }
 

@@ -236,6 +236,7 @@ static bool copy_to_user(Process *p, u64 user_va, const void *src, usize len) {
 static NORETURN void do_acpi_poweroff(void) {
     bootlog_watchdog_disable();
     sched_shutdown_reap_all("poweroff");
+    (void)blk_sync_all_for_shutdown("poweroff");
     cli();
     apic_broadcast_halt();
 
@@ -297,6 +298,7 @@ static NORETURN void do_acpi_reboot_mode(u64 mode) {
         kpanic("test panic requested via savelog/testpanic");
     }
     sched_shutdown_reap_all("reboot");
+    (void)blk_sync_all_for_shutdown("reboot");
     if (mode == OLIVE_REBOOT_TEST_CORRUPT) {
         bootlog_test_corrupt_and_reset();
     }

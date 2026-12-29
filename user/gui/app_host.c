@@ -1626,6 +1626,75 @@ static void run_stortest_disposable(u32 dev_id) {
     }
 }
 
+static void run_stortest_flush_poweroff_disposable(u32 dev_id) {
+    u32 esp_vol = 0xFFFFFFFFU;
+    if (!is_disposable_qemu_disk(dev_id, "/OLIVE_DISPOSABLE_TEST_DISK.TAG",
+                                 "OLIVE_QEMU_DISPOSABLE_TEST_IMAGE\n", &esp_vol, "[STORTEST-FLUSH]")) {
+        return;
+    }
+
+    static OliveStorageInfo s_si;
+    g_memset(&s_si, 0, sizeof(s_si));
+    if (sys_storage_info(INIT_CAP_SYSINFO, &s_si) != OLIVE_OK) {
+        u_print("[STORTEST-FLUSH] FAIL: storage info failed\n");
+        return;
+    }
+    u32 data_vol = 0xFFFFFFFFU;
+    for (u32 v = 0; v < s_si.vol_count; v++) {
+        if (s_si.vols[v].dev_id == dev_id && !s_si.vols[v].read_only && s_si.vols[v].is_olive_data) {
+            data_vol = v;
+            break;
+        }
+    }
+    if (data_vol == 0xFFFFFFFFU) {
+        u_print("[STORTEST-FLUSH] FAIL: no writable OLIVE-DATA volume found\n");
+        return;
+    }
+
+    OliveStorPathReq mk;
+    g_memset(&mk, 0, sizeof(mk));
+    mk.vol_id = data_vol;
+    g_strcpy_lim(mk.path, "/FlushTest", sizeof(mk.path));
+    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&mk) != OLIVE_OK) {
+        u_print("[STORTEST-FLUSH] FAIL: mkdir /FlushTest failed\n");
+        return;
+    }
+
+    /* Write 20 KiB multi-cluster file + marker WITHOUT calling OLIVE_STOR_OP_SYNC */
+    static u8 s_buf[20480];
+    for (u32 i = 0; i < (u32)sizeof(s_buf); i++) {
+        s_buf[i] = (u8)((i * 37U + 11U) & 0xFFU);
+    }
+    OliveStorWriteReq wr;
+    g_memset(&wr, 0, sizeof(wr));
+    wr.vol_id = data_vol;
+    wr.offset = 0;
+    wr.len = (u32)sizeof(s_buf);
+    wr.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC;
+    wr.buf_ptr = (u64)s_buf;
+    g_strcpy_lim(wr.path, "/FlushTest/ImmediatePoweroff.bin", sizeof(wr.path));
+    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&wr) != (i64)sizeof(s_buf)) {
+        u_print("[STORTEST-FLUSH] FAIL: write ImmediatePoweroff.bin failed\n");
+        return;
+    }
+
+    static const char k_marker[] = "POWEROFF_FLUSH_PERSIST_OK\n";
+    g_memset(&wr, 0, sizeof(wr));
+    wr.vol_id = data_vol;
+    wr.offset = 0;
+    wr.len = (u32)(sizeof(k_marker) - 1U);
+    wr.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC;
+    wr.buf_ptr = (u64)k_marker;
+    g_strcpy_lim(wr.path, "/FlushTest/Marker.txt", sizeof(wr.path));
+    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&wr) != (i64)(sizeof(k_marker) - 1U)) {
+        u_print("[STORTEST-FLUSH] FAIL: write Marker.txt failed\n");
+        return;
+    }
+
+    u_print("[STORTEST-FLUSH] WROTE_UNSYNCED_POWEROFF_NOW\n");
+    sys_poweroff(INIT_CAP_SYSINFO);
+}
+
 static void run_stortest_repair_upgrade_disposable(u32 dev_id, bool is_upgrade) {
     const char *pfx = is_upgrade ? "[STORTEST-UPGRADE]" : "[STORTEST-REPAIR]";
     u32 esp_vol = 0xFFFFFFFFU;
@@ -1924,6 +1993,7 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
             u32 mode = (u32)(act->val & 0x300);
             if (mode == 0x100) run_stortest_repair_upgrade_disposable(dev_id, false);
             else if (mode == 0x200) run_stortest_repair_upgrade_disposable(dev_id, true);
+            else if (mode == 0x300) run_stortest_flush_poweroff_disposable(dev_id);
             else run_stortest_disposable(dev_id);
         }
         break;

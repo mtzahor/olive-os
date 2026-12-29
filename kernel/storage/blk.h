@@ -68,6 +68,7 @@ i64  blk_mkdir(u32 vol_id, const char *path);
 i64  blk_unlink(u32 vol_id, const char *path);
 i64  blk_rename(u32 vol_id, const char *old_path, const char *new_path);
 i64  blk_sync(u32 vol_id, u32 dev_id);
+bool blk_sync_all_for_shutdown(const char *reason);
 
 i64  blk_part_create(const OlivePartCreateReq *req);
 i64  blk_part_delete(u32 dev_id, u32 part_idx);

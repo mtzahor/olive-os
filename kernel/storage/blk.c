@@ -700,7 +700,7 @@ i64 blk_sync(u32 vol_id, u32 dev_id) {
             MountedVol snap;
             Fat32Vol *fv = NULL;
             if (vol_acquire(i, false, &snap, &fv) != OLIVE_OK) continue;
-            if (dev_id < OLIVE_BLK_MAX_DEVS && snap.dev_id != dev_id) {
+            if (snap.read_only || (dev_id < OLIVE_BLK_MAX_DEVS && snap.dev_id != dev_id)) {
                 vol_release(i);
                 continue;
             }
@@ -712,9 +712,17 @@ i64 blk_sync(u32 vol_id, u32 dev_id) {
             vol_release(i);
         }
         if (dev_id < g_dev_count) {
-            if (!blk_flush(&g_devs[dev_id])) {
+            if (!g_devs[dev_id].read_only && !blk_flush(&g_devs[dev_id])) {
                 kprintf("[BLK]  flush dev%u (%s) FAIL\n", dev_id, g_devs[dev_id].name);
                 last_rc = OLIVE_ERR_FAULT;
+            }
+        } else {
+            for (u32 d = 0; d < g_dev_count; d++) {
+                if (g_devs[d].read_only) continue;
+                if (!blk_flush(&g_devs[d])) {
+                    kprintf("[BLK]  flush dev%u (%s) FAIL\n", d, g_devs[d].name);
+                    last_rc = OLIVE_ERR_FAULT;
+                }
             }
         }
         return last_rc;
@@ -728,6 +736,70 @@ i64 blk_sync(u32 vol_id, u32 dev_id) {
     }
     vol_release(vol_id);
     return res;
+}
+
+static bool blk_sync_arrays(MountedVol *vols, u32 vol_cnt, BlkDevice *devs, u32 dev_cnt,
+                            const char *reason, bool use_locks) {
+    u32 vols_synced = 0;
+    u32 vols_dirty = 0;
+    u32 vol_fails = 0;
+    u32 devs_flushed = 0;
+    u32 dev_fails = 0;
+    const char *why = reason ? reason : "poweroff";
+
+    /* Phase 1: flush every active writable filesystem volume */
+    for (u32 i = 0; i < vol_cnt; i++) {
+        MountedVol snap;
+        Fat32Vol *fv = NULL;
+        if (use_locks) {
+            if (vol_acquire(i, false, &snap, &fv) != OLIVE_OK) continue;
+        } else {
+            if (!vols[i].active || vols[i].fs_type != OLIVE_FS_FAT32 || !vols[i].fs_ctx) continue;
+            snap = vols[i];
+            fv = (Fat32Vol *)vols[i].fs_ctx;
+        }
+        if (snap.read_only) {
+            if (use_locks) vol_release(i);
+            continue;
+        }
+        bool was_dirty = (fv->vol_dirty || fv->fat_cache_dirty);
+        i64 rc = fat32_sync(fv);
+        if (rc != OLIVE_OK) {
+            vol_fails++;
+            kprintf("[PWR] ERROR: failed to flush writable volume vol%u \"%s\" on %s (rc=%ld)\n",
+                    snap.vol_id, snap.label,
+                    (snap.dev_id < dev_cnt) ? devs[snap.dev_id].name : "?", rc);
+        } else {
+            vols_synced++;
+            if (was_dirty) vols_dirty++;
+        }
+        if (use_locks) vol_release(i);
+    }
+
+    /* Phase 2: flush every writable block device cache */
+    for (u32 d = 0; d < dev_cnt; d++) {
+        if (devs[d].read_only) continue;
+        if (!blk_flush(&devs[d])) {
+            dev_fails++;
+            kprintf("[PWR] ERROR: failed to flush drive cache on dev%u (%s)\n",
+                    d, devs[d].name);
+        } else {
+            devs_flushed++;
+        }
+    }
+
+    if (vol_fails > 0 || dev_fails > 0) {
+        kprintf("[PWR] WARNING: storage flush before %s incomplete (%u volume failure(s), %u drive cache failure(s))\n",
+                why, vol_fails, dev_fails);
+        return false;
+    }
+    kprintf("[PWR] Flushed %u writable volume(s) (%u dirty) and %u drive cache(s) before %s\n",
+            vols_synced, vols_dirty, devs_flushed, why);
+    return true;
+}
+
+bool blk_sync_all_for_shutdown(const char *reason) {
+    return blk_sync_arrays(g_vols, g_vol_count, g_devs, g_dev_count, reason, true);
 }
 
 i64 blk_part_create(const OlivePartCreateReq *req) {
@@ -866,7 +938,22 @@ typedef struct {
     u8 *data;
     u32 sec_sz;
     u32 sec_cnt;
+    bool fail_write;
+    bool fail_flush;
+    u32 flush_calls;
 } MemBlkCtx;
+
+static inline void st_wr16(u8 *p, u16 v) {
+    p[0] = (u8)(v & 0xFFU);
+    p[1] = (u8)((v >> 8) & 0xFFU);
+}
+
+static inline void st_wr32(u8 *p, u32 v) {
+    p[0] = (u8)(v & 0xFFU);
+    p[1] = (u8)((v >> 8) & 0xFFU);
+    p[2] = (u8)((v >> 16) & 0xFFU);
+    p[3] = (u8)((v >> 24) & 0xFFU);
+}
 
 static bool mem_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
     MemBlkCtx *m = (MemBlkCtx *)ctx;
@@ -877,9 +964,102 @@ static bool mem_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
 
 static bool mem_blk_write(void *ctx, u64 lba, u32 count, const void *buf) {
     MemBlkCtx *m = (MemBlkCtx *)ctx;
+    if (m->fail_write) return false;
     if (lba + count > m->sec_cnt) return false;
     memcpy(m->data + lba * m->sec_sz, buf, (usize)count * m->sec_sz);
     return true;
+}
+
+static bool mem_blk_flush(void *ctx) {
+    MemBlkCtx *m = (MemBlkCtx *)ctx;
+    m->flush_calls++;
+    return !m->fail_flush;
+}
+
+static bool blk_shutdown_flush_selftest(void) {
+    const u32 img_sz = 128U * 512U;
+    u8 *img = (u8 *)kzalloc(img_sz);
+    if (!img) return false;
+
+    /* Minimal 64 KiB FAT32 with FSInfo at sector 1 so fat32_sync writes FSInfo */
+    st_wr16(img + 11, 512);
+    img[13] = 1;
+    st_wr16(img + 14, 2);
+    img[16] = 1;
+    st_wr16(img + 17, 0);
+    st_wr32(img + 32, 128);
+    st_wr32(img + 36, 2);
+    st_wr32(img + 44, 2);
+    st_wr16(img + 48, 1);
+    memcpy(img + 71, "SYNCTEST   ", 11);
+    st_wr16(img + 510, 0xAA55);
+
+    u8 *fsi = img + 512;
+    st_wr32(fsi + 0, 0x41615252U);
+    st_wr32(fsi + 484, 0x61417272U);
+    st_wr32(fsi + 488, 0xFFFFFFFFU);
+    st_wr32(fsi + 492, 0xFFFFFFFFU);
+    st_wr32(fsi + 508, 0xAA550000U);
+
+    u8 *fat = img + 2U * 512U;
+    st_wr32(fat + 0 * 4, 0x0FFFFFF8U);
+    st_wr32(fat + 1 * 4, 0x0FFFFFFFU);
+    st_wr32(fat + 2 * 4, 0x0FFFFFFFU);
+
+    MemBlkCtx mc = { img, 512, 128, false, false, 0 };
+    BlkDevice dev;
+    memset(&dev, 0, sizeof(dev));
+    dev.dev_id = 0;
+    dev.sector_size = 512;
+    dev.sector_count = 128;
+    dev.read_only = false;
+    s_copy(dev.name, "mock0", sizeof(dev.name));
+    dev.ctx = &mc;
+    dev.read_fn = mem_blk_read;
+    dev.write_fn = mem_blk_write;
+    dev.flush_fn = mem_blk_flush;
+
+    Fat32Vol vol;
+    bool ok = false;
+    if (!fat32_mount_ctx(&dev, 0, img_sz, &vol)) goto out;
+
+    MountedVol mvol;
+    memset(&mvol, 0, sizeof(mvol));
+    mvol.active = true;
+    mvol.vol_id = 0;
+    mvol.dev_id = 0;
+    mvol.fs_type = OLIVE_FS_FAT32;
+    mvol.read_only = false;
+    s_copy(mvol.label, "SYNCTEST", sizeof(mvol.label));
+    mvol.fs_ctx = &vol;
+
+    static const u8 payload[] = "FLUSH_TEST";
+    u32 payload_len = (u32)(sizeof(payload) - 1U);
+    if (fat32_write_file(&vol, "/TEST.TXT", 0, payload, payload_len,
+                         OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != (i64)payload_len) goto out;
+    if (!vol.vol_dirty) goto out;
+
+    /* 1. Drive flush failure -> blk_sync_arrays returns false, vol stays dirty */
+    mc.fail_flush = true;
+    if (blk_sync_arrays(&mvol, 1, &dev, 1, "selftest", false)) goto out;
+    if (!vol.vol_dirty) goto out;
+
+    /* 2. FSInfo write failure -> fat32_sync returns FAULT, vol stays dirty */
+    mc.fail_flush = false;
+    mc.fail_write = true;
+    if (fat32_sync(&vol) != OLIVE_ERR_FAULT) goto out;
+    if (!vol.vol_dirty) goto out;
+
+    /* 3. Healthy flush -> blk_sync_arrays returns true, clears dirty, flushes device */
+    mc.fail_write = false;
+    mc.flush_calls = 0;
+    if (!blk_sync_arrays(&mvol, 1, &dev, 1, "selftest", false)) goto out;
+    if (vol.vol_dirty || mc.flush_calls == 0) goto out;
+
+    ok = true;
+out:
+    kfree(img);
+    return ok;
 }
 
 bool blk_selftest(void) {
@@ -887,13 +1067,13 @@ bool blk_selftest(void) {
     if (!mem) return false;
     for (u32 i = 0; i < 8192; i++) mem[i] = (u8)(i * 13U + 7U);
 
-    MemBlkCtx m512 = { mem, 512, 16 };
+    MemBlkCtx m512 = { mem, 512, 16, false, false, 0 };
     BlkDevice d512;
     memset(&d512, 0, sizeof(d512));
     d512.sector_size = 512; d512.sector_count = 16; d512.read_only = false;
     d512.ctx = &m512; d512.read_fn = mem_blk_read; d512.write_fn = mem_blk_write;
 
-    MemBlkCtx m4096 = { mem, 4096, 2 };
+    MemBlkCtx m4096 = { mem, 4096, 2, false, false, 0 };
     BlkDevice d4096;
     memset(&d4096, 0, sizeof(d4096));
     d4096.sector_size = 4096; d4096.sector_count = 2; d4096.read_only = false;
@@ -917,6 +1097,7 @@ bool blk_selftest(void) {
     if (!ok) { kprintf("[TEST] blk_read/write_bytes FAIL\n"); return false; }
 
     if (!fat32_selftest()) { kprintf("[TEST] fat32_selftest FAIL\n"); return false; }
+    if (!blk_shutdown_flush_selftest()) { kprintf("[TEST] blk_shutdown_flush_selftest FAIL\n"); return false; }
     if (!gpt_selftest()) { kprintf("[TEST] gpt_selftest FAIL\n"); return false; }
     if (!ufs_selftest()) { kprintf("[TEST] ufs_selftest FAIL\n"); return false; }
     return true;

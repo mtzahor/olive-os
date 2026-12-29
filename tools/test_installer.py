@@ -601,7 +601,7 @@ def run_qemu(ovmf: str, boot_img: Path, target_img: Path, cmds: list[str], timeo
                         continue
                     if prev.endswith(" upgrade") and "[STORTEST-UPGRADE]" not in full:
                         continue
-                    if prev.startswith("stortest") and not prev.endswith(" repair") and not prev.endswith(" upgrade") and "[STORTEST]" not in full:
+                    if prev.startswith("stortest") and not prev.endswith(" repair") and not prev.endswith(" upgrade") and not prev.endswith(" flush") and "[STORTEST]" not in full:
                         continue
                     if prev.startswith("storguardtest") and "[STORGUARD]" not in full:
                         continue
@@ -609,11 +609,11 @@ def run_qemu(ovmf: str, boot_img: Path, target_img: Path, cmds: list[str], timeo
                     c = cmds[idx]
                     proc.stdin.write((c + "\n").encode("ascii"))
                     proc.stdin.flush()
-                    if c == "shutdown":
+                    if c == "shutdown" or c.endswith(" flush"):
                         sent_shutdown_at = time.monotonic()
                     idx += 1
                     last_send = time.monotonic()
-            if sent_shutdown_at is not None and time.monotonic() - sent_shutdown_at > 10.0:
+            if sent_shutdown_at is not None and time.monotonic() - sent_shutdown_at > 15.0:
                 break
         if sent_shutdown_at is not None:
             try:
@@ -882,7 +882,56 @@ def main() -> int:
         if not vok:
             return fail(vmsg)
 
-    print("[INSTALLER TEST] PASS: all 6 scenarios verified (refusal, guards, corrupt GPT CRC, 4-core concurrent RW + fsck + reboot, repair, upgrade)!")
+        # ---- Scenario 7: Write unsynced data + immediate kernel poweroff flush + verify ----
+        print("[INSTALLER TEST] 7/7 Write unsynced data, immediate poweroff flush, FSInfo/fsck & reboot...")
+        flush_img = d / "flush_poweroff.img"
+        m7 = create_simulated_linux_disk(
+            flush_img,
+            INSTALL_SENTINEL_PATH,
+            INSTALL_SENTINEL_BODY,
+            data_files={"OLIVEOS.TAG": b"OLIVE_OS_DATA_PARTITION\n"},
+        )
+        out7, ok7 = run_qemu(args.ovmf, Path(args.image), flush_img, ["stortest 0 flush"], timeout=120.0)
+        if not ok7:
+            return fail("Scenario 7 (flush poweroff) did not exit cleanly with code 0", out7)
+        if "[STORTEST-FLUSH] WROTE_UNSYNCED_POWEROFF_NOW" not in out7:
+            return fail("Scenario 7 did not write unsynced data and trigger immediate poweroff", out7)
+        post_flush = out7.split("[STORTEST-FLUSH] WROTE_UNSYNCED_POWEROFF_NOW", 1)[1]
+        if "[PWR] Flushed " not in post_flush or "dirty)" not in post_flush or "drive cache(s) before poweroff" not in post_flush:
+            return fail("Scenario 7 missing kernel poweroff flush summary line", out7)
+        if "[PWR] ERROR:" in post_flush or "[PWR] WARNING:" in post_flush:
+            return fail("Scenario 7 reported unexpected poweroff flush errors/warnings", out7)
+
+        raw7 = flush_img.read_bytes()
+        got_ext4_7 = hashlib.sha256(raw7[P2_START * SECTOR_SIZE : (P2_END + 1) * SECTOR_SIZE]).hexdigest()
+        if got_ext4_7 != str(m7["ext4_sha256"]):
+            return fail("Scenario 7: LINUX EXT4 PARTITION WAS MODIFIED!")
+        gok7, gmsg7, parts7 = parse_gpt(raw7)
+        if not gok7 or len(parts7) != 3:
+            return fail(f"Scenario 7: GPT validation failed: {gmsg7} parts={len(parts7)}")
+        p3_7 = raw7[int(parts7[2]["first"]) * SECTOR_SIZE : (int(parts7[2]["last"]) + 1) * SECTOR_SIZE]
+        fs7 = Fat32Reader(p3_7)
+        if fs7.read_file("/FlushTest/Marker.txt") != b"POWEROFF_FLUSH_PERSIST_OK\n":
+            return fail("Scenario 7: /FlushTest/Marker.txt missing or mismatched after immediate poweroff")
+        want_bin = bytes(((i * 37 + 11) & 0xFF) for i in range(20480))
+        got_bin = fs7.read_file("/FlushTest/ImmediatePoweroff.bin")
+        if got_bin != want_bin:
+            return fail(f"Scenario 7: /FlushTest/ImmediatePoweroff.bin mismatch (got {None if got_bin is None else len(got_bin)}B, want {len(want_bin)}B)")
+        ok_f7, msg_f7 = verify_fat32_fsck(p3_7, "flush-p3-OLIVE-DATA", args.require_fsck_fat)
+        if not ok_f7:
+            return fail(msg_f7)
+
+        out7b, ok7b = run_qemu(
+            args.ovmf, Path(args.image), flush_img,
+            ["cat /mnt/olive/FlushTest/Marker.txt", "ls /mnt/olive/FlushTest", "shutdown"],
+            timeout=90.0,
+        )
+        if not ok7b:
+            return fail("Scenario 7 Boot 2 did not exit cleanly with code 0", out7b)
+        if "POWEROFF_FLUSH_PERSIST_OK" not in out7b or "ImmediatePoweroff.bin" not in out7b:
+            return fail("Scenario 7 Boot 2 failed to read flushed files from /mnt/olive", out7b)
+
+    print("[INSTALLER TEST] PASS: all 7 scenarios verified (refusal, guards, corrupt GPT CRC, 4-core concurrent RW + fsck + reboot, repair, upgrade, immediate poweroff flush)!")
     return 0
 
 

@@ -1465,6 +1465,7 @@ i64 fat32_sync(Fat32Vol *vol) {
         kmutex_unlock(&vol->lock);
         return OLIVE_ERR_FAULT;
     }
+    bool fsi_ok = true;
     if (vol->fsinfo_sector > 0 && vol->fsinfo_sector < vol->reserved_sectors) {
         u8 fsi[512];
         memset(fsi, 0, sizeof(fsi));
@@ -1474,13 +1475,18 @@ i64 fat32_sync(Fat32Vol *vol) {
         wr32(fsi + 492, vol->next_free_cluster);
         wr32(fsi + 508, 0xAA550000U);
         u64 off = vol->part_byte_off + (u64)vol->fsinfo_sector * (u64)vol->bytes_per_sector;
-        (void)blk_write_bytes(vol->dev, off, fsi, 512);
+        if (!blk_write_bytes(vol->dev, off, fsi, 512)) {
+            fsi_ok = false;
+        }
         if (vol->fsinfo_sector == 1U && vol->reserved_sectors >= 8U) {
             u64 boff = vol->part_byte_off + 7ULL * (u64)vol->bytes_per_sector;
-            (void)blk_write_bytes(vol->dev, boff, fsi, 512);
+            if (!blk_write_bytes(vol->dev, boff, fsi, 512)) {
+                fsi_ok = false;
+            }
         }
     }
-    bool ok = blk_flush(vol->dev);
+    bool flush_ok = blk_flush(vol->dev);
+    bool ok = fsi_ok && flush_ok;
     if (ok) vol->vol_dirty = false;
     kmutex_unlock(&vol->lock);
     return ok ? OLIVE_OK : OLIVE_ERR_FAULT;
