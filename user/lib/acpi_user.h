@@ -3,7 +3,9 @@
 #include <olive/types.h>
 #include <olive/acpi.h>
 
-#define UACPI_MAX_DEVS 48U
+#define UACPI_MAX_DEVS       256U
+#define UACPI_MAX_EC_REGIONS 8U
+#define UACPI_MAX_EC_FIELDS  128U
 
 #define UACPI_DEV_OTHER     0U
 #define UACPI_DEV_BATTERY   1U
@@ -26,6 +28,32 @@ typedef struct {
 } UAcpiDevice;
 
 typedef struct {
+    char name[5];
+    u8   byte_off;
+    u8   bit_off;
+    u8   bit_len;
+} UAcpiEcField;
+
+typedef struct {
+    i16 rsoc;
+    i16 rem_lo;
+    i16 rem_hi;
+    i16 full_lo;
+    i16 full_hi;
+    i16 design_lo;
+    i16 design_hi;
+    i16 state;
+    i16 chg_bit;
+    i16 dischg_bit;
+    i16 full_bit;
+    i16 ac_bit;
+    i16 volt_lo;
+    i16 volt_hi;
+    i16 rate_lo;
+    i16 rate_hi;
+} UAcpiBatMap;
+
+typedef struct {
     u8 present;
     u8 typa;
     u8 typb;
@@ -38,6 +66,18 @@ typedef struct {
     u32             thermal_zones;
     u32             power_resources;
     u32             processors;
+    u8              has_battery;
+    u8              has_ac;
+    u8              has_ec;
+    u8              has_lid;
+    char            ec_regions[UACPI_MAX_EC_REGIONS][5];
+    u8              ec_region_base[UACPI_MAX_EC_REGIONS];
+    u32             ec_region_count;
+    UAcpiEcField    ec_fields[UACPI_MAX_EC_FIELDS];
+    u32             ec_field_count;
+    UAcpiBatMap     bat_map;
+    u8              bat_map_init;
+    u8              pad_aml[3];
     UAcpiSleepState sleep[6]; /* S0..S5 */
     u32             aml_bytes_parsed;
     u32             tables_parsed;
@@ -61,13 +101,20 @@ typedef struct {
     u8   has_ac_dev;
     u8   has_lid;
     u8   ec_status;
+    u8   cap_valid;
+    u16  rem_cap;
+    u16  full_cap;
+    u16  voltage_mv;
+    u8   volt_valid;
     u8   pad;
     char source[24];
     char status_text[24];
+    char diag_reg[32];
 } UAcpiBattery;
 
 void        uacpi_decode_eisa_id(u32 eisa, char out[8]);
 void        uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out);
+void        uacpi_resolve_bat_map(UAcpiAmlSummary *aml);
 bool        uacpi_query(u32 sysinfo_cap, UAcpiState *out);
 bool        uacpi_poll_power_button(u32 sysinfo_cap, OliveAcpiTelemetry *out_tel);
 void        uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out);

@@ -123,6 +123,9 @@ typedef struct {
     bool ec_present;
     u16  ec_cmd_port;
     u16  ec_data_port;
+    bool dsdt_has_ec;
+    u16  dsdt_ec_cmd_port;
+    u16  dsdt_ec_data_port;
 } AcpiInfo;
 
 void acpi_init(u64 rsdp_phys);

@@ -3416,6 +3416,32 @@ void rtw89_wifi_disconnect(void) {
     strncpy(g_rtw.conn_status, "Disconnected", sizeof(g_rtw.conn_status) - 1);
 }
 
+void rtw89_wifi_fill_status(OliveWifiCtl *ctl) {
+    if (!ctl) return;
+    memset(ctl->pass, 0, sizeof(ctl->pass));
+    memset(ctl->ssid, 0, sizeof(ctl->ssid));
+    memset(ctl->status, 0, sizeof(ctl->status));
+    ctl->hw_found = g_rtw.found ? 1U : 0U;
+    ctl->hw_ready = (g_rtw.found && g_rtw.stage2_ok) ? 1U : 0U;
+    ctl->connected = g_rtw.connected ? 1U : 0U;
+    ctl->channel = g_rtw.connected ? g_rtw.assoc_ch : g_rtw.cur_channel;
+    ctl->security = g_rtw.connected ? g_rtw.assoc_sec : 0U;
+    ctl->rssi_dbm = g_rtw.connected ? g_rtw.assoc_rssi : 0;
+    ctl->ap_count = (u8)(g_scan_ap_count > 255U ? 255U : g_scan_ap_count);
+    if (g_rtw.connected) {
+        strncpy(ctl->ssid, g_rtw.assoc_ssid, sizeof(ctl->ssid) - 1);
+        strncpy(ctl->status, "Connected", sizeof(ctl->status) - 1);
+    } else if (!g_rtw.found) {
+        strncpy(ctl->status, "No Wi-Fi adapter detected", sizeof(ctl->status) - 1);
+    } else if (!g_rtw.stage2_ok) {
+        strncpy(ctl->status, g_rtw.stage2_err[0] ? g_rtw.stage2_err : "Wi-Fi initializing", sizeof(ctl->status) - 1);
+    } else if (g_rtw.conn_status[0]) {
+        strncpy(ctl->status, g_rtw.conn_status, sizeof(ctl->status) - 1);
+    } else {
+        strncpy(ctl->status, "Ready", sizeof(ctl->status) - 1);
+    }
+}
+
 bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, usize err_cap) {
     if (!g_rtw.found || !g_rtw.stage2_ok) {
         rtw89_set_conn_msg(err_out, err_cap, "WiFi hardware not ready (Stage 2 required)");

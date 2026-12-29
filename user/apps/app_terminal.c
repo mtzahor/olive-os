@@ -1012,7 +1012,7 @@ static void cmd_faultstorm(void) {
 static int find_app_id(const char *s) {
     static const char *names[APP_COUNT] = {
         "terminal","monitor","files","notes","calc","browser","appearance",
-        "clock","paint","calendar","converter","2048","mines","snake","crashlab","bench3d"
+        "clock","paint","calendar","converter","2048","mines","snake","crashlab","bench3d","wifi"
     };
     for (int i = 0; i < APP_COUNT; i++) if (u_strcmp(s, names[i]) == 0) return i;
     return -1;

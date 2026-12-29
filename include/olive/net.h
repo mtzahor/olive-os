@@ -40,9 +40,18 @@ typedef struct {
 
 #define OLIVE_WIFI_OP_CONNECT    1
 #define OLIVE_WIFI_OP_DISCONNECT 2
+#define OLIVE_WIFI_OP_STATUS     3
 
 typedef struct {
     u32  op;
+    u8   hw_found;
+    u8   hw_ready;
+    u8   connected;
+    u8   channel;
+    u8   security;   /* 0=OPEN,1=WEP,2=WPA,3=WPA2,4=WPA3,5=WPA2/3 */
+    i8   rssi_dbm;
+    u8   ap_count;
+    u8   pad0;
     char ssid[33];
     char pass[65];
     char status[96];

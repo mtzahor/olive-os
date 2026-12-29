@@ -1027,16 +1027,20 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
     }
 
     case SYS_WIFI_CTL: {
-        CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE, &s);
-        if (rc != OLIVE_OK) return rc;
         OliveWifiCtl ctl;
         if (!copy_from_user(proc, &ctl, a1, sizeof(ctl))) return OLIVE_ERR_FAULT;
+        u32 req_rights = (ctl.op == OLIVE_WIFI_OP_STATUS) ? RIGHT_READ : RIGHT_WRITE;
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, req_rights, &s);
+        if (rc != OLIVE_OK) return rc;
         ctl.ssid[sizeof(ctl.ssid) - 1] = 0;
         ctl.pass[sizeof(ctl.pass) - 1] = 0;
         memset(ctl.status, 0, sizeof(ctl.status));
         i64 ret = OLIVE_OK;
-        if (ctl.op == OLIVE_WIFI_OP_CONNECT) {
+        if (ctl.op == OLIVE_WIFI_OP_STATUS) {
+            rtw89_wifi_fill_status(&ctl);
+            ret = OLIVE_OK;
+        } else if (ctl.op == OLIVE_WIFI_OP_CONNECT) {
             bool ok = rtw89_wifi_connect(ctl.ssid, ctl.pass, ctl.status, sizeof(ctl.status));
             ret = ok ? OLIVE_OK : OLIVE_ERR_AGAIN;
         } else if (ctl.op == OLIVE_WIFI_OP_DISCONNECT) {

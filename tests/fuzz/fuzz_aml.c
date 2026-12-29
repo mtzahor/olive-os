@@ -31,6 +31,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     for (u32 i = 0; i < sum.dev_count; i++) {
         if (sum.devs[i].name[15] != 0 || sum.devs[i].hid[15] != 0) abort();
     }
+    if (sum.ec_region_count > UACPI_MAX_EC_REGIONS) abort();
+    if (sum.ec_field_count > UACPI_MAX_EC_FIELDS) abort();
+    for (u32 i = 0; i < sum.ec_field_count; i++) {
+        if (sum.ec_fields[i].name[4] != 0) abort();
+    }
+    uacpi_resolve_bat_map(&sum);
 
     char out[2048];
     (void)uacpi_fmt_devices(&sum, out, sizeof(out));

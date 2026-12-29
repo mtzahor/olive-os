@@ -198,7 +198,8 @@ APPS_SRCS := \
 	user/apps/app_converter.c \
 	user/apps/app_games.c \
 	user/apps/app_crashlab.c \
-	user/apps/app_bench3d.c
+	user/apps/app_bench3d.c \
+	user/apps/app_wifi.c
 
 APPS_OBJS := \
 	$(BUILD)/user/crt0.o \
@@ -252,7 +253,7 @@ QEMU_FLAGS := \
 	-drive format=raw,file=$(IMAGE_OUT) \
 	-no-reboot
 
-.PHONY: all clean clean-symbols run run-headless test bootlog-test shots info fetch-fw fuzz fault-test security-audit tls-test commit-stamp
+.PHONY: all clean clean-symbols run run-headless test bootlog-test shots info fetch-fw fuzz fault-test security-audit tls-test acpi-test commit-stamp
 
 all: $(IMAGE_OUT)
 
@@ -408,6 +409,16 @@ tls-test:
 		-o $(BUILD)/tests/test_tls_x509
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
 		$(BUILD)/tests/test_tls_x509
+
+acpi-test:
+	@mkdir -p $(BUILD)/tests
+	sed 's|#include "../olive.h"|#include "olive.h"|' user/lib/acpi_user.c > $(BUILD)/tests/acpi_user_host.c
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-Iinclude -Iuser/lib -Itests/fuzz/mocks \
+		tests/test_acpi_aml.c $(BUILD)/tests/acpi_user_host.c \
+		-o $(BUILD)/tests/test_acpi_aml
+	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
+		$(BUILD)/tests/test_acpi_aml
 
 security-audit: $(IMAGE_OUT)
 	python3 tools/security_audit.py --sarif $(BUILD)/security-audit.sarif

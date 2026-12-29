@@ -845,6 +845,7 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
 
     case RPC_NET_DHCP:
         if (!meta->needs_net || !g_has_netd) break;
+        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
         if (netd_dhcp_acquire(&g_net_status, rep.err, sizeof(rep.err))) {
             g_memcpy(a->shm->rpc_buf, &g_net_status, sizeof(OliveNetStatus));
             a->shm->net_status = g_net_status;
@@ -854,6 +855,7 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
         } else {
             rep.status = OLIVE_ERR_AGAIN;
         }
+        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
         break;
 
     case RPC_NET_FETCH:
@@ -889,6 +891,7 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
             g_memcpy(&ctl, a->shm->rpc_buf, sizeof(ctl));
             sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
             i64 rc = sys_wifi_ctl(INIT_CAP_SYSINFO, &ctl);
+            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
             g_memset(ctl.pass, 0, sizeof(ctl.pass));
             g_memcpy(a->shm->rpc_buf, &ctl, sizeof(ctl));
             a->shm->rpc_len = sizeof(ctl);

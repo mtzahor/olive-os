@@ -361,6 +361,38 @@ static bool skip_aml_pkg_length(const u8 *b, u32 len, u32 *pos) {
     return true;
 }
 
+static void scan_aml_for_ec(const u8 *aml, u32 aml_len) {
+    if (!aml || aml_len < 7) return;
+    static const u8 eisa_pnp0c09[4] = { 0x41, 0xD0, 0x0C, 0x09 };
+    for (u32 i = 0; i + 7 <= aml_len; i++) {
+        bool match = (memcmp(aml + i, eisa_pnp0c09, 4) == 0) ||
+                     (memcmp(aml + i, "PNP0C09", 7) == 0);
+        if (!match) continue;
+        g_acpi.dsdt_has_ec = true;
+        /* Scan the following ~256 bytes for two ACPI I/O Port Descriptors (0x47) */
+        u32 limit = i + 256;
+        if (limit > aml_len) limit = aml_len;
+        u16 ports[2] = { 0, 0 };
+        u32 nports = 0;
+        for (u32 j = i + 4; j + 8 <= limit && nports < 2; j++) {
+            if (aml[j] == 0x47 && (aml[j + 1] == 0x00 || aml[j + 1] == 0x01)) {
+                u16 min_p = (u16)aml[j + 2] | ((u16)aml[j + 3] << 8);
+                u16 max_p = (u16)aml[j + 4] | ((u16)aml[j + 5] << 8);
+                u8  len_p = aml[j + 7];
+                if (min_p == max_p && len_p == 1 && min_p >= 0x20 && min_p <= 0x3FF) {
+                    ports[nports++] = min_p;
+                    j += 7;
+                }
+            }
+        }
+        if (nports == 2 && ports[0] != ports[1]) {
+            g_acpi.dsdt_ec_data_port = ports[0];
+            g_acpi.dsdt_ec_cmd_port = ports[1];
+        }
+        return;
+    }
+}
+
 static void parse_dsdt_s5(u64 dsdt_phys) {
     if (dsdt_phys == 0) return;
     const SdtHeader *hdr_tmp = (const SdtHeader *)acpi_map_table_ro(dsdt_phys, sizeof(SdtHeader));
@@ -375,6 +407,7 @@ static void parse_dsdt_s5(u64 dsdt_phys) {
 
     const u8 *aml = (const u8 *)dsdt + sizeof(SdtHeader);
     u32 aml_len = dsdt->length - (u32)sizeof(SdtHeader);
+    scan_aml_for_ec(aml, aml_len);
 
     for (u32 i = 1; i + 5 < aml_len; i++) {
         if (memcmp(aml + i, "_S5_", 4) != 0) continue;
@@ -514,17 +547,32 @@ static void inspect_table(u64 phys) {
         parse_fadt(hdr);
     } else if (memcmp(hdr->signature, "ECDT", 4) == 0) {
         parse_ecdt(hdr);
+    } else if (memcmp(hdr->signature, "SSDT", 4) == 0 && hdr->length > sizeof(SdtHeader)) {
+        scan_aml_for_ec((const u8 *)hdr + sizeof(SdtHeader), hdr->length - (u32)sizeof(SdtHeader));
     }
 }
 
 static void acpi_finalize_hw(void) {
-    /* Probe standard ACPI EC ports (0x62/0x66) safely if no ECDT table was published */
-    if (!g_acpi.ec_present && !g_acpi.hw_reduced) {
-        u8 st = inb(0x66);
-        if (st != 0xFF && st != 0x00 && st != 0xFE) {
-            g_acpi.ec_present = true;
-            g_acpi.ec_cmd_port = 0x66;
-            g_acpi.ec_data_port = 0x62;
+    /* Discover ACPI EC ports safely if no ECDT table was published.
+     * Note: a healthy idle ACPI EC status register reads 0x00 (OBF=0, IBF=0),
+     * so accept 0x00 whenever DSDT/SSDT explicitly declared PNP0C09. */
+    if (!g_acpi.ec_present) {
+        if (g_acpi.dsdt_has_ec) {
+            u16 cmd = g_acpi.dsdt_ec_cmd_port ? g_acpi.dsdt_ec_cmd_port : 0x66;
+            u16 data = g_acpi.dsdt_ec_data_port ? g_acpi.dsdt_ec_data_port : 0x62;
+            u8 st = inb(cmd);
+            if (st != 0xFF) {
+                g_acpi.ec_present = true;
+                g_acpi.ec_cmd_port = cmd;
+                g_acpi.ec_data_port = data;
+            }
+        } else if (!g_acpi.hw_reduced) {
+            u8 st = inb(0x66);
+            if (st != 0xFF && st != 0x00 && st != 0xFE) {
+                g_acpi.ec_present = true;
+                g_acpi.ec_cmd_port = 0x66;
+                g_acpi.ec_data_port = 0x62;
+            }
         }
     }
     /* Clear stale latched power-button status bit once at boot */
@@ -759,19 +807,21 @@ i64 acpi_clear_pm1_sts(u16 mask) {
 }
 
 static bool ec_wait_ibf_clear(u16 cmd_port) {
-    u64 dl = timer_now_ns() + 5000000ULL; /* 5 ms */
+    if ((inb(cmd_port) & 0x02U) == 0) return true;
+    u64 dl = timer_now_ns() + 20000000ULL; /* 20 ms */
     while (timer_now_ns() < dl) {
         if ((inb(cmd_port) & 0x02U) == 0) return true;
-        timer_busy_wait_us(20);
+        timer_busy_wait_us(10);
     }
     return false;
 }
 
 static bool ec_wait_obf_set(u16 cmd_port) {
-    u64 dl = timer_now_ns() + 5000000ULL; /* 5 ms */
+    if ((inb(cmd_port) & 0x01U) != 0) return true;
+    u64 dl = timer_now_ns() + 20000000ULL; /* 20 ms */
     while (timer_now_ns() < dl) {
         if ((inb(cmd_port) & 0x01U) != 0) return true;
-        timer_busy_wait_us(20);
+        timer_busy_wait_us(10);
     }
     return false;
 }

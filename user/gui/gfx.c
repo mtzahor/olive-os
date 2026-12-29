@@ -1361,31 +1361,209 @@ void gfx_draw_power_icon(i32 cx, i32 cy, u32 rgb) {
     gfx_draw_power_icon_sz(cx, cy, 14, rgb);
 }
 
-static void draw_icon_base(i32 x, i32 y, i32 size, i32 r, u32 top, u32 bot) {
+/* ---- Theme-Harmonized Glass-Enamel Icon System ---- */
+
+typedef struct {
+    u32 tile_top;
+    u32 tile_bot;
+    u32 tile_border;
+    u32 tile_spec;
+    u32 well_bg;
+    u32 paper;
+    u32 paper_shade;
+    u32 paper_ink;
+    u32 ink;
+    u32 ink_soft;
+    u32 primary;
+    u32 primary_deep;
+    u32 teal;
+    u32 sky;
+    u32 gold;
+    u32 coral;
+    u32 violet;
+    u32 sage;
+    u8  glow_alpha;
+    u8  sheen_alpha;
+    u8  is_light;
+    u8  pad;
+} ThemeIconPalette;
+
+static const ThemeIconPalette g_icon_pal[THEME_COUNT] = {
+    [THEME_OBSIDIAN] = { /* Olive Grove — warm botanical dark enamel */
+        .tile_top     = RGB(36, 48, 38),
+        .tile_bot     = RGB(17, 25, 19),
+        .tile_border  = ARGB(68, 212, 234, 186),
+        .tile_spec    = ARGB(96, 236, 248, 218),
+        .well_bg      = RGB(12, 18, 14),
+        .paper        = RGB(240, 244, 232),
+        .paper_shade  = RGB(202, 214, 186),
+        .paper_ink    = RGB(42, 54, 34),
+        .ink          = RGB(238, 244, 228),
+        .ink_soft     = RGB(172, 188, 158),
+        .primary      = RGB(170, 218, 96),
+        .primary_deep = RGB(86, 128, 44),
+        .teal         = RGB(74, 200, 168),
+        .sky          = RGB(104, 184, 218),
+        .gold         = RGB(234, 192, 86),
+        .coral        = RGB(232, 118, 96),
+        .violet       = RGB(164, 150, 214),
+        .sage         = RGB(144, 186, 132),
+        .glow_alpha   = 82,
+        .sheen_alpha  = 34,
+        .is_light     = 0,
+    },
+    [THEME_SLATE] = { /* Midnight Aurora — crisp alpine indigo glass */
+        .tile_top     = RGB(32, 42, 70),
+        .tile_bot     = RGB(14, 20, 38),
+        .tile_border  = ARGB(72, 186, 216, 255),
+        .tile_spec    = ARGB(102, 214, 234, 255),
+        .well_bg      = RGB(9, 14, 26),
+        .paper        = RGB(236, 244, 255),
+        .paper_shade  = RGB(194, 214, 244),
+        .paper_ink    = RGB(28, 40, 68),
+        .ink          = RGB(236, 242, 252),
+        .ink_soft     = RGB(158, 178, 210),
+        .primary      = RGB(96, 186, 255),
+        .primary_deep = RGB(44, 102, 204),
+        .teal         = RGB(64, 214, 200),
+        .sky          = RGB(130, 164, 252),
+        .gold         = RGB(240, 202, 104),
+        .coral        = RGB(240, 112, 122),
+        .violet       = RGB(178, 134, 248),
+        .sage         = RGB(114, 212, 174),
+        .glow_alpha   = 86,
+        .sheen_alpha  = 38,
+        .is_light     = 0,
+    },
+    [THEME_AMBER] = { /* Desert Dusk — warm espresso & terracotta bronze */
+        .tile_top     = RGB(52, 34, 32),
+        .tile_bot     = RGB(24, 14, 16),
+        .tile_border  = ARGB(68, 246, 212, 180),
+        .tile_spec    = ARGB(94, 255, 230, 198),
+        .well_bg      = RGB(18, 11, 11),
+        .paper        = RGB(250, 240, 226),
+        .paper_shade  = RGB(224, 200, 176),
+        .paper_ink    = RGB(56, 36, 26),
+        .ink          = RGB(248, 238, 224),
+        .ink_soft     = RGB(198, 172, 150),
+        .primary      = RGB(244, 172, 78),
+        .primary_deep = RGB(166, 86, 40),
+        .teal         = RGB(114, 190, 164),
+        .sky          = RGB(144, 182, 218),
+        .gold         = RGB(248, 208, 104),
+        .coral        = RGB(236, 106, 86),
+        .violet       = RGB(196, 136, 174),
+        .sage         = RGB(154, 192, 118),
+        .glow_alpha   = 84,
+        .sheen_alpha  = 34,
+        .is_light     = 0,
+    },
+    [THEME_IVORY] = { /* Ivory Terrace — sunlit Mediterranean porcelain glass */
+        .tile_top     = RGB(254, 252, 247),
+        .tile_bot     = RGB(234, 229, 218),
+        .tile_border  = ARGB(46, 56, 62, 44),
+        .tile_spec    = ARGB(235, 255, 255, 255),
+        .well_bg      = RGB(42, 48, 36),
+        .paper        = RGB(255, 254, 250),
+        .paper_shade  = RGB(224, 218, 204),
+        .paper_ink    = RGB(44, 52, 36),
+        .ink          = RGB(36, 44, 30),
+        .ink_soft     = RGB(94, 104, 82),
+        .primary      = RGB(90, 130, 50),
+        .primary_deep = RGB(62, 92, 34),
+        .teal         = RGB(44, 142, 124),
+        .sky          = RGB(54, 122, 184),
+        .gold         = RGB(196, 138, 30),
+        .coral        = RGB(202, 76, 62),
+        .violet       = RGB(122, 90, 168),
+        .sage         = RGB(112, 148, 84),
+        .glow_alpha   = 44,
+        .sheen_alpha  = 78,
+        .is_light     = 1,
+    },
+};
+
+static const ThemeIconPalette *icon_pal(void) {
+    int tid = (int)g_theme_id;
+    if (tid < 0 || tid >= THEME_COUNT) tid = 0;
+    return &g_icon_pal[tid];
+}
+
+/* Blend an SDF-clipped soft radial chromatic bloom inside a rounded squircle tile */
+static void draw_tile_glow(i32 x, i32 y, i32 size, i32 r, float fx, float fy, float rad, u32 rgb, u8 max_a) {
+    if (max_a == 0 || rad <= 1.0f) return;
+    Rect c = rect_intersect((Rect){ x, y, size, size }, g_clip);
+    if (c.w <= 0 || c.h <= 0) return;
+    float cx = (float)x + (float)size * 0.5f;
+    float cy = (float)y + (float)size * 0.5f;
+    float hs = (float)size * 0.5f;
+    float fr = (float)r;
+    float inv_rad = 1.0f / rad;
+
+    for (i32 py = c.y; py < c.y + c.h; py++) {
+        float pyf = (float)py + 0.5f;
+        float dy = pyf - fy;
+        u32 *row = g_backbuf + (usize)py * g_fb_w;
+        for (i32 px = c.x; px < c.x + c.w; px++) {
+            float pxf = (float)px + 0.5f;
+            float dx = pxf - fx;
+            float dist = f_sqrt(dx * dx + dy * dy) * inv_rad;
+            if (dist >= 1.0f) continue;
+            float d = sdf_rrect(pxf, pyf, cx, cy, hs, hs, fr);
+            float cov = f_clamp01(0.5f - d);
+            if (cov <= 0.0f) continue;
+            float t = 1.0f - dist;
+            u32 a = (u32)((float)max_a * t * t * cov);
+            if (a) row[px] = blend_over(row[px], rgb, a);
+        }
+    }
+}
+
+static void draw_icon_tile(i32 x, i32 y, i32 size, i32 r, u32 glow_rgb, bool tinted) {
+    const ThemeIconPalette *p = icon_pal();
+    u32 top = tinted ? lerp_rgb(p->tile_top, glow_rgb, p->is_light ? 42 : 52) : p->tile_top;
+    u32 bot = tinted ? lerp_rgb(p->tile_bot, glow_rgb, p->is_light ? 22 : 26) : p->tile_bot;
     gfx_fill_rrect_vgrad(x, y, size, size, r, top, bot);
-    gfx_fill_rrect_vgrad(x + 1, y + 1, size - 2, size / 2, r > 1 ? r - 1 : 0,
-                         ARGB(50, 255, 255, 255), ARGB(0, 255, 255, 255));
-    gfx_stroke_rrect(x, y, size, size, r, ARGB(64, 255, 255, 255));
-    if (size > r * 2 + 2) {
-        gfx_hline(x + r, y + size - 2, size - 2 * r, ARGB(42, 0, 0, 0));
+    draw_tile_glow(x, y, size, r,
+                   (float)x + (float)size * 0.50f,
+                   (float)y + (float)size * 0.34f,
+                   (float)size * 0.68f,
+                   glow_rgb, p->glow_alpha);
+    gfx_fill_rrect_vgrad(x + 1, y + 1, size - 2, (size * 44) / 100, r > 1 ? r - 1 : 0,
+                         ARGB(p->sheen_alpha, 255, 255, 255), ARGB(0, 255, 255, 255));
+    gfx_stroke_rrect(x, y, size, size, r, p->tile_border);
+    if (size > r * 2 + 4) {
+        gfx_hline(x + r, y + 1, size - 2 * r, p->tile_spec);
+        gfx_hline(x + r, y + size - 2, size - 2 * r, p->is_light ? ARGB(28, 40, 34, 24) : ARGB(52, 0, 0, 0));
     }
 }
 
 void gfx_draw_dock_power_icon(i32 x, i32 y, i32 size) {
-    i32 r = (i32)((float)size * 0.26f);
-    draw_icon_base(x, y, size, r, RGB(248, 108, 98), RGB(192, 46, 42));
-    gfx_draw_power_icon_sz(x + size / 2, y + size / 2, (i32)((float)size * 0.44f), RGB(255, 246, 244));
+    const ThemeIconPalette *p = icon_pal();
+    i32 r = (i32)((float)size * 0.27f);
+    u32 top = p->is_light ? lerp_rgb(p->tile_top, p->coral, 58) : lerp_rgb(p->tile_top, p->coral, 148);
+    u32 bot = p->is_light ? lerp_rgb(p->tile_bot, p->coral, 36) : lerp_rgb(p->tile_bot, p->coral, 96);
+    gfx_fill_rrect_vgrad(x, y, size, size, r, top, bot);
+    draw_tile_glow(x, y, size, r, (float)x + (float)size * 0.5f, (float)y + (float)size * 0.32f,
+                   (float)size * 0.65f, p->coral, p->is_light ? 48 : 88);
+    gfx_fill_rrect_vgrad(x + 1, y + 1, size - 2, (size * 44) / 100, r > 1 ? r - 1 : 0,
+                         ARGB(p->sheen_alpha, 255, 255, 255), ARGB(0, 255, 255, 255));
+    gfx_stroke_rrect(x, y, size, size, r, p->is_light ? ARGB(80, 180, 62, 52) : ARGB(84, 255, 192, 182));
+    if (size > r * 2 + 4) gfx_hline(x + r, y + 1, size - 2 * r, p->tile_spec);
+    gfx_draw_power_icon_sz(x + size / 2, y + size / 2, (i32)((float)size * 0.44f),
+                           p->is_light ? p->coral : RGB(255, 246, 242));
 }
 
 void gfx_draw_launcher_icon(i32 x, i32 y, i32 size) {
-    i32 r = (i32)((float)size * 0.26f);
-    draw_icon_base(x, y, size, r, RGB(64, 72, 68), RGB(28, 34, 30));
-    static const u32 dot_cols[9] = {
-        RGB(168, 212, 96), RGB(96, 182, 255), RGB(255, 210, 88),
-        RGB(246, 126, 98), RGB(118, 224, 178), RGB(196, 146, 250),
-        RGB(250, 172, 76), RGB(108, 210, 232), RGB(240, 244, 234),
+    const ThemeIconPalette *p = icon_pal();
+    i32 r = (i32)((float)size * 0.27f);
+    draw_icon_tile(x, y, size, r, p->primary, false);
+    u32 dot_cols[9] = {
+        p->primary, p->teal,   p->sky,
+        p->gold,    p->ink,    p->sage,
+        p->coral,   p->violet, p->primary,
     };
-    i32 d = (i32)((float)size * 0.14f);
+    i32 d = (i32)((float)size * 0.135f);
     if (d < 4) d = 4;
     i32 gap = (i32)((float)size * 0.085f);
     i32 tot = 3 * d + 2 * gap;
@@ -1403,240 +1581,302 @@ void gfx_draw_shield_icon(i32 cx, i32 cy, i32 size, u32 col) {
     float px[6] = { 0.0f, 12.0f * s, 11.0f * s, 0.0f, -11.0f * s, -12.0f * s };
     float py[6] = { -14.0f * s, -9.0f * s, 4.0f * s, 14.0f * s, 4.0f * s, -9.0f * s };
     gfx_fill_polygon_aa(px, py, 6, cx, cy, col);
+    u32 ck = icon_pal()->is_light ? RGB(255, 255, 255) : RGB(24, 30, 22);
     gfx_draw_line(cx - (i32)(4.0f * s), cy + (i32)(1.0f * s),
-                  cx - (i32)(1.0f * s), cy + (i32)(4.0f * s), RGB(255, 255, 255), size >= 28 ? 2 : 1);
+                  cx - (i32)(1.0f * s), cy + (i32)(4.0f * s), ck, size >= 28 ? 2 : 1);
     gfx_draw_line(cx - (i32)(1.0f * s), cy + (i32)(4.0f * s),
-                  cx + (i32)(5.0f * s), cy - (i32)(3.0f * s), RGB(255, 255, 255), size >= 28 ? 2 : 1);
+                  cx + (i32)(5.0f * s), cy - (i32)(3.0f * s), ck, size >= 28 ? 2 : 1);
 }
 
 void gfx_draw_app_icon(AppId id, i32 x, i32 y, i32 size) {
+    const ThemeIconPalette *p = icon_pal();
     float s = (float)size / 48.0f;
-    i32 r = (i32)((float)size * 0.26f);
-    i32 stroke_t = (i32)(3.0f * s);
+    i32 r = (i32)((float)size * 0.27f);
+    i32 stroke_t = (i32)(2.8f * s);
     if (stroke_t < 2) stroke_t = 2;
+    i32 cx = x + size / 2;
+    i32 cy = y + size / 2;
 
     switch (id) {
     case APP_TERMINAL: {
-        draw_icon_base(x, y, size, r, RGB(58, 66, 72), RGB(18, 22, 26));
-        i32 x0 = x + (i32)((float)size * 0.24f);
-        i32 xm = x + (i32)((float)size * 0.44f);
-        i32 yt = y + (i32)((float)size * 0.34f);
-        i32 ym = y + (i32)((float)size * 0.50f);
-        i32 yb = y + (i32)((float)size * 0.66f);
-        gfx_draw_line(x0, yt, xm, ym, RGB(168, 212, 96), stroke_t);
-        gfx_draw_line(xm, ym, x0, yb, RGB(168, 212, 96), stroke_t);
-        i32 ux = x + (i32)((float)size * 0.52f);
-        i32 uw = (i32)((float)size * 0.25f);
-        i32 uh = (i32)(3.0f * s);
+        draw_icon_tile(x, y, size, r, p->primary, false);
+        /* Recessed inner console well */
+        i32 pad = (i32)(7.0f * s);
+        gfx_fill_rrect(x + pad, y + pad, size - 2 * pad, size - 2 * pad, (i32)(7.0f * s), p->well_bg);
+        gfx_stroke_rrect(x + pad, y + pad, size - 2 * pad, size - 2 * pad, (i32)(7.0f * s),
+                         ARGB(54, (p->primary >> 16) & 0xFFU, (p->primary >> 8) & 0xFFU, p->primary & 0xFFU));
+        /* Crisp chevron > */
+        i32 x0 = x + (i32)(14.5f * s);
+        i32 xm = x + (i32)(22.5f * s);
+        i32 yt = y + (i32)(18.0f * s);
+        i32 ym = y + (i32)(24.5f * s);
+        i32 yb = y + (i32)(31.0f * s);
+        gfx_draw_line(x0, yt, xm, ym, p->primary, stroke_t);
+        gfx_draw_line(xm, ym, x0, yb, p->primary, stroke_t);
+        /* Prompt underscore bar */
+        i32 uw = (i32)(9.5f * s);
+        i32 uh = (i32)(2.8f * s);
         if (uh < 2) uh = 2;
-        gfx_fill_rrect(ux, yb - uh + 1, uw, uh, 1, RGB(236, 242, 232));
+        gfx_fill_rrect(x + (i32)(25.0f * s), yb - uh + 1, uw, uh, 1, p->is_light ? RGB(236, 244, 224) : p->ink);
         break;
     }
     case APP_MONITOR: {
-        draw_icon_base(x, y, size, r, RGB(46, 200, 182), RGB(24, 104, 168));
-        static const float pts_x[6] = { 0.14f, 0.34f, 0.43f, 0.55f, 0.64f, 0.86f };
-        static const float pts_y[6] = { 0.55f, 0.55f, 0.30f, 0.74f, 0.48f, 0.48f };
+        draw_icon_tile(x, y, size, r, p->teal, true);
+        /* Subtle horizontal telemetry grid lines */
+        u32 grid = p->is_light ? ARGB(34, 44, 96, 86) : ARGB(34, 255, 255, 255);
+        for (int g = 1; g <= 3; g++) {
+            gfx_hline(x + (i32)(8 * s), y + (i32)((12.0f + g * 8.0f) * s), size - (i32)(16 * s), grid);
+        }
+        /* ECG / performance pulse wave */
+        static const float pts_x[6] = { 0.16f, 0.34f, 0.43f, 0.55f, 0.65f, 0.84f };
+        static const float pts_y[6] = { 0.56f, 0.56f, 0.28f, 0.74f, 0.46f, 0.46f };
         for (int i = 0; i < 5; i++) {
             gfx_draw_line(x + (i32)((float)size * pts_x[i]),
                           y + (i32)((float)size * pts_y[i]),
                           x + (i32)((float)size * pts_x[i + 1]),
                           y + (i32)((float)size * pts_y[i + 1]),
-                          RGB(246, 252, 255), stroke_t);
+                          p->teal, stroke_t);
         }
+        fill_circle_f((float)x + (float)size * 0.43f, (float)y + (float)size * 0.28f, 2.5f * s, p->primary);
         break;
     }
     case APP_FILES: {
-        draw_icon_base(x, y, size, r, RGB(96, 176, 255), RGB(40, 104, 222));
-        i32 tx = x + (i32)((float)size * 0.18f);
-        i32 ty = y + (i32)((float)size * 0.28f);
-        i32 tw = (i32)((float)size * 0.30f);
-        i32 th = (i32)((float)size * 0.12f);
-        i32 bx = x + (i32)((float)size * 0.18f);
-        i32 by = y + (i32)((float)size * 0.36f);
-        i32 bw = (i32)((float)size * 0.64f);
-        i32 bh = (i32)((float)size * 0.40f);
-        i32 fr = (i32)(4.0f * s);
+        draw_icon_tile(x, y, size, r, p->sky, true);
+        i32 fx = x + (i32)(9.0f * s);
+        i32 fw = (i32)(30.0f * s);
+        i32 fr = (i32)(4.5f * s);
         if (fr < 2) fr = 2;
-        gfx_fill_rrect(tx, ty, tw, th + 2, fr, ARGB(210, 196, 224, 255));
-        gfx_fill_rrect_vgrad(bx, by, bw, bh, fr, RGB(248, 252, 255), RGB(214, 232, 252));
-        gfx_hline(bx + fr, by + 1, bw - 2 * fr, ARGB(255, 255, 255, 255));
-        gfx_hline(bx + fr, by + (i32)(6.0f * s), bw - 2 * fr, ARGB(45, 40, 90, 160));
+        /* Back tab */
+        gfx_fill_rrect(fx, y + (i32)(13.0f * s), (i32)(13.5f * s), (i32)(8.0f * s), fr, p->sky);
+        gfx_fill_rrect(fx, y + (i32)(17.0f * s), fw, (i32)(19.0f * s), fr, lerp_rgb(p->sky, p->paper, 52));
+        /* Peek-out paper sheet */
+        gfx_fill_rrect(fx + (i32)(3.0f * s), y + (i32)(16.5f * s), fw - (i32)(6.0f * s), (i32)(12.0f * s),
+                       fr > 1 ? fr - 1 : 1, p->paper);
+        /* Sculpted front pocket */
+        u32 ftop = lerp_rgb(p->sky, p->paper, p->is_light ? 40 : 120);
+        u32 fbot = lerp_rgb(p->sky, p->tile_bot, p->is_light ? 12 : 48);
+        gfx_fill_rrect_vgrad(fx, y + (i32)(20.5f * s), fw, (i32)(17.5f * s), fr, ftop, fbot);
+        gfx_hline(fx + fr, y + (i32)(21.5f * s), fw - 2 * fr, ARGB(140, 255, 255, 255));
+        /* Minimal latch bar */
+        gfx_fill_rrect(cx - (i32)(5.5f * s), y + (i32)(28.0f * s), (i32)(11.0f * s), (i32)(2.6f * s), 1,
+                       ARGB(150, 255, 255, 255));
         break;
     }
     case APP_NOTES: {
-        draw_icon_base(x, y, size, r, RGB(255, 216, 96), RGB(242, 156, 38));
-        i32 px = x + (i32)((float)size * 0.22f);
-        i32 py = y + (i32)((float)size * 0.18f);
-        i32 pw = (i32)((float)size * 0.56f);
-        i32 ph = (i32)((float)size * 0.64f);
-        i32 pr = (i32)(4.0f * s);
+        draw_icon_tile(x, y, size, r, p->gold, true);
+        i32 px = x + (i32)(11.5f * s);
+        i32 py = y + (i32)(9.0f * s);
+        i32 pw = (i32)(25.0f * s);
+        i32 ph = (i32)(30.0f * s);
+        i32 pr = (i32)(4.5f * s);
         if (pr < 2) pr = 2;
-        gfx_fill_rrect(px, py, pw, ph, pr, RGB(255, 252, 244));
-        gfx_stroke_rrect(px, py, pw, ph, pr, ARGB(40, 120, 80, 20));
-        i32 lx = px + (i32)((float)pw * 0.16f);
-        i32 lw = (i32)((float)pw * 0.68f);
+        gfx_fill_rrect_vgrad(px, py, pw, ph, pr, p->paper, p->paper_shade);
+        /* Top binding band */
+        gfx_fill_rrect(px, py, pw, (i32)(6.5f * s), pr, p->gold);
+        gfx_fill_rect(px, py + (i32)(3.5f * s), pw, (i32)(3.5f * s), p->gold);
+        gfx_stroke_rrect(px, py, pw, ph, pr, ARGB(52, 90, 68, 28));
+        /* Clean ruled lines */
+        i32 lx = px + (i32)(4.5f * s);
+        i32 lw = pw - (i32)(9.0f * s);
         for (int i = 0; i < 4; i++) {
-            i32 ly = py + (i32)((float)ph * (0.26f + (float)i * 0.18f));
-            i32 rw = (i == 3) ? (lw * 2) / 3 : lw;
-            gfx_hline(lx, ly, rw, ARGB(95, 150, 110, 40));
+            i32 ly = py + (i32)((11.5f + i * 4.8f) * s);
+            gfx_hline(lx, ly, (i == 3) ? (lw * 2) / 3 : lw, ARGB(96, 110, 92, 56));
         }
+        /* Minimal diagonal stylus pen */
+        gfx_draw_line(px + pw - (i32)(2.0f * s), py + ph - (i32)(9.0f * s),
+                      px + pw + (i32)(4.5f * s), py + ph - (i32)(16.5f * s), p->coral, stroke_t);
         break;
     }
     case APP_CALC: {
-        draw_icon_base(x, y, size, r, RGB(78, 78, 86), RGB(34, 34, 40));
-        i32 dx = x + (i32)((float)size * 0.18f);
-        i32 dy = y + (i32)((float)size * 0.16f);
-        i32 dw = (i32)((float)size * 0.64f);
-        i32 dh = (i32)((float)size * 0.22f);
-        i32 dr = (i32)(3.0f * s);
+        draw_icon_tile(x, y, size, r, p->sage, false);
+        i32 dx = x + (i32)(10.0f * s);
+        i32 dy = y + (i32)(9.0f * s);
+        i32 dw = size - (i32)(20.0f * s);
+        i32 dh = (i32)(9.5f * s);
+        i32 dr = (i32)(3.2f * s);
         if (dr < 2) dr = 2;
-        gfx_fill_rrect(dx, dy, dw, dh, dr, ARGB(220, 200, 230, 170));
-        i32 gap = (i32)(4.0f * s);
+        /* Recessed LCD readout */
+        gfx_fill_rrect(dx, dy, dw, dh, dr, p->well_bg);
+        gfx_fill_rrect(dx + dw - (i32)(10.0f * s), dy + (i32)(3.4f * s), (i32)(7.0f * s), (i32)(2.6f * s), 1, p->primary);
+        /* 2x2 tactile keycaps */
+        i32 gap = (i32)(3.5f * s);
         if (gap < 2) gap = 2;
         i32 kw = (dw - gap) / 2;
-        i32 kh = (i32)((float)size * 0.17f);
+        i32 kh = (i32)(8.0f * s);
         i32 gy = dy + dh + gap + 1;
-        i32 kr = (i32)(3.0f * s);
-        if (kr < 2) kr = 2;
-        gfx_fill_rrect(dx, gy, kw, kh, kr, ARGB(220, 172, 176, 184));
-        gfx_fill_rrect(dx + kw + gap, gy, kw, kh, kr, ARGB(220, 172, 176, 184));
-        gfx_fill_rrect(dx, gy + kh + gap, kw, kh, kr, ARGB(220, 172, 176, 184));
-        gfx_fill_rrect(dx + kw + gap, gy + kh + gap, kw, kh, kr, RGB(255, 159, 10));
+        u32 key_bg = p->is_light ? RGB(214, 210, 198) : ARGB(190, 82, 92, 82);
+        gfx_fill_rrect(dx, gy, kw, kh, dr, key_bg);
+        gfx_fill_rrect(dx + kw + gap, gy, kw, kh, dr, key_bg);
+        gfx_fill_rrect(dx, gy + kh + gap, kw, kh, dr, key_bg);
+        gfx_fill_rrect(dx + kw + gap, gy + kh + gap, kw, kh, dr, p->primary);
+        /* Tiny + and = marks */
+        i32 kx = dx + kw / 2, ky = gy + kh / 2;
+        gfx_hline(kx - 2, ky, 5, p->ink);
+        gfx_vline(kx, ky - 2, 5, p->ink);
+        i32 ex = dx + kw + gap + kw / 2, ey = gy + kh + gap + kh / 2;
+        gfx_hline(ex - 3, ey - 1, 6, p->is_light ? RGB(255, 255, 255) : p->well_bg);
+        gfx_hline(ex - 3, ey + 2, 6, p->is_light ? RGB(255, 255, 255) : p->well_bg);
         break;
     }
     case APP_BROWSER: {
-        draw_icon_base(x, y, size, r, RGB(90, 200, 250), RGB(30, 90, 216));
-        i32 bcx = x + size / 2;
-        i32 bcy = y + size / 2;
-        i32 ring_r = (i32)((float)size * 0.30f);
-        gfx_stroke_circle(bcx, bcy, ring_r, ARGB(235, 240, 248, 255));
-        if (ring_r > 2) gfx_stroke_circle(bcx, bcy, ring_r - 1, ARGB(150, 240, 248, 255));
-        float tip = (float)size * 0.24f;
-        float side = (float)size * 0.085f;
+        draw_icon_tile(x, y, size, r, p->sky, true);
+        i32 ring_r = (i32)(15.0f * s);
+        gfx_fill_circle(cx, cy, ring_r, p->is_light ? ARGB(34, 54, 122, 184) : ARGB(38, 120, 196, 255));
+        gfx_stroke_circle(cx, cy, ring_r, p->is_light ? p->sky : ARGB(220, 224, 240, 255));
+        /* Cardinal ticks */
+        gfx_vline(cx, cy - ring_r + 1, 3, p->ink_soft);
+        gfx_vline(cx, cy + ring_r - 3, 3, p->ink_soft);
+        gfx_hline(cx - ring_r + 1, cy, 3, p->ink_soft);
+        gfx_hline(cx + ring_r - 3, cy, 3, p->ink_soft);
+        /* Dual-tone diamond compass needle */
+        float tip = 11.2f * s;
+        float side = 3.8f * s;
         float nx[3] = { -side, side, tip };
         float ny[3] = { -side, side, -tip };
         float sx[3] = { -side, side, -tip };
         float sy[3] = { -side, side, tip };
-        gfx_fill_polygon_aa(nx, ny, 3, bcx, bcy, RGB(255, 92, 80));
-        gfx_fill_polygon_aa(sx, sy, 3, bcx, bcy, RGB(246, 250, 255));
-        fill_circle_f((float)bcx + 0.5f, (float)bcy + 0.5f, 2.2f * s, RGB(255, 255, 255));
+        gfx_fill_polygon_aa(nx, ny, 3, cx, cy, p->coral);
+        gfx_fill_polygon_aa(sx, sy, 3, cx, cy, p->is_light ? p->paper_ink : p->paper);
+        fill_circle_f((float)cx + 0.5f, (float)cy + 0.5f, 2.0f * s, p->paper);
         break;
     }
     case APP_APPEARANCE: {
-        draw_icon_base(x, y, size, r, RGB(246, 242, 232), RGB(196, 208, 178));
-        i32 cx = x + size / 2;
-        i32 cy = y + size / 2;
-        float orad = (float)size * 0.16f;
-        float dr = (float)size * 0.155f;
-        fill_circle_f((float)cx - orad, (float)cy - orad * 0.65f, dr, ARGB(220, 134, 178, 76));
-        fill_circle_f((float)cx + orad, (float)cy - orad * 0.65f, dr, ARGB(220, 82, 162, 232));
-        fill_circle_f((float)cx - orad * 0.55f, (float)cy + orad * 0.90f, dr, ARGB(220, 236, 152, 68));
-        fill_circle_f((float)cx + orad * 0.72f, (float)cy + orad * 0.80f, dr * 0.88f, ARGB(210, 128, 92, 196));
-        fill_circle_f((float)cx, (float)cy + (float)size * 0.02f, dr * 0.55f, ARGB(235, 252, 250, 244));
+        draw_icon_tile(x, y, size, r, p->violet, false);
+        float orad = 7.4f * s;
+        float dr = 7.2f * s;
+        fill_circle_f((float)cx - orad, (float)cy - orad * 0.55f, dr, ARGB(225, (p->primary >> 16) & 0xFFU, (p->primary >> 8) & 0xFFU, p->primary & 0xFFU));
+        fill_circle_f((float)cx + orad, (float)cy - orad * 0.55f, dr, ARGB(220, (p->sky >> 16) & 0xFFU, (p->sky >> 8) & 0xFFU, p->sky & 0xFFU));
+        fill_circle_f((float)cx - orad * 0.55f, (float)cy + orad * 0.85f, dr, ARGB(220, (p->gold >> 16) & 0xFFU, (p->gold >> 8) & 0xFFU, p->gold & 0xFFU));
+        fill_circle_f((float)cx + orad * 0.65f, (float)cy + orad * 0.78f, dr * 0.88f, ARGB(215, (p->violet >> 16) & 0xFFU, (p->violet >> 8) & 0xFFU, p->violet & 0xFFU));
+        fill_circle_f((float)cx, (float)cy + 0.5f * s, dr * 0.45f, p->paper);
+        break;
+    }
+    case APP_WIFI: {
+        draw_icon_tile(x, y, size, r, p->teal, true);
+        i32 by = y + (i32)(33.0f * s);
+        i32 at = (i32)(3.0f * s);
+        if (at < 2) at = 2;
+        gfx_draw_arc(cx, by, (i32)(19.0f * s), at, 0.855f, 0.145f, p->is_light ? lerp_rgb(p->teal, p->primary, 76) : p->primary);
+        gfx_draw_arc(cx, by, (i32)(12.5f * s), at, 0.855f, 0.145f, p->teal);
+        gfx_draw_arc(cx, by, (i32)(6.2f * s), at, 0.855f, 0.145f, p->ink);
+        fill_circle_f((float)cx + 0.5f, (float)by - 1.0f * s, 2.8f * s, p->primary);
         break;
     }
     case APP_CLOCK: {
-        draw_icon_base(x, y, size, r, RGB(52, 58, 70), RGB(22, 26, 34));
-        i32 cx = x + size / 2, cy = y + size / 2;
-        i32 rad = (i32)((float)size * 0.34f);
-        gfx_fill_circle(cx, cy, rad, RGB(248, 248, 244));
-        gfx_draw_line(cx, cy, cx, cy - (i32)(rad * 0.65f), RGB(30, 34, 40), stroke_t);
-        gfx_draw_line(cx, cy, cx + (i32)(rad * 0.52f), cy + (i32)(rad * 0.25f), RGB(240, 112, 64), 2);
-        gfx_fill_circle(cx, cy, 2, RGB(30, 34, 40));
+        draw_icon_tile(x, y, size, r, p->gold, false);
+        i32 rad = (i32)(15.5f * s);
+        gfx_fill_circle(cx, cy, rad, p->is_light ? p->paper : p->well_bg);
+        gfx_stroke_circle(cx, cy, rad, p->ink_soft);
+        /* 12/3/6/9 ticks */
+        gfx_vline(cx, cy - rad + 2, 3, p->ink_soft);
+        gfx_vline(cx, cy + rad - 5, 3, p->ink_soft);
+        gfx_hline(cx - rad + 2, cy, 3, p->ink_soft);
+        gfx_hline(cx + rad - 5, cy, 3, p->ink_soft);
+        /* Hands */
+        gfx_draw_line(cx, cy, cx, cy - (i32)(rad * 0.62f), p->ink, stroke_t);
+        gfx_draw_line(cx, cy, cx + (i32)(rad * 0.48f), cy + (i32)(rad * 0.24f), p->ink_soft, stroke_t);
+        gfx_draw_line(cx, cy, cx - (i32)(rad * 0.45f), cy + (i32)(rad * 0.36f), p->gold, 1);
+        gfx_fill_circle(cx, cy, 2, p->primary);
         break;
     }
     case APP_PAINT: {
-        draw_icon_base(x, y, size, r, RGB(236, 112, 156), RGB(148, 62, 198));
-        i32 cx = x + size / 2, cy = y + size / 2;
+        draw_icon_tile(x, y, size, r, p->coral, true);
+        /* Curved pigment sweep behind brush */
+        gfx_draw_arc(cx, cy + (i32)(2 * s), (i32)(13 * s), (i32)(3.2f * s), 0.12f, 0.58f, p->gold);
         gfx_draw_line(cx - (i32)(10 * s), cy + (i32)(10 * s),
-                      cx + (i32)(9 * s), cy - (i32)(9 * s), RGB(255, 246, 232), stroke_t + 1);
-        fill_circle_f((float)cx - 10 * s, (float)cy + 10 * s, 4.0f * s, RGB(126, 224, 152));
-        fill_circle_f((float)cx + 10 * s, (float)cy - 10 * s, 4.2f * s, RGB(255, 214, 96));
+                      cx + (i32)(9 * s), cy - (i32)(9 * s), p->ink, stroke_t + 1);
+        fill_circle_f((float)cx - 10 * s, (float)cy + 10 * s, 4.0f * s, p->primary);
+        fill_circle_f((float)cx + 9 * s, (float)cy - 9 * s, 4.0f * s, p->coral);
         break;
     }
     case APP_CALENDAR: {
-        draw_icon_base(x, y, size, r, RGB(248, 246, 240), RGB(224, 220, 212));
-        i32 hd = (i32)((float)size * 0.28f);
-        gfx_fill_rrect(x, y, size, hd + 4, r, RGB(228, 76, 68));
-        gfx_fill_rect(x, y + hd - 2, size, 6, RGB(228, 76, 68));
+        draw_icon_tile(x, y, size, r, p->coral, false);
+        i32 cw = (i32)(30.0f * s), ch = (i32)(28.0f * s);
+        i32 cx0 = cx - cw / 2, cy0 = cy - ch / 2 + (i32)(1.5f * s);
+        i32 cr = (i32)(5.0f * s);
+        gfx_fill_rrect_vgrad(cx0, cy0, cw, ch, cr, p->paper, p->paper_shade);
+        i32 hd = (i32)(8.5f * s);
+        gfx_fill_rrect(cx0, cy0, cw, hd + 2, cr, p->coral);
+        gfx_fill_rect(cx0, cy0 + hd - 2, cw, 4, p->coral);
+        /* Binding rings */
+        gfx_fill_rrect(cx0 + (i32)(7 * s), cy0 - (i32)(3 * s), (i32)(3 * s), (i32)(6 * s), 1, p->ink_soft);
+        gfx_fill_rrect(cx0 + cw - (i32)(10 * s), cy0 - (i32)(3 * s), (i32)(3 * s), (i32)(6 * s), 1, p->ink_soft);
         i32 tw = gfx_text_w(&g_font_ui15b, "25");
-        gfx_draw_text(&g_font_ui15b, x + (size - tw) / 2, y + hd + (size - hd - g_font_ui15b.line_height) / 2,
-                      "25", RGB(32, 34, 30));
+        gfx_draw_text(&g_font_ui15b, cx - tw / 2, cy0 + hd + (ch - hd - g_font_ui15b.line_height) / 2,
+                      "25", p->paper_ink);
         break;
     }
     case APP_CONVERTER: {
-        draw_icon_base(x, y, size, r, RGB(96, 128, 234), RGB(52, 68, 178));
+        draw_icon_tile(x, y, size, r, p->violet, true);
         i32 lx = x + (i32)(size * 0.22f), rx = x + (i32)(size * 0.78f);
-        i32 y1 = y + (i32)(size * 0.36f), y2 = y + (i32)(size * 0.64f);
-        gfx_draw_line(lx, y1, rx, y1, RGB(246, 250, 255), stroke_t);
-        gfx_draw_line(rx - (i32)(6 * s), y1 - (i32)(5 * s), rx, y1, RGB(246, 250, 255), stroke_t);
-        gfx_draw_line(rx, y2, lx, y2, RGB(178, 224, 255), stroke_t);
-        gfx_draw_line(lx + (i32)(6 * s), y2 + (i32)(5 * s), lx, y2, RGB(178, 224, 255), stroke_t);
+        i32 y1 = y + (i32)(size * 0.37f), y2 = y + (i32)(size * 0.63f);
+        gfx_draw_line(lx, y1, rx, y1, p->ink, stroke_t);
+        gfx_draw_line(rx - (i32)(6 * s), y1 - (i32)(5 * s), rx, y1, p->ink, stroke_t);
+        gfx_draw_line(rx, y2, lx, y2, p->primary, stroke_t);
+        gfx_draw_line(lx + (i32)(6 * s), y2 + (i32)(5 * s), lx, y2, p->primary, stroke_t);
         break;
     }
     case APP_2048: {
-        draw_icon_base(x, y, size, r, RGB(242, 186, 82), RGB(214, 118, 42));
-        i32 pad = (i32)(size * 0.18f), gap = (i32)(3 * s);
+        draw_icon_tile(x, y, size, r, p->gold, true);
+        i32 pad = (i32)(10.0f * s), gap = (i32)(3.2f * s);
         i32 cw = (size - 2 * pad - gap) / 2;
-        gfx_fill_rrect(x + pad, y + pad, cw, cw, 3, RGB(255, 240, 206));
-        gfx_fill_rrect(x + pad + cw + gap, y + pad, cw, cw, 3, RGB(255, 214, 124));
-        gfx_fill_rrect(x + pad, y + pad + cw + gap, cw, cw, 3, RGB(255, 198, 102));
-        gfx_fill_rrect(x + pad + cw + gap, y + pad + cw + gap, cw, cw, 3, RGB(246, 134, 62));
+        i32 tr = (i32)(3.5f * s);
+        gfx_fill_rrect(x + pad, y + pad, cw, cw, tr, lerp_rgb(p->gold, p->paper, 168));
+        gfx_fill_rrect(x + pad + cw + gap, y + pad, cw, cw, tr, lerp_rgb(p->gold, p->paper, 88));
+        gfx_fill_rrect(x + pad, y + pad + cw + gap, cw, cw, tr, p->gold);
+        gfx_fill_rrect(x + pad + cw + gap, y + pad + cw + gap, cw, cw, tr, lerp_rgb(p->gold, p->coral, 132));
         break;
     }
     case APP_MINES: {
-        draw_icon_base(x, y, size, r, RGB(116, 128, 138), RGB(56, 66, 74));
-        i32 cx = x + size / 2, cy = y + size / 2;
-        i32 sp = (i32)(12 * s);
-        gfx_draw_line(cx - sp, cy, cx + sp, cy, RGB(22, 26, 30), stroke_t);
-        gfx_draw_line(cx, cy - sp, cx, cy + sp, RGB(22, 26, 30), stroke_t);
-        gfx_draw_line(cx - (i32)(9 * s), cy - (i32)(9 * s), cx + (i32)(9 * s), cy + (i32)(9 * s), RGB(22, 26, 30), stroke_t);
-        gfx_draw_line(cx + (i32)(9 * s), cy - (i32)(9 * s), cx - (i32)(9 * s), cy + (i32)(9 * s), RGB(22, 26, 30), stroke_t);
-        fill_circle_f((float)cx, (float)cy, 8.0f * s, RGB(26, 30, 34));
-        fill_circle_f((float)cx - 2.5f * s, (float)cy - 2.5f * s, 2.2f * s, RGB(242, 96, 86));
+        draw_icon_tile(x, y, size, r, p->coral, false);
+        i32 sp = (i32)(13 * s);
+        gfx_draw_line(cx - sp, cy, cx + sp, cy, p->ink_soft, stroke_t);
+        gfx_draw_line(cx, cy - sp, cx, cy + sp, p->ink_soft, stroke_t);
+        gfx_draw_line(cx - (i32)(9.5f * s), cy - (i32)(9.5f * s), cx + (i32)(9.5f * s), cy + (i32)(9.5f * s), p->ink_soft, stroke_t);
+        gfx_draw_line(cx + (i32)(9.5f * s), cy - (i32)(9.5f * s), cx - (i32)(9.5f * s), cy + (i32)(9.5f * s), p->ink_soft, stroke_t);
+        fill_circle_f((float)cx, (float)cy, 8.2f * s, p->is_light ? p->paper_ink : p->well_bg);
+        gfx_stroke_circle(cx, cy, (i32)(8.2f * s), p->ink_soft);
+        fill_circle_f((float)cx - 2.6f * s, (float)cy - 2.6f * s, 2.5f * s, p->coral);
         break;
     }
     case APP_SNAKE: {
-        draw_icon_base(x, y, size, r, RGB(94, 152, 62), RGB(40, 82, 34));
-        i32 rad = (i32)(4.5f * s);
+        draw_icon_tile(x, y, size, r, p->primary, true);
+        i32 rad = (i32)(4.2f * s);
         if (rad < 3) rad = 3;
-        gfx_fill_circle(x + (i32)(size * 0.28f), y + (i32)(size * 0.66f), rad, RGB(188, 232, 108));
-        gfx_fill_circle(x + (i32)(size * 0.42f), y + (i32)(size * 0.66f), rad, RGB(188, 232, 108));
-        gfx_fill_circle(x + (i32)(size * 0.50f), y + (i32)(size * 0.50f), rad, RGB(172, 220, 96));
-        gfx_fill_circle(x + (i32)(size * 0.56f), y + (i32)(size * 0.34f), rad, RGB(196, 240, 118));
-        gfx_fill_circle(x + (i32)(size * 0.74f), y + (i32)(size * 0.34f), rad - 1, RGB(246, 98, 86));
+        gfx_fill_circle(x + (i32)(size * 0.28f), y + (i32)(size * 0.66f), rad, p->sage);
+        gfx_fill_circle(x + (i32)(size * 0.42f), y + (i32)(size * 0.66f), rad, p->sage);
+        gfx_fill_circle(x + (i32)(size * 0.49f), y + (i32)(size * 0.50f), rad, p->primary);
+        gfx_fill_circle(x + (i32)(size * 0.56f), y + (i32)(size * 0.34f), rad, p->primary);
+        gfx_fill_circle(x + (i32)(size * 0.74f), y + (i32)(size * 0.34f), rad > 1 ? rad - 1 : 2, p->coral);
         break;
     }
     case APP_CRASHLAB: {
-        draw_icon_base(x, y, size, r, RGB(236, 134, 64), RGB(164, 48, 42));
-        gfx_draw_shield_icon(x + size / 2, y + size / 2, (i32)(size * 0.66f), RGB(255, 244, 230));
+        draw_icon_tile(x, y, size, r, p->gold, true);
+        gfx_draw_shield_icon(cx, cy, (i32)(size * 0.62f), p->is_light ? p->gold : p->paper);
         break;
     }
     case APP_BENCH3D: {
-        draw_icon_base(x, y, size, r, RGB(28, 42, 54), RGB(14, 20, 28));
-        float cx = (float)x + (float)size * 0.50f;
-        float cy = (float)y + (float)size * 0.52f;
-        float rx = 13.5f * s, ry = 7.6f * s, hh = 13.0f * s;
-        /* Isometric cube top face (emerald-gold glow) */
+        draw_icon_tile(x, y, size, r, p->teal, false);
+        float fcx = (float)cx;
+        float fcy = (float)cy + 1.0f * s;
+        float rx = 13.0f * s, ry = 7.4f * s, hh = 12.2f * s;
         float tx[4] = { 0.0f, rx, 0.0f, -rx };
         float ty[4] = { -hh - ry, -hh, -hh + ry, -hh };
-        gfx_fill_polygon_aa(tx, ty, 4, (i32)cx, (i32)cy, RGB(154, 224, 108));
-        /* Left face (deep teal-olive) */
+        gfx_fill_polygon_aa(tx, ty, 4, (i32)fcx, (i32)fcy, p->primary);
         float lx[4] = { -rx, 0.0f, 0.0f, -rx };
         float ly[4] = { -hh, -hh + ry, ry, 0.0f };
-        gfx_fill_polygon_aa(lx, ly, 4, (i32)cx, (i32)cy, RGB(54, 138, 128));
-        /* Right face (warm amber-emerald) */
+        gfx_fill_polygon_aa(lx, ly, 4, (i32)fcx, (i32)fcy, p->teal);
         float rfx[4] = { 0.0f, rx, rx, 0.0f };
         float rfy[4] = { -hh + ry, -hh, 0.0f, ry };
-        gfx_fill_polygon_aa(rfx, rfy, 4, (i32)cx, (i32)cy, RGB(224, 174, 68));
-        /* Subtle wireframe highlight edges */
-        gfx_draw_line_aa((i32)cx, (i32)(cy - hh - ry), (i32)(cx + rx), (i32)(cy - hh), RGB(236, 255, 220));
-        gfx_draw_line_aa((i32)cx, (i32)(cy - hh - ry), (i32)(cx - rx), (i32)(cy - hh), RGB(236, 255, 220));
-        gfx_draw_line_aa((i32)cx, (i32)(cy - hh + ry), (i32)cx, (i32)(cy + ry), RGB(255, 248, 214));
+        gfx_fill_polygon_aa(rfx, rfy, 4, (i32)fcx, (i32)fcy, p->gold);
+        u32 wire = p->is_light ? RGB(255, 255, 255) : ARGB(210, 244, 255, 232);
+        gfx_draw_line_aa((i32)fcx, (i32)(fcy - hh - ry), (i32)(fcx + rx), (i32)(fcy - hh), wire);
+        gfx_draw_line_aa((i32)fcx, (i32)(fcy - hh - ry), (i32)(fcx - rx), (i32)(fcy - hh), wire);
+        gfx_draw_line_aa((i32)fcx, (i32)(fcy - hh + ry), (i32)fcx, (i32)(fcy + ry), wire);
         break;
     }
     default:
-        draw_icon_base(x, y, size, r, g_th->accent_hover, g_th->accent);
+        draw_icon_tile(x, y, size, r, p->primary, true);
         break;
     }
 }

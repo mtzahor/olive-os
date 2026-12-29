@@ -2,8 +2,8 @@
 
 #include <olive/types.h>
 
-#define OLIVE_ACPI_MAX_TABLES     32U
-#define OLIVE_ACPI_MAX_TABLE_READ (256U * 1024U)
+#define OLIVE_ACPI_MAX_TABLES     48U
+#define OLIVE_ACPI_MAX_TABLE_READ (512U * 1024U)
 
 /* SYS_ACPI_CTL operations */
 #define OLIVE_ACPI_OP_READ_TABLE    1U /* arg1 = table_index, arg2 = OliveAcpiReadReq * */

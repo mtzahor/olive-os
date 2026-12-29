@@ -191,6 +191,17 @@ def main() -> int:
         # 10. Battery & Power Panel popover (Alt+B)
         sendkey("alt-b", wait=1.2)
         shot("10_battery_panel.png")
+        sendkey("esc", wait=0.6)
+
+        # 12. Wi-Fi Selector & Connection Manager app (Alt+W) across all 4 themes
+        sendkey("alt-w", wait=1.3)
+        shot("12_wifi_ivory_theme.png")
+        sendkey("alt-t", wait=2.0)
+        shot("13_wifi_olive_theme.png")
+        sendkey("alt-t", wait=2.0)
+        shot("14_wifi_aurora_theme.png")
+        sendkey("alt-t", wait=2.0)
+        shot("15_wifi_dusk_theme.png")
     finally:
         p.kill()
         p.wait()

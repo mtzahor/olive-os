@@ -390,8 +390,9 @@ static const AppCallbacks *lookup_cb(u64 app_id) {
     case APP_2048:       return app_2048_cb();
     case APP_MINES:      return app_mines_cb();
     case APP_SNAKE:      return app_snake_cb();
-    case APP_CRASHLAB:   return app_crashlab_cb();
+        case APP_CRASHLAB:   return app_crashlab_cb();
     case APP_BENCH3D:    return app_bench3d_cb();
+    case APP_WIFI:       return app_wifi_cb();
     default:             return NULL;
     }
 }

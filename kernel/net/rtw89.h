@@ -145,6 +145,7 @@ u32  rtw89_wifi_scan_text(char *buf, usize max_len);
 bool rtw89_link_up(void);
 bool rtw89_wifi_connect(const char *ssid, const char *password, char *err_out, usize err_cap);
 void rtw89_wifi_disconnect(void);
+void rtw89_wifi_fill_status(OliveWifiCtl *ctl);
 i64  rtw89_eth_tx(const u8 *eth_frame, usize len);
 i64  rtw89_eth_rx(u8 *eth_out, usize max_len);
 bool rtw89_selftest(void);
