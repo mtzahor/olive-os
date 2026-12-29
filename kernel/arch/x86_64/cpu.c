@@ -20,6 +20,7 @@ void cpu_init(void) {
         g_cpu.initial_apic_id = (b >> 24) & 0xFF;
         g_cpu.has_apic = (d & (1U << 9)) != 0;
         g_cpu.has_x2apic = (c & (1U << 21)) != 0;
+        g_cpu.has_hypervisor = (c & (1U << 31)) != 0;
         g_cpu.has_tsc_deadline = (c & (1U << 24)) != 0;
         g_cpu.has_avx = (c & (1U << 28)) != 0;
     }
@@ -124,5 +125,6 @@ u32 cpu_feature_flags(void) {
     if (g_cpu.has_smap) f |= OLIVE_FEAT_SMAP;
     if (g_cpu.has_avx2) f |= OLIVE_FEAT_AVX2;
     if (g_cpu.has_fsgsbase) f |= OLIVE_FEAT_FSGSBASE;
+    if (g_cpu.has_hypervisor) f |= OLIVE_FEAT_HYPERVISOR;
     return f;
 }

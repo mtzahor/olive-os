@@ -25,6 +25,7 @@ typedef struct {
     u32  initial_apic_id;
     bool has_apic;
     bool has_x2apic;
+    bool has_hypervisor;
     bool has_tsc_deadline;
     bool has_invariant_tsc;
     bool has_smep;

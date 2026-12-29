@@ -597,53 +597,111 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
                 sout(".."); sout_u64(s_lay.gaps[i].last_lba); sout("\n");
             }
         }
-    } else if (u_strcmp(c, "stortest") == 0) {
+    } else if (u_strcmp(c, "stortest") == 0 || u_strcmp(c, "storguardtest") == 0) {
+        bool is_guard = (u_strcmp(c, "storguardtest") == 0);
+        bool expect_corrupt = (is_guard && argc >= 3 && u_strcmp(argv[2], "corrupt") == 0);
         u32 dev_id = (argc >= 2 && argv[1][0] >= '0' && argv[1][0] <= '9') ? (u32)(argv[1][0] - '0') : 0U;
-        static OliveDiskLayout s_lay;
+        const char *pfx = is_guard ? "[STORGUARD]" : "[STORTEST]";
+        static OliveSysInfo s_sys;
         static OliveStorageInfo s_si;
-        OliveStorLayoutReq lr = { .dev_id = dev_id, .pad = 0, .layout_ptr = (u64)&s_lay };
-        bool ok = (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_DISK_LAYOUT, (u64)&lr) == OLIVE_OK);
-        if (!ok || !s_lay.gpt_valid || !s_lay.has_linux || !s_lay.has_esp || s_lay.read_only) {
-            sout("[STORTEST] FAIL: invalid target disk layout\n");
-        } else {
-            /* 1. Verify hard kernel guards refuse deleting/formatting Linux & ESP */
-            u32 linux_idx = 0, esp_idx = s_lay.esp_part_idx;
-            for (u32 i = 0; i < s_lay.part_count; i++) {
-                if (s_lay.parts[i].kind == OLIVE_PART_LINUX_FS) linux_idx = s_lay.parts[i].part_idx;
+        static OliveDiskLayout s_lay;
+        sh_zero(&s_sys, sizeof(s_sys));
+        bool ok_cpu = false;
+        if (sys_sysinfo(INIT_CAP_SYSINFO, &s_sys) == OLIVE_OK) {
+            ok_cpu = ((s_sys.features & OLIVE_FEAT_HYPERVISOR) != 0);
+            for (usize i = 0; !ok_cpu && s_sys.cpu_brand[i]; i++) {
+                if (s_sys.cpu_brand[i] == 'Q' && s_sys.cpu_brand[i + 1] == 'E' &&
+                    s_sys.cpu_brand[i + 2] == 'M' && s_sys.cpu_brand[i + 3] == 'U') ok_cpu = true;
             }
-            OlivePartTargetReq td = { .dev_id = dev_id, .part_idx = linux_idx };
-            OlivePartFormatReq tf; sh_zero(&tf, sizeof(tf)); tf.dev_id = dev_id; tf.part_idx = linux_idx;
-            OlivePartTargetReq te = { .dev_id = dev_id, .part_idx = esp_idx };
-            OliveInitGptReq ti; sh_zero(&ti, sizeof(ti)); ti.dev_id = dev_id;
-            bool g1 = (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_DELETE, (u64)&td) == OLIVE_ERR_ACCESS);
-            bool g2 = (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_FORMAT, (u64)&tf) == OLIVE_ERR_ACCESS);
-            bool g3 = (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_DELETE, (u64)&te) == OLIVE_ERR_ACCESS);
-            bool g4 = (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_INIT_GPT, (u64)&ti) == OLIVE_ERR_ACCESS);
-            if (!g1 || !g2 || !g3 || !g4) {
-                sout("[STORTEST] FAIL: partition guard breach\n");
+        }
+        sh_zero(&s_si, sizeof(s_si));
+        bool ok_d = false;
+        if (ok_cpu && sys_storage_info(INIT_CAP_SYSINFO, &s_si) == OLIVE_OK && dev_id < s_si.disk_count) {
+            const OliveDiskInfo *di = &s_si.disks[dev_id];
+            bool qm = false;
+            for (usize i = 0; di->model[i]; i++) {
+                if (di->model[i] == 'Q' && di->model[i + 1] == 'E' &&
+                    di->model[i + 2] == 'M' && di->model[i + 3] == 'U') { qm = true; break; }
+            }
+            ok_d = (!di->read_only && di->size_mb <= 512U && qm);
+        }
+        if (!ok_cpu || !ok_d) {
+            sout(pfx); sout(" REFUSED: not a disposable <=512 MiB QEMU disk\n");
+        } else if (expect_corrupt) {
+            OliveStorLayoutReq lr = { .dev_id = dev_id, .pad = 0, .layout_ptr = (u64)&s_lay };
+            if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_DISK_LAYOUT, (u64)&lr) != OLIVE_OK ||
+                !s_lay.has_gpt || s_lay.gpt_valid) {
+                sout("[STORGUARD] REFUSED: disk GPT is not corrupted\n");
             } else {
-                /* 2. Locate ESP vol_id and test ESP path guard */
-                (void)sys_storage_info(INIT_CAP_SYSINFO, &s_si);
-                u32 esp_vol = 0xFFFFFFFFU;
-                for (u32 v = 0; v < s_si.vol_count; v++) {
-                    if (s_si.vols[v].dev_id == dev_id && s_si.vols[v].is_esp) esp_vol = v;
-                }
-                const char *bad = "CLOBBER";
-                OliveStorWriteReq bw1, bw2;
-                sh_zero(&bw1, sizeof(bw1)); bw1.vol_id = esp_vol; bw1.len = 7;
-                bw1.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; bw1.buf_ptr = (u64)bad;
-                psh_copy_lim(bw1.path, "/EFI/ubuntu/grubx64.efi", sizeof(bw1.path));
-                sh_zero(&bw2, sizeof(bw2)); bw2.vol_id = esp_vol; bw2.len = 7;
-                bw2.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; bw2.buf_ptr = (u64)bad;
-                psh_copy_lim(bw2.path, "/EFI/BOOT/BOOTX64.EFI", sizeof(bw2.path));
-                bool e1 = (esp_vol != 0xFFFFFFFFU) &&
-                          (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&bw1) == OLIVE_ERR_ACCESS);
-                bool e2 = (esp_vol != 0xFFFFFFFFU) &&
-                          (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&bw2) == OLIVE_ERR_ACCESS);
-                if (!e1 || !e2) {
-                    sout("[STORTEST] FAIL: ESP path guard breach\n");
+                OlivePartCreateReq pc; sh_zero(&pc, sizeof(pc));
+                pc.dev_id = dev_id; pc.start_lba = 264192ULL; pc.size_mb = 64; pc.format_fat32 = 1;
+                OlivePartTargetReq pt = { .dev_id = dev_id, .part_idx = 1 };
+                OlivePartFormatReq pf; sh_zero(&pf, sizeof(pf)); pf.dev_id = dev_id; pf.part_idx = 1;
+                if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_CREATE, (u64)&pc) == OLIVE_ERR_INVAL &&
+                    sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_DELETE, (u64)&pt) == OLIVE_ERR_INVAL &&
+                    sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_FORMAT, (u64)&pf) == OLIVE_ERR_INVAL) {
+                    sout("[STORGUARD] PASS: corrupted GPT entry-array CRC rejected\n");
                 } else {
-                    /* 3. Create Olive Data partition in free gap & format FAT32 */
+                    sout("[STORGUARD] FAIL: corrupted GPT mutation not rejected\n");
+                }
+            }
+        } else {
+            u32 esp_vol = 0xFFFFFFFFU;
+            for (u32 v = 0; v < s_si.vol_count; v++) {
+                if (s_si.vols[v].dev_id == dev_id && s_si.vols[v].is_esp) { esp_vol = v; break; }
+            }
+            const char *spath = is_guard ? "/OLIVE_GUARD_DISPOSABLE_IMAGE.TAG" : "/OLIVE_DISPOSABLE_TEST_DISK.TAG";
+            const char *sbody = is_guard ? "OLIVE_QEMU_GUARD_TEST_ONLY\n" : "OLIVE_QEMU_DISPOSABLE_TEST_IMAGE\n";
+            char sbuf[64]; sh_zero(sbuf, sizeof(sbuf));
+            usize slen = u_strlen(sbody);
+            bool sent_ok = (esp_vol != 0xFFFFFFFFU) &&
+                           (sh_stor_read(NULL, esp_vol, spath, 0, sbuf, sizeof(sbuf) - 1) == (i64)slen);
+            for (usize i = 0; sent_ok && i < slen; i++) {
+                if (sbuf[i] != sbody[i]) sent_ok = false;
+            }
+            if (!sent_ok) {
+                sout(pfx); sout(" REFUSED: missing disposable sentinel "); sout(spath); sout("\n");
+            } else if (is_guard) {
+                OliveStorLayoutReq lr = { .dev_id = dev_id, .pad = 0, .layout_ptr = (u64)&s_lay };
+                if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_DISK_LAYOUT, (u64)&lr) != OLIVE_OK ||
+                    !s_lay.gpt_valid || !s_lay.has_linux || !s_lay.has_esp) {
+                    sout("[STORGUARD] FAIL: invalid disposable guard disk layout\n");
+                } else {
+                    u32 linux_idx = 0, esp_idx = s_lay.esp_part_idx;
+                    for (u32 i = 0; i < s_lay.part_count; i++) {
+                        if (s_lay.parts[i].kind == OLIVE_PART_LINUX_FS) linux_idx = s_lay.parts[i].part_idx;
+                    }
+                    OlivePartTargetReq td = { .dev_id = dev_id, .part_idx = linux_idx };
+                    OlivePartFormatReq tf; sh_zero(&tf, sizeof(tf)); tf.dev_id = dev_id; tf.part_idx = linux_idx;
+                    OlivePartTargetReq te = { .dev_id = dev_id, .part_idx = esp_idx };
+                    OlivePartFormatReq tef; sh_zero(&tef, sizeof(tef)); tef.dev_id = dev_id; tef.part_idx = esp_idx;
+                    OliveInitGptReq ti; sh_zero(&ti, sizeof(ti)); ti.dev_id = dev_id;
+                    const char *bad = "CLOBBER";
+                    OliveStorWriteReq bw1, bw2;
+                    sh_zero(&bw1, sizeof(bw1)); bw1.vol_id = esp_vol; bw1.len = 7;
+                    bw1.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; bw1.buf_ptr = (u64)bad;
+                    psh_copy_lim(bw1.path, "/EFI/ubuntu/grubx64.efi", sizeof(bw1.path));
+                    sh_zero(&bw2, sizeof(bw2)); bw2.vol_id = esp_vol; bw2.len = 7;
+                    bw2.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; bw2.buf_ptr = (u64)bad;
+                    psh_copy_lim(bw2.path, "/EFI/BOOT/BOOTX64.EFI", sizeof(bw2.path));
+                    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_DELETE, (u64)&td) == OLIVE_ERR_ACCESS &&
+                        sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_FORMAT, (u64)&tf) == OLIVE_ERR_ACCESS &&
+                        sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_DELETE, (u64)&te) == OLIVE_ERR_ACCESS &&
+                        sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_FORMAT, (u64)&tef) == OLIVE_ERR_ACCESS &&
+                        sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_INIT_GPT, (u64)&ti) == OLIVE_ERR_ACCESS &&
+                        sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&bw1) == OLIVE_ERR_ACCESS &&
+                        sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&bw2) == OLIVE_ERR_ACCESS) {
+                        sout("[STORGUARD] PASS: disposable guard checks refused safely\n");
+                    } else {
+                        sout("[STORGUARD] FAIL: guard breach detected\n");
+                    }
+                }
+            } else {
+                OliveStorLayoutReq lr = { .dev_id = dev_id, .pad = 0, .layout_ptr = (u64)&s_lay };
+                if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_DISK_LAYOUT, (u64)&lr) != OLIVE_OK ||
+                    !s_lay.gpt_valid || !s_lay.has_linux || !s_lay.has_esp || s_lay.read_only) {
+                    sout("[STORTEST] FAIL: invalid target disk layout\n");
+                } else {
                     i64 new_p = 0;
                     if (s_lay.gap_count > 0) {
                         OlivePartCreateReq pc; sh_zero(&pc, sizeof(pc));
@@ -664,71 +722,11 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
                         const char *pmsg = "PERSISTENT_OLIVE_DATA_OK\n";
                         i64 w1 = sh_stor_write(NULL, data_vol, "/OliveNotes/PersistCheck.txt", 0, pmsg, u_strlen(pmsg),
                                                OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC);
-                        (void)sh_stor_write(NULL, data_vol, "/TEMP.TXT", 0, "del", 3, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC);
-                        i64 rn = sh_stor_rename(NULL, data_vol, "/TEMP.TXT", "/MOVED.TXT");
-                        i64 ul = sh_stor_unlink(NULL, data_vol, "/MOVED.TXT");
                         i64 sy = sh_stor_sync(NULL, data_vol, dev_id);
-                        wok = (w1 == (i64)u_strlen(pmsg) && rn == OLIVE_OK && ul == OLIVE_OK && sy == OLIVE_OK);
+                        wok = (w1 == (i64)u_strlen(pmsg) && sy == OLIVE_OK);
                     }
-                    /* 4. Install /EFI/OLIVE/ files & systemd-boot entry on ESP */
-                    bool iok = false;
-                    if (wok) {
-                        (void)sh_stor_mkdir(NULL, esp_vol, "/EFI/OLIVE");
-                        static const struct { u32 idx; const char *path; } k_mods[] = {
-                            { OLIVE_MOD_BOOTX64,    "/EFI/OLIVE/BOOTX64.EFI" },
-                            { OLIVE_MOD_KERNEL,     "/EFI/OLIVE/KERNEL.ELF" },
-                            { OLIVE_MOD_INIT,       "/EFI/OLIVE/INIT.ELF" },
-                            { OLIVE_MOD_SHELL,      "/EFI/OLIVE/SHELL.ELF" },
-                            { OLIVE_MOD_RAMFS,      "/EFI/OLIVE/RAMFS.ELF" },
-                            { OLIVE_MOD_DESKTOP,    "/EFI/OLIVE/DESKTOP.ELF" },
-                            { OLIVE_MOD_APPS,       "/EFI/OLIVE/APPS.ELF" },
-                            { OLIVE_MOD_NETD,       "/EFI/OLIVE/NETD.ELF" },
-                            { OLIVE_MOD_RTW_FW,     "/EFI/OLIVE/RTW8851B.BIN" },
-                            { OLIVE_MOD_WALLPAPERS, "/EFI/OLIVE/WALLPAPR.PAK" },
-                            { OLIVE_MOD_BUILDID,    "/EFI/OLIVE/BUILDID.TXT" },
-                        };
-                        iok = true;
-                        u32 written_mods = 0;
-                        for (usize mi = 0; mi < sizeof(k_mods) / sizeof(k_mods[0]); mi++) {
-                            u64 msz = 0;
-                            if (sys_boot_mod_info(INIT_CAP_SYSINFO, k_mods[mi].idx, &msz) != OLIVE_OK || msz == 0) continue;
-                            usize vsz = ((usize)msz + 4095U) & ~(usize)4095U;
-                            i64 vc = sys_vmo_create(vsz);
-                            u64 va = 0;
-                            if (vc <= 0 || sys_vmo_map((u32)vc, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK) {
-                                if (vc > 0) sys_cap_close((u32)vc);
-                                iok = false; break;
-                            }
-                            if (sys_boot_mod_read(INIT_CAP_SYSINFO, k_mods[mi].idx, (void *)(usize)va, (usize)msz) != (i64)msz ||
-                                sh_stor_write(NULL, esp_vol, k_mods[mi].path, 0, (const void *)(usize)va, (usize)msz,
-                                              OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != (i64)msz) {
-                                iok = false;
-                            } else {
-                                written_mods++;
-                            }
-                            sys_vmo_unmap(va, vsz);
-                            sys_cap_close((u32)vc);
-                            if (!iok) break;
-                        }
-                        if (iok && written_mods < 8U) iok = false;
-                        if (iok) {
-                            u8 elf_hdr[64];
-                            sh_zero(elf_hdr, sizeof(elf_hdr));
-                            i64 rg = sh_stor_read(NULL, esp_vol, "/EFI/OLIVE/KERNEL.ELF", 0, elf_hdr, sizeof(elf_hdr));
-                            if (rg != 64 || elf_hdr[0] != 0x7F || elf_hdr[1] != 'E' ||
-                                elf_hdr[2] != 'L' || elf_hdr[3] != 'F') {
-                                iok = false;
-                            }
-                        }
-                        (void)sh_stor_mkdir(NULL, esp_vol, "/loader");
-                        (void)sh_stor_mkdir(NULL, esp_vol, "/loader/entries");
-                        const char *conf = "title Olive OS\nefi /EFI/OLIVE/BOOTX64.EFI\n";
-                        if (iok && sh_stor_write(NULL, esp_vol, "/loader/entries/olive-os.conf", 0,
-                                                 conf, u_strlen(conf), OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) < 0) iok = false;
-                        (void)sh_stor_sync(NULL, 0xFFFFFFFFU, dev_id);
-                    }
-                    if (wok && iok) sout("[STORTEST] PASS: guards, GPT, FAT32 RW, and dual-boot ESP install ok\n");
-                    else { sout("[STORTEST] FAIL: wok="); sout_u64(wok); sout(" iok="); sout_u64(iok); sout(" new_p="); sout_u64((u64)new_p); sout("\n"); }
+                    if (wok) sout("[STORTEST] PASS: disposable QEMU disk test ok\n");
+                    else sout("[STORTEST] FAIL: disposable QEMU disk write failed\n");
                 }
             }
         }

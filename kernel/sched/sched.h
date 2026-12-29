@@ -14,6 +14,7 @@ void    sched_block(void);
 void    sched_block_release(Spinlock *lk);
 void    sched_sleep_ms(u64 ms);
 void    sched_yield(void);
+bool    sched_is_running(void);
 void    sched_on_tick(void);
 void    sched_after_switch(void);
 i64     sched_join_thread(Thread *target);

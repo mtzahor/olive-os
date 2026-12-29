@@ -22,7 +22,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld llvm qemu-system-x86 ovmf make python3
+            clang lld llvm qemu-system-x86 ovmf dosfstools make python3
 
       - name: Print toolchain info
         run: make info
@@ -34,7 +34,9 @@ jobs:
         run: make bootlog-test
 
       - name: Run QEMU dual-boot installer & FAT32 persistence test
-        run: make installer-test
+        run: |
+          OVMF="$(make -s info | awk '/^OVMF_CODE:/ {print $2}')"
+          python3 tools/test_installer.py --ovmf "$OVMF" --image build/olive-esp.img --require-fsck-fat
 
       - name: Upload built image and matching ELFs
         if: success()
@@ -60,7 +62,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld llvm qemu-system-x86 ovmf make python3
+            clang lld llvm qemu-system-x86 ovmf dosfstools make python3
 
       - name: Build Olive OS
         run: make all

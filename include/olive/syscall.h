@@ -223,3 +223,4 @@ typedef struct {
 #define OLIVE_FEAT_AVX2         (1U << 5)
 #define OLIVE_FEAT_FSGSBASE     (1U << 6)
 #define OLIVE_FEAT_HPET         (1U << 7)
+#define OLIVE_FEAT_HYPERVISOR   (1U << 8)

@@ -2,6 +2,7 @@
 
 #include <olive/types.h>
 #include <olive/storage.h>
+#include "sync/mutex.h"
 
 typedef bool (*BlkReadFn)(void *ctx, u64 lba, u32 count, void *buf);
 typedef bool (*BlkWriteFn)(void *ctx, u64 lba, u32 count, const void *buf);
@@ -21,6 +22,8 @@ typedef struct {
     u32 has_linux;
     u32 has_esp;
     u32 esp_part_idx;
+    bool rescanning;
+    KernelMutex gpt_lock;
     char name[16];
     char model[48];
     void *ctx;

@@ -6,9 +6,11 @@
 #include "mm/heap.h"
 #include "console/kprintf.h"
 #include "lib/string.h"
+#include "sync/mutex.h"
 
 typedef struct {
     bool active;
+    u32  in_flight;
     u32  vol_id;
     u32  dev_id;
     u32  part_idx;
@@ -27,6 +29,7 @@ static BlkDevice  g_devs[OLIVE_BLK_MAX_DEVS];
 static u32        g_dev_count = 0;
 static MountedVol g_vols[OLIVE_BLK_MAX_VOLS];
 static u32        g_vol_count = 0;
+static KernelMutex g_vol_lock = KERNEL_MUTEX_INIT;
 
 static u32 g_ufs_present = 0;
 static u16 g_ufs_vid = 0;
@@ -69,6 +72,7 @@ static bool starts_ci(const char *s, const char *prefix) {
 }
 
 void blk_init(void) {
+    kmutex_init(&g_vol_lock);
     memset(g_devs, 0, sizeof(g_devs));
     memset(g_vols, 0, sizeof(g_vols));
     g_dev_count = 0;
@@ -96,8 +100,8 @@ bool blk_read_sectors(BlkDevice *dev, u64 lba, u32 count, void *buf) {
     if (!dev || !dev->read_fn || !buf || count == 0) return false;
     if (lba >= dev->sector_count || (u64)count > dev->sector_count - lba) return false;
     if (!dev->read_fn(dev->ctx, lba, count, buf)) return false;
-    dev->reads_ok++;
-    dev->bytes_read += (u64)count * (u64)dev->sector_size;
+    __atomic_fetch_add(&dev->reads_ok, 1ULL, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&dev->bytes_read, (u64)count * (u64)dev->sector_size, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -150,8 +154,8 @@ bool blk_write_sectors(BlkDevice *dev, u64 lba, u32 count, const void *buf) {
     if (!dev || dev->read_only || !dev->write_fn || !buf || count == 0) return false;
     if (lba >= dev->sector_count || (u64)count > dev->sector_count - lba) return false;
     if (!dev->write_fn(dev->ctx, lba, count, buf)) return false;
-    dev->writes_ok++;
-    dev->bytes_written += (u64)count * (u64)dev->sector_size;
+    __atomic_fetch_add(&dev->writes_ok, 1ULL, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&dev->bytes_written, (u64)count * (u64)dev->sector_size, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -217,10 +221,16 @@ i32 blk_register_volume_ex(BlkDevice *dev, u32 part_idx, u32 fs_type,
                            u32 part_kind, bool is_esp, bool is_olive_data,
                            bool read_only, u64 start_byte, u64 size_bytes,
                            const char *label, void *fs_ctx) {
-    if (!dev || g_vol_count >= OLIVE_BLK_MAX_VOLS) return -1;
+    if (!dev) return -1;
+    kmutex_lock(&g_vol_lock);
+    if (g_vol_count >= OLIVE_BLK_MAX_VOLS) {
+        kmutex_unlock(&g_vol_lock);
+        return -1;
+    }
     MountedVol *v = &g_vols[g_vol_count];
     memset(v, 0, sizeof(*v));
     v->active = true;
+    v->in_flight = 0;
     v->vol_id = g_vol_count;
     v->dev_id = dev->dev_id;
     v->part_idx = part_idx;
@@ -233,13 +243,16 @@ i32 blk_register_volume_ex(BlkDevice *dev, u32 part_idx, u32 fs_type,
     v->size_bytes = size_bytes;
     s_copy(v->label, (label && label[0]) ? label : "FAT32", sizeof(v->label));
     v->fs_ctx = fs_ctx;
+    u32 vid = v->vol_id;
+    bool ro = v->read_only;
     g_vol_count++;
+    kmutex_unlock(&g_vol_lock);
     kprintf("[BLK]  Mounted %s FAT32 vol%u \"%s\" on %s p%u (%lu MiB%s)\n",
-            v->read_only ? "read-only" : "read-write",
-            v->vol_id, v->label, dev->name, part_idx,
+            ro ? "read-only" : "read-write",
+            vid, (label && label[0]) ? label : "FAT32", dev->name, part_idx,
             size_bytes / (1024ULL * 1024ULL),
             is_esp ? ", ESP" : (is_olive_data ? ", Olive" : ""));
-    return (i32)v->vol_id;
+    return (i32)vid;
 }
 
 i32 blk_register_volume(BlkDevice *dev, u32 part_idx, u32 fs_type,
@@ -309,16 +322,54 @@ static void scan_partitions(BlkDevice *dev) {
     }
 }
 
-i32 blk_rescan_device(u32 dev_id) {
-    if (dev_id >= g_dev_count) return OLIVE_ERR_NOTFOUND;
+static BlkDevice *dev_quiesce_begin(u32 dev_id) {
+    kmutex_lock(&g_vol_lock);
+    if (dev_id >= g_dev_count) {
+        kmutex_unlock(&g_vol_lock);
+        return NULL;
+    }
     BlkDevice *d = &g_devs[dev_id];
+    while (d->rescanning) {
+        kmutex_unlock(&g_vol_lock);
+        if (sched_is_running()) sched_yield();
+        else cpu_pause();
+        kmutex_lock(&g_vol_lock);
+    }
+    d->rescanning = true;
+    for (;;) {
+        bool busy = false;
+        for (u32 i = 0; i < g_vol_count; i++) {
+            if (g_vols[i].dev_id == dev_id && g_vols[i].in_flight > 0U) {
+                busy = true;
+                break;
+            }
+        }
+        if (!busy) break;
+        kmutex_unlock(&g_vol_lock);
+        if (sched_is_running()) sched_yield();
+        else cpu_pause();
+        kmutex_lock(&g_vol_lock);
+    }
+    kmutex_unlock(&g_vol_lock);
+    return d;
+}
 
-    /* Compact g_vols removing old entries for dev_id (keeping other devices intact) */
+static void dev_quiesce_end(BlkDevice *d) {
+    kmutex_lock(&g_vol_lock);
+    d->rescanning = false;
+    kmutex_unlock(&g_vol_lock);
+}
+
+static i32 rescan_quiesced(BlkDevice *d, u32 dev_id) {
+    /* Caller holds exclusive d->rescanning = true with zero in_flight ops on dev_id */
+    void *to_free[OLIVE_BLK_MAX_VOLS];
+    u32 fc = 0;
+    kmutex_lock(&g_vol_lock);
     MountedVol kept[OLIVE_BLK_MAX_VOLS];
     u32 kc = 0;
     for (u32 i = 0; i < g_vol_count; i++) {
         if (g_vols[i].dev_id == dev_id) {
-            if (g_vols[i].fs_ctx) kfree(g_vols[i].fs_ctx);
+            if (g_vols[i].fs_ctx) to_free[fc++] = g_vols[i].fs_ctx;
             continue;
         }
         kept[kc] = g_vols[i];
@@ -328,9 +379,23 @@ i32 blk_rescan_device(u32 dev_id) {
     memset(g_vols, 0, sizeof(g_vols));
     for (u32 i = 0; i < kc; i++) g_vols[i] = kept[i];
     g_vol_count = kc;
+    kmutex_unlock(&g_vol_lock);
 
+    for (u32 i = 0; i < fc; i++) kfree(to_free[i]);
     scan_partitions(d);
-    return (i32)g_vol_count;
+
+    kmutex_lock(&g_vol_lock);
+    i32 vc = (i32)g_vol_count;
+    kmutex_unlock(&g_vol_lock);
+    return vc;
+}
+
+i32 blk_rescan_device(u32 dev_id) {
+    BlkDevice *d = dev_quiesce_begin(dev_id);
+    if (!d) return OLIVE_ERR_NOTFOUND;
+    i32 vc = rescan_quiesced(d, dev_id);
+    dev_quiesce_end(d);
+    return vc;
 }
 
 i32 blk_register_device_rw(u32 type, const char *name, const char *model,
@@ -343,6 +408,7 @@ i32 blk_register_device_rw(u32 type, const char *name, const char *model,
 
     BlkDevice *d = &g_devs[g_dev_count];
     memset(d, 0, sizeof(*d));
+    kmutex_init(&d->gpt_lock);
     d->dev_id = g_dev_count;
     d->type = type;
     d->sector_size = sector_size;
@@ -375,6 +441,7 @@ i32 blk_register_device(u32 type, const char *name, const char *model,
 void blk_get_info(OliveStorageInfo *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
+    kmutex_lock(&g_vol_lock);
     out->disk_count = g_dev_count;
     out->vol_count = g_vol_count;
     out->ufs_present = g_ufs_present;
@@ -393,10 +460,10 @@ void blk_get_info(OliveStorageInfo *out) {
         di->read_only = d->read_only ? 1U : 0U;
         di->sector_count = d->sector_count;
         di->size_mb = (d->sector_count * (u64)d->sector_size) / (1024ULL * 1024ULL);
-        di->reads_ok = d->reads_ok;
-        di->bytes_read = d->bytes_read;
-        di->writes_ok = d->writes_ok;
-        di->bytes_written = d->bytes_written;
+        di->reads_ok = __atomic_load_n(&d->reads_ok, __ATOMIC_RELAXED);
+        di->bytes_read = __atomic_load_n(&d->bytes_read, __ATOMIC_RELAXED);
+        di->writes_ok = __atomic_load_n(&d->writes_ok, __ATOMIC_RELAXED);
+        di->bytes_written = __atomic_load_n(&d->bytes_written, __ATOMIC_RELAXED);
         di->has_gpt = d->has_gpt;
         di->has_linux = d->has_linux;
         di->has_esp = d->has_esp;
@@ -429,12 +496,14 @@ void blk_get_info(OliveStorageInfo *out) {
         s_copy(vi->label, v->label, sizeof(vi->label));
         s_copy(vi->dev_name, d->name, sizeof(vi->dev_name));
     }
+    kmutex_unlock(&g_vol_lock);
 }
 
 i64 blk_disk_layout(u32 dev_id, OliveDiskLayout *out) {
     if (dev_id >= g_dev_count || !out) return OLIVE_ERR_INVAL;
     i64 rc = gpt_read_layout(&g_devs[dev_id], out);
     if (rc != OLIVE_OK) return rc;
+    kmutex_lock(&g_vol_lock);
     for (u32 p = 0; p < out->part_count; p++) {
         for (u32 v = 0; v < g_vol_count; v++) {
             if (g_vols[v].dev_id == dev_id && g_vols[v].part_idx == out->parts[p].part_idx) {
@@ -443,6 +512,7 @@ i64 blk_disk_layout(u32 dev_id, OliveDiskLayout *out) {
             }
         }
     }
+    kmutex_unlock(&g_vol_lock);
     return OLIVE_OK;
 }
 
@@ -489,7 +559,7 @@ static bool blk_esp_path_allowed(const MountedVol *v, const char *raw_path, bool
         return true;
     }
     if (eq_ci(norm, "/EFI/BOOT/BOOTX64.EFI") && !is_mkdir) {
-        const Fat32Vol *fv = (const Fat32Vol *)v->fs_ctx;
+        Fat32Vol *fv = (Fat32Vol *)v->fs_ctx;
         OliveDirEntry st;
         if (fat32_stat(fv, "/EFI/BOOT/BOOTX64.EFI", &st) != OLIVE_OK) {
             return true; /* Does not exist yet -> safe to install */
@@ -500,111 +570,188 @@ static bool blk_esp_path_allowed(const MountedVol *v, const char *raw_path, bool
     return false;
 }
 
+static i64 vol_acquire(u32 vol_id, bool need_write, MountedVol *snap, Fat32Vol **fv_out) {
+    for (;;) {
+        kmutex_lock(&g_vol_lock);
+        if (vol_id >= g_vol_count) {
+            kmutex_unlock(&g_vol_lock);
+            return OLIVE_ERR_INVAL;
+        }
+        MountedVol *v = &g_vols[vol_id];
+        if (!v->active || v->fs_type != OLIVE_FS_FAT32 || !v->fs_ctx) {
+            kmutex_unlock(&g_vol_lock);
+            return OLIVE_ERR_NOTFOUND;
+        }
+        if (g_devs[v->dev_id].rescanning) {
+            kmutex_unlock(&g_vol_lock);
+            if (sched_is_running()) sched_yield();
+            else cpu_pause();
+            continue;
+        }
+        if (need_write && v->read_only) {
+            kmutex_unlock(&g_vol_lock);
+            return OLIVE_ERR_ACCESS;
+        }
+        v->in_flight++;
+        if (snap) *snap = *v;
+        if (fv_out) *fv_out = (Fat32Vol *)v->fs_ctx;
+        kmutex_unlock(&g_vol_lock);
+        return OLIVE_OK;
+    }
+}
+
+static void vol_release(u32 vol_id) {
+    kmutex_lock(&g_vol_lock);
+    if (vol_id < g_vol_count && g_vols[vol_id].in_flight > 0U) {
+        g_vols[vol_id].in_flight--;
+    }
+    kmutex_unlock(&g_vol_lock);
+}
+
 /* ==================== Filesystem & Partition Dispatch ==================== */
 
 i64 blk_list_dir(u32 vol_id, const char *path, OliveDirEntry *out, u32 max_entries) {
-    if (vol_id >= g_vol_count || !out || max_entries == 0) return OLIVE_ERR_INVAL;
-    const MountedVol *v = &g_vols[vol_id];
-    if (v->fs_type != OLIVE_FS_FAT32 || !v->fs_ctx) return OLIVE_ERR_NOTFOUND;
-    return fat32_list_dir((const Fat32Vol *)v->fs_ctx, (path && path[0]) ? path : "/", out, max_entries);
+    if (!out || max_entries == 0) return OLIVE_ERR_INVAL;
+    Fat32Vol *fv = NULL;
+    i64 rc = vol_acquire(vol_id, false, NULL, &fv);
+    if (rc != OLIVE_OK) return rc;
+    i64 res = fat32_list_dir(fv, (path && path[0]) ? path : "/", out, max_entries);
+    vol_release(vol_id);
+    return res;
 }
 
 i64 blk_stat_path(u32 vol_id, const char *path, OliveDirEntry *out) {
-    if (vol_id >= g_vol_count || !path || !out) return OLIVE_ERR_INVAL;
-    const MountedVol *v = &g_vols[vol_id];
-    if (v->fs_type != OLIVE_FS_FAT32 || !v->fs_ctx) return OLIVE_ERR_NOTFOUND;
-    return fat32_stat((const Fat32Vol *)v->fs_ctx, path, out);
+    if (!path || !out) return OLIVE_ERR_INVAL;
+    Fat32Vol *fv = NULL;
+    i64 rc = vol_acquire(vol_id, false, NULL, &fv);
+    if (rc != OLIVE_OK) return rc;
+    i64 res = fat32_stat(fv, path, out);
+    vol_release(vol_id);
+    return res;
 }
 
 i64 blk_read_file(u32 vol_id, const char *path, u32 offset, u8 *out, u32 max_len) {
-    if (vol_id >= g_vol_count || !path || !out || max_len == 0) return OLIVE_ERR_INVAL;
-    const MountedVol *v = &g_vols[vol_id];
-    if (v->fs_type != OLIVE_FS_FAT32 || !v->fs_ctx) return OLIVE_ERR_NOTFOUND;
-    return fat32_read_file((const Fat32Vol *)v->fs_ctx, path, offset, out, max_len);
+    if (!path || !out || max_len == 0) return OLIVE_ERR_INVAL;
+    Fat32Vol *fv = NULL;
+    i64 rc = vol_acquire(vol_id, false, NULL, &fv);
+    if (rc != OLIVE_OK) return rc;
+    i64 res = fat32_read_file(fv, path, offset, out, max_len);
+    vol_release(vol_id);
+    return res;
 }
 
 i64 blk_write_file(u32 vol_id, const char *path, u32 offset, const u8 *data, u32 len, u32 flags) {
-    if (vol_id >= g_vol_count || !path) return OLIVE_ERR_INVAL;
-    MountedVol *v = &g_vols[vol_id];
-    if (v->fs_type != OLIVE_FS_FAT32 || !v->fs_ctx) return OLIVE_ERR_NOTFOUND;
-    if (v->read_only) return OLIVE_ERR_ACCESS;
-    if (!blk_esp_path_allowed(v, path, false)) return OLIVE_ERR_ACCESS;
-    return fat32_write_file((Fat32Vol *)v->fs_ctx, path, offset, data, len, flags);
+    if (!path) return OLIVE_ERR_INVAL;
+    MountedVol snap;
+    Fat32Vol *fv = NULL;
+    i64 rc = vol_acquire(vol_id, true, &snap, &fv);
+    if (rc != OLIVE_OK) return rc;
+    i64 res = blk_esp_path_allowed(&snap, path, false)
+                  ? fat32_write_file(fv, path, offset, data, len, flags)
+                  : OLIVE_ERR_ACCESS;
+    vol_release(vol_id);
+    return res;
 }
 
 i64 blk_mkdir(u32 vol_id, const char *path) {
-    if (vol_id >= g_vol_count || !path) return OLIVE_ERR_INVAL;
-    MountedVol *v = &g_vols[vol_id];
-    if (v->fs_type != OLIVE_FS_FAT32 || !v->fs_ctx) return OLIVE_ERR_NOTFOUND;
-    if (v->read_only) return OLIVE_ERR_ACCESS;
-    if (!blk_esp_path_allowed(v, path, true)) return OLIVE_ERR_ACCESS;
-    return fat32_mkdir((Fat32Vol *)v->fs_ctx, path);
+    if (!path) return OLIVE_ERR_INVAL;
+    MountedVol snap;
+    Fat32Vol *fv = NULL;
+    i64 rc = vol_acquire(vol_id, true, &snap, &fv);
+    if (rc != OLIVE_OK) return rc;
+    i64 res = blk_esp_path_allowed(&snap, path, true)
+                  ? fat32_mkdir(fv, path)
+                  : OLIVE_ERR_ACCESS;
+    vol_release(vol_id);
+    return res;
 }
 
 i64 blk_unlink(u32 vol_id, const char *path) {
-    if (vol_id >= g_vol_count || !path) return OLIVE_ERR_INVAL;
-    MountedVol *v = &g_vols[vol_id];
-    if (v->fs_type != OLIVE_FS_FAT32 || !v->fs_ctx) return OLIVE_ERR_NOTFOUND;
-    if (v->read_only) return OLIVE_ERR_ACCESS;
-    if (!blk_esp_path_allowed(v, path, false)) return OLIVE_ERR_ACCESS;
-    return fat32_unlink((Fat32Vol *)v->fs_ctx, path);
+    if (!path) return OLIVE_ERR_INVAL;
+    MountedVol snap;
+    Fat32Vol *fv = NULL;
+    i64 rc = vol_acquire(vol_id, true, &snap, &fv);
+    if (rc != OLIVE_OK) return rc;
+    i64 res = blk_esp_path_allowed(&snap, path, false)
+                  ? fat32_unlink(fv, path)
+                  : OLIVE_ERR_ACCESS;
+    vol_release(vol_id);
+    return res;
 }
 
 i64 blk_rename(u32 vol_id, const char *old_path, const char *new_path) {
-    if (vol_id >= g_vol_count || !old_path || !new_path) return OLIVE_ERR_INVAL;
-    MountedVol *v = &g_vols[vol_id];
-    if (v->fs_type != OLIVE_FS_FAT32 || !v->fs_ctx) return OLIVE_ERR_NOTFOUND;
-    if (v->read_only) return OLIVE_ERR_ACCESS;
-    if (!blk_esp_path_allowed(v, old_path, false) ||
-        !blk_esp_path_allowed(v, new_path, false)) return OLIVE_ERR_ACCESS;
-    return fat32_rename((Fat32Vol *)v->fs_ctx, old_path, new_path);
+    if (!old_path || !new_path) return OLIVE_ERR_INVAL;
+    MountedVol snap;
+    Fat32Vol *fv = NULL;
+    i64 rc = vol_acquire(vol_id, true, &snap, &fv);
+    if (rc != OLIVE_OK) return rc;
+    i64 res = (blk_esp_path_allowed(&snap, old_path, false) &&
+               blk_esp_path_allowed(&snap, new_path, false))
+                  ? fat32_rename(fv, old_path, new_path)
+                  : OLIVE_ERR_ACCESS;
+    vol_release(vol_id);
+    return res;
 }
 
 i64 blk_sync(u32 vol_id, u32 dev_id) {
     if (vol_id == 0xFFFFFFFFU) {
         i64 last_rc = OLIVE_OK;
-        for (u32 i = 0; i < g_vol_count; i++) {
-            if (g_vols[i].fs_type == OLIVE_FS_FAT32 && g_vols[i].fs_ctx) {
-                i64 rc = fat32_sync((Fat32Vol *)g_vols[i].fs_ctx);
-                if (rc != OLIVE_OK) last_rc = rc;
-            }
+        for (u32 i = 0; i < OLIVE_BLK_MAX_VOLS; i++) {
+            Fat32Vol *fv = NULL;
+            if (vol_acquire(i, false, NULL, &fv) != OLIVE_OK) continue;
+            i64 rc = fat32_sync(fv);
+            if (rc != OLIVE_OK) last_rc = rc;
+            vol_release(i);
         }
         if (dev_id < g_dev_count) {
             if (!blk_flush(&g_devs[dev_id])) last_rc = OLIVE_ERR_FAULT;
         }
         return last_rc;
     }
-    if (vol_id >= g_vol_count) return OLIVE_ERR_INVAL;
-    MountedVol *v = &g_vols[vol_id];
-    if (v->fs_type != OLIVE_FS_FAT32 || !v->fs_ctx) return OLIVE_ERR_NOTFOUND;
-    return fat32_sync((Fat32Vol *)v->fs_ctx);
+    Fat32Vol *fv = NULL;
+    i64 rc = vol_acquire(vol_id, false, NULL, &fv);
+    if (rc != OLIVE_OK) return rc;
+    i64 res = fat32_sync(fv);
+    vol_release(vol_id);
+    return res;
 }
 
 i64 blk_part_create(const OlivePartCreateReq *req) {
-    if (!req || req->dev_id >= g_dev_count) return OLIVE_ERR_INVAL;
-    i64 rc = gpt_create_partition(&g_devs[req->dev_id], req);
-    if (rc > 0) (void)blk_rescan_device(req->dev_id);
+    if (!req) return OLIVE_ERR_INVAL;
+    BlkDevice *d = dev_quiesce_begin(req->dev_id);
+    if (!d) return OLIVE_ERR_INVAL;
+    i64 rc = gpt_create_partition(d, req);
+    if (rc > 0) (void)rescan_quiesced(d, req->dev_id);
+    dev_quiesce_end(d);
     return rc;
 }
 
 i64 blk_part_delete(u32 dev_id, u32 part_idx) {
-    if (dev_id >= g_dev_count) return OLIVE_ERR_INVAL;
-    i64 rc = gpt_delete_partition(&g_devs[dev_id], part_idx);
-    if (rc == OLIVE_OK) (void)blk_rescan_device(dev_id);
+    BlkDevice *d = dev_quiesce_begin(dev_id);
+    if (!d) return OLIVE_ERR_INVAL;
+    i64 rc = gpt_delete_partition(d, part_idx);
+    if (rc == OLIVE_OK) (void)rescan_quiesced(d, dev_id);
+    dev_quiesce_end(d);
     return rc;
 }
 
 i64 blk_part_format(const OlivePartFormatReq *req) {
-    if (!req || req->dev_id >= g_dev_count) return OLIVE_ERR_INVAL;
-    i64 rc = gpt_format_partition(&g_devs[req->dev_id], req);
-    if (rc == OLIVE_OK) (void)blk_rescan_device(req->dev_id);
+    if (!req) return OLIVE_ERR_INVAL;
+    BlkDevice *d = dev_quiesce_begin(req->dev_id);
+    if (!d) return OLIVE_ERR_INVAL;
+    i64 rc = gpt_format_partition(d, req);
+    if (rc == OLIVE_OK) (void)rescan_quiesced(d, req->dev_id);
+    dev_quiesce_end(d);
     return rc;
 }
 
 i64 blk_init_blank_gpt(const OliveInitGptReq *req) {
-    if (!req || req->dev_id >= g_dev_count) return OLIVE_ERR_INVAL;
-    i64 rc = gpt_init_blank_disk(&g_devs[req->dev_id], req);
-    if (rc == OLIVE_OK) (void)blk_rescan_device(req->dev_id);
+    if (!req) return OLIVE_ERR_INVAL;
+    BlkDevice *d = dev_quiesce_begin(req->dev_id);
+    if (!d) return OLIVE_ERR_INVAL;
+    i64 rc = gpt_init_blank_disk(d, req);
+    if (rc == OLIVE_OK) (void)rescan_quiesced(d, req->dev_id);
+    dev_quiesce_end(d);
     return rc;
 }
 
@@ -638,6 +785,7 @@ static const char *blk_type_str(u32 t) {
 u32 blk_status_text(char *buf, usize max_len) {
     if (!buf || max_len == 0) return 0;
     usize p = 0;
+    kmutex_lock(&g_vol_lock);
     if (g_ufs_present) {
         p = b_str(buf, p, max_len, "  UFSHCI ");
         p = b_hex(buf, p, max_len, g_ufs_vid, 4);
@@ -695,6 +843,7 @@ u32 blk_status_text(char *buf, usize max_len) {
             p = b_str(buf, p, max_len, ")\n");
         }
     }
+    kmutex_unlock(&g_vol_lock);
     buf[p] = 0;
     return (u32)p;
 }

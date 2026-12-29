@@ -1,9 +1,11 @@
 #pragma once
 
 #include "blk.h"
+#include "sync/mutex.h"
 
 typedef struct {
     BlkDevice *dev;
+    KernelMutex lock;
     u64 part_byte_off;
     u64 part_size_bytes;
     u32 bytes_per_sector;
@@ -37,10 +39,10 @@ bool fat32_try_mount_ex(BlkDevice *dev, u32 part_idx, u32 part_kind,
                         bool is_esp, bool is_olive_data, bool force_ro,
                         u64 part_byte_off, u64 part_size_bytes);
 
-i64  fat32_list_dir(const Fat32Vol *vol, const char *path, OliveDirEntry *out, u32 max_entries);
-i64  fat32_stat(const Fat32Vol *vol, const char *path, OliveDirEntry *out);
-bool fat32_file_is_olive_bootx64(const Fat32Vol *vol, const char *path);
-i64  fat32_read_file(const Fat32Vol *vol, const char *path, u32 offset, u8 *out, u32 max_len);
+i64  fat32_list_dir(Fat32Vol *vol, const char *path, OliveDirEntry *out, u32 max_entries);
+i64  fat32_stat(Fat32Vol *vol, const char *path, OliveDirEntry *out);
+bool fat32_file_is_olive_bootx64(Fat32Vol *vol, const char *path);
+i64  fat32_read_file(Fat32Vol *vol, const char *path, u32 offset, u8 *out, u32 max_len);
 i64  fat32_write_file(Fat32Vol *vol, const char *path, u32 offset, const u8 *data, u32 len, u32 flags);
 i64  fat32_mkdir(Fat32Vol *vol, const char *path);
 i64  fat32_unlink(Fat32Vol *vol, const char *path);

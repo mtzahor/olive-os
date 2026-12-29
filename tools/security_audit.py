@@ -172,6 +172,38 @@ def check_storage_safety_guards(findings: list[dict]) -> None:
                 "file": "kernel/sys/syscalls.c",
                 "line": 1,
             })
+    if gpt_p.is_file():
+        gt = gpt_p.read_text(encoding="utf-8")
+        if "gpt_crc32(entries, ent_bytes) != le32(hdr + 88)" not in gt:
+            findings.append({
+                "ruleId": "OLIVE-SEC-GPT-ENTRY-CRC",
+                "level": "error",
+                "message": "GPT entry-array CRC32 must be verified before reading/modifying entries",
+                "file": "kernel/storage/gpt.c",
+                "line": 1,
+            })
+    for lock_rel in ("kernel/storage/fat32.c", "kernel/storage/gpt.c", "kernel/storage/blk.c"):
+        lp = ROOT / lock_rel
+        if lp.is_file() and "kmutex_lock(" not in lp.read_text(encoding="utf-8"):
+            findings.append({
+                "ruleId": "OLIVE-SEC-STOR-LOCKING",
+                "level": "error",
+                "message": f"Missing kmutex_lock synchronization in {lock_rel}",
+                "file": lock_rel,
+                "line": 1,
+            })
+    for gate_rel in ("user/gui/app_host.c", "user/shell.c"):
+        gp = ROOT / gate_rel
+        if gp.is_file():
+            gtxt = gp.read_text(encoding="utf-8")
+            if "OLIVE_DISPOSABLE_TEST_DISK.TAG" not in gtxt or "OLIVE_FEAT_HYPERVISOR" not in gtxt:
+                findings.append({
+                    "ruleId": "OLIVE-SEC-STORTEST-GATE",
+                    "level": "error",
+                    "message": f"stortest must be gated on QEMU + disposable sentinel in {gate_rel}",
+                    "file": gate_rel,
+                    "line": 1,
+                })
 
 
 def check_unsafe_c_apis(findings: list[dict]) -> None:

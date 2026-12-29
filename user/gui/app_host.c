@@ -1194,6 +1194,433 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
     host_send_msg_reliable(id, WM_EV_RPC_REP, &rep, sizeof(rep));
 }
 
+/* ---- Disposable-Image Storage Self-Tests (QEMU only, never real hardware) ---- */
+
+static bool stor_has_qemu_str(const char *s) {
+    if (!s) return false;
+    for (usize i = 0; s[i]; i++) {
+        if (s[i] == 'Q' && s[i + 1] == 'E' && s[i + 2] == 'M' && s[i + 3] == 'U') return true;
+    }
+    return false;
+}
+
+static bool is_disposable_qemu_disk(u32 dev_id, const char *sentinel_path,
+                                    const char *sentinel_body, u32 *out_esp_vol,
+                                    const char *prefix) {
+    static OliveSysInfo s_sys;
+    static OliveStorageInfo s_si;
+    g_memset(&s_sys, 0, sizeof(s_sys));
+    if (sys_sysinfo(INIT_CAP_SYSINFO, &s_sys) != OLIVE_OK) {
+        u_print(prefix); u_print(" REFUSED: sysinfo unavailable\n");
+        return false;
+    }
+    bool is_qemu_cpu = ((s_sys.features & OLIVE_FEAT_HYPERVISOR) != 0) ||
+                       stor_has_qemu_str(s_sys.cpu_brand);
+    if (!is_qemu_cpu) {
+        u_print(prefix); u_print(" REFUSED: real hardware detected (QEMU disposable test only)\n");
+        return false;
+    }
+    g_memset(&s_si, 0, sizeof(s_si));
+    if (sys_storage_info(INIT_CAP_SYSINFO, &s_si) != OLIVE_OK || dev_id >= s_si.disk_count) {
+        u_print(prefix); u_print(" REFUSED: target disk not found\n");
+        return false;
+    }
+    const OliveDiskInfo *di = &s_si.disks[dev_id];
+    if (di->read_only || di->size_mb > 512U || !stor_has_qemu_str(di->model)) {
+        u_print(prefix); u_print(" REFUSED: target is not a writable <=512 MiB QEMU disk\n");
+        return false;
+    }
+    if (!sentinel_path || !sentinel_body) {
+        if (out_esp_vol) *out_esp_vol = 0xFFFFFFFFU;
+        return true;
+    }
+    u32 esp_vol = 0xFFFFFFFFU;
+    for (u32 v = 0; v < s_si.vol_count; v++) {
+        if (s_si.vols[v].dev_id == dev_id && s_si.vols[v].is_esp) { esp_vol = v; break; }
+    }
+    if (esp_vol == 0xFFFFFFFFU) {
+        u_print(prefix); u_print(" REFUSED: sentinel ESP volume not found\n");
+        return false;
+    }
+    char sbuf[64];
+    g_memset(sbuf, 0, sizeof(sbuf));
+    OliveStorReadReq srr;
+    g_memset(&srr, 0, sizeof(srr));
+    srr.vol_id = esp_vol;
+    srr.max_len = sizeof(sbuf) - 1;
+    srr.buf_ptr = (u64)sbuf;
+    g_strcpy_lim(srr.path, sentinel_path, sizeof(srr.path));
+    usize want_len = u_strlen(sentinel_body);
+    i64 got = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&srr);
+    if (got != (i64)want_len) {
+        u_print(prefix); u_print(" REFUSED: missing disposable sentinel ");
+        u_print(sentinel_path); u_print("\n");
+        return false;
+    }
+    for (usize i = 0; i < want_len; i++) {
+        if (sbuf[i] != sentinel_body[i]) {
+            u_print(prefix); u_print(" REFUSED: disposable sentinel content mismatch\n");
+            return false;
+        }
+    }
+    if (out_esp_vol) *out_esp_vol = esp_vol;
+    return true;
+}
+
+static u32 g_mt_vol = 0;
+static u32 g_mt_dev = 0;
+static u8  g_mt_stacks[4][16384] __attribute__((aligned(16)));
+
+static void mt_fmt_path(char *out, usize cap, const char *p0, u32 a, const char *p1, u32 b, const char *p2) {
+    usize p = 0; out[0] = 0;
+    g_append(out, &p, cap, p0);
+    p += g_fmt_u64(out + p, cap - p, a);
+    if (p1) g_append(out, &p, cap, p1);
+    if (p1 && p2) {
+        p += g_fmt_u64(out + p, cap - p, b);
+        g_append(out, &p, cap, p2);
+    }
+}
+
+static void mt_worker_entry(u64 w_arg) {
+    u32 w = (u32)w_arg;
+    u32 vol = g_mt_vol;
+    u32 dev = g_mt_dev;
+    i64 errs = 0;
+
+    char dir[32];
+    mt_fmt_path(dir, sizeof(dir), "/MT_W", w, NULL, 0, NULL);
+    OliveStorPathReq mk; g_memset(&mk, 0, sizeof(mk)); mk.vol_id = vol;
+    g_strcpy_lim(mk.path, dir, sizeof(mk.path));
+    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&mk) != OLIVE_OK) errs++;
+
+    g_strcpy_lim(mk.path, "/MT_SHARED", sizeof(mk.path));
+    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&mk) != OLIVE_OK) errs++;
+
+    u8 wbuf[1024];
+    u8 rbuf[1024];
+    for (u32 i = 0; i < 5; i++) {
+        char fp[64];
+        usize pp = 0; fp[0] = 0;
+        g_append(fp, &pp, sizeof(fp), "/MT_W"); pp += g_fmt_u64(fp + pp, sizeof(fp) - pp, w);
+        g_append(fp, &pp, sizeof(fp), "/Data_"); pp += g_fmt_u64(fp + pp, sizeof(fp) - pp, w);
+        g_append(fp, &pp, sizeof(fp), "_"); pp += g_fmt_u64(fp + pp, sizeof(fp) - pp, i);
+        g_append(fp, &pp, sizeof(fp), ".bin");
+
+        u32 total = 3072U + 512U * i;
+        u32 off = 0;
+        while (off < total) {
+            u32 chunk = total - off;
+            if (chunk > sizeof(wbuf)) chunk = sizeof(wbuf);
+            for (u32 k = 0; k < chunk; k++) {
+                wbuf[k] = (u8)((w * 53U + i * 17U + (off + k) * 7U) & 0xFFU);
+            }
+            OliveStorWriteReq wr; g_memset(&wr, 0, sizeof(wr));
+            wr.vol_id = vol; wr.offset = off; wr.len = chunk;
+            wr.flags = (off == 0) ? (OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) : 0U;
+            wr.buf_ptr = (u64)wbuf;
+            g_strcpy_lim(wr.path, fp, sizeof(wr.path));
+            if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&wr) != (i64)chunk) {
+                errs++;
+                break;
+            }
+            off += chunk;
+        }
+        /* Immediate readback check while sibling threads write concurrently */
+        OliveStorReadReq rr; g_memset(&rr, 0, sizeof(rr));
+        rr.vol_id = vol; rr.offset = 0; rr.max_len = sizeof(rbuf); rr.buf_ptr = (u64)rbuf;
+        g_strcpy_lim(rr.path, fp, sizeof(rr.path));
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&rr) != (i64)sizeof(rbuf)) {
+            errs++;
+        } else {
+            for (u32 k = 0; k < sizeof(rbuf); k++) {
+                if (rbuf[k] != (u8)((w * 53U + i * 17U + k * 7U) & 0xFFU)) { errs++; break; }
+            }
+        }
+        /* Create -> rename -> unlink churn in worker dir */
+        char tp[64], mp[64];
+        usize tpp = 0, mpp = 0;
+        g_append(tp, &tpp, sizeof(tp), dir); g_append(tp, &tpp, sizeof(tp), "/Tmp_");
+        tpp += g_fmt_u64(tp + tpp, sizeof(tp) - tpp, i); g_append(tp, &tpp, sizeof(tp), ".txt");
+        g_append(mp, &mpp, sizeof(mp), dir); g_append(mp, &mpp, sizeof(mp), "/Mov_");
+        mpp += g_fmt_u64(mp + mpp, sizeof(mp) - mpp, i); g_append(mp, &mpp, sizeof(mp), ".txt");
+        const char *tv = "churn";
+        OliveStorWriteReq tw; g_memset(&tw, 0, sizeof(tw));
+        tw.vol_id = vol; tw.len = 5; tw.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; tw.buf_ptr = (u64)tv;
+        g_strcpy_lim(tw.path, tp, sizeof(tw.path));
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&tw) != 5) errs++;
+        OliveStorRenameReq rn; g_memset(&rn, 0, sizeof(rn)); rn.vol_id = vol;
+        g_strcpy_lim(rn.old_path, tp, sizeof(rn.old_path));
+        g_strcpy_lim(rn.new_path, mp, sizeof(rn.new_path));
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_RENAME, (u64)&rn) != OLIVE_OK) errs++;
+        OliveStorPathReq ul; g_memset(&ul, 0, sizeof(ul)); ul.vol_id = vol;
+        g_strcpy_lim(ul.path, mp, sizeof(ul.path));
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_UNLINK, (u64)&ul) != OLIVE_OK) errs++;
+
+        /* Concurrent metadata reads */
+        OliveDirEntry st_e;
+        OliveStorStatReq sr; g_memset(&sr, 0, sizeof(sr));
+        sr.vol_id = vol; sr.entry_ptr = (u64)&st_e;
+        g_strcpy_lim(sr.path, fp, sizeof(sr.path));
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_STAT, (u64)&sr) != OLIVE_OK || st_e.size != total) errs++;
+
+        OliveDirEntry dents[12];
+        OliveStorListReq lr; g_memset(&lr, 0, sizeof(lr));
+        lr.vol_id = vol; lr.max_entries = 12; lr.entries_ptr = (u64)dents;
+        g_strcpy_lim(lr.path, dir, sizeof(lr.path));
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_LIST, (u64)&lr) < 1) errs++;
+
+        OliveDiskLayout lay;
+        OliveStorLayoutReq dr = { .dev_id = dev, .pad = 0, .layout_ptr = (u64)&lay };
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_DISK_LAYOUT, (u64)&dr) != OLIVE_OK) errs++;
+        OliveStorageInfo si;
+        if (sys_storage_info(INIT_CAP_SYSINFO, &si) != OLIVE_OK) errs++;
+    }
+
+    for (u32 i = 0; i < 2; i++) {
+        char sp[64], body[32];
+        usize spp = 0, bp = 0;
+        g_append(sp, &spp, sizeof(sp), "/MT_SHARED/W"); spp += g_fmt_u64(sp + spp, sizeof(sp) - spp, w);
+        g_append(sp, &spp, sizeof(sp), "_"); spp += g_fmt_u64(sp + spp, sizeof(sp) - spp, i);
+        g_append(sp, &spp, sizeof(sp), ".txt");
+        g_append(body, &bp, sizeof(body), "MT_OK_"); bp += g_fmt_u64(body + bp, sizeof(body) - bp, w);
+        g_append(body, &bp, sizeof(body), "_"); bp += g_fmt_u64(body + bp, sizeof(body) - bp, i);
+        g_append(body, &bp, sizeof(body), "\n");
+        OliveStorWriteReq sw; g_memset(&sw, 0, sizeof(sw));
+        sw.vol_id = vol; sw.len = (u32)bp; sw.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; sw.buf_ptr = (u64)body;
+        g_strcpy_lim(sw.path, sp, sizeof(sw.path));
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&sw) != (i64)bp) errs++;
+    }
+
+    sys_exit(errs);
+}
+
+static void run_stortest_disposable(u32 dev_id) {
+    u32 esp_vol = 0xFFFFFFFFU;
+    if (!is_disposable_qemu_disk(dev_id, "/OLIVE_DISPOSABLE_TEST_DISK.TAG",
+                                 "OLIVE_QEMU_DISPOSABLE_TEST_IMAGE\n", &esp_vol, "[STORTEST]")) {
+        return;
+    }
+
+    static OliveDiskLayout s_lay;
+    static OliveStorageInfo s_si;
+    OliveStorLayoutReq lr = { .dev_id = dev_id, .pad = 0, .layout_ptr = (u64)&s_lay };
+    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_DISK_LAYOUT, (u64)&lr) != OLIVE_OK ||
+        !s_lay.gpt_valid || !s_lay.has_linux || !s_lay.has_esp || s_lay.read_only) {
+        u_print("[STORTEST] FAIL: invalid target disk layout\n");
+        return;
+    }
+
+    i64 new_p = 0;
+    if (s_lay.gap_count > 0) {
+        OlivePartCreateReq pc; g_memset(&pc, 0, sizeof(pc));
+        pc.dev_id = dev_id; pc.format_fat32 = 1;
+        pc.start_lba = s_lay.gaps[0].first_lba; pc.size_mb = 64;
+        g_strcpy_lim(pc.name, "Olive OS Data", sizeof(pc.name));
+        g_strcpy_lim(pc.label, "OLIVE-DATA", sizeof(pc.label));
+        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+        new_p = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_CREATE, (u64)&pc);
+    }
+    (void)sys_storage_info(INIT_CAP_SYSINFO, &s_si);
+    u32 data_vol = 0xFFFFFFFFU;
+    for (u32 v = 0; v < s_si.vol_count; v++) {
+        if (s_si.vols[v].dev_id == dev_id && s_si.vols[v].is_olive_data) data_vol = v;
+    }
+    if (new_p <= 0 || data_vol == 0xFFFFFFFFU) {
+        u_print("[STORTEST] FAIL: could not create OLIVE-DATA partition in free gap\n");
+        return;
+    }
+
+    /* 4-core concurrent-write FAT32 stress test */
+    g_mt_vol = data_vol;
+    g_mt_dev = dev_id;
+    u32 tcaps[4] = { 0, 0, 0, 0 };
+    bool spawned = true;
+    for (u32 w = 0; w < 4; w++) {
+        if (sys_thread_create(mt_worker_entry,
+                              (u64)(uintptr_t)(g_mt_stacks[w] + sizeof(g_mt_stacks[w])),
+                              w, &tcaps[w]) != OLIVE_OK) {
+            spawned = false;
+        }
+    }
+    bool mt_ok = spawned;
+    for (u32 w = 0; w < 4; w++) {
+        if (tcaps[w]) {
+            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+            i64 rc = sys_thread_join(tcaps[w]);
+            sys_cap_close(tcaps[w]);
+            if (rc != 0) mt_ok = false;
+        }
+    }
+    if (!mt_ok) {
+        u_print("[STORTEST] FAIL: 4-core concurrent FAT32 write errors\n");
+        return;
+    }
+
+    OliveStorPathReq mk = { .vol_id = data_vol, .pad = 0 };
+    g_strcpy_lim(mk.path, "/OliveNotes", sizeof(mk.path));
+    (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&mk);
+    const char *pmsg = "PERSISTENT_OLIVE_DATA_OK\n";
+    OliveStorWriteReq wr; g_memset(&wr, 0, sizeof(wr));
+    wr.vol_id = data_vol; wr.len = (u32)u_strlen(pmsg);
+    wr.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; wr.buf_ptr = (u64)pmsg;
+    g_strcpy_lim(wr.path, "/OliveNotes/PersistCheck.txt", sizeof(wr.path));
+    bool wok = (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&wr) == (i64)u_strlen(pmsg));
+    OliveStorSyncReq sy0 = { .vol_id = data_vol, .dev_id = dev_id };
+    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_SYNC, (u64)&sy0) != OLIVE_OK) wok = false;
+
+    /* Install /EFI/OLIVE/ boot modules & systemd-boot entry on disposable ESP */
+    bool iok = false;
+    if (wok) {
+        OliveStorPathReq emk; g_memset(&emk, 0, sizeof(emk)); emk.vol_id = esp_vol;
+        g_strcpy_lim(emk.path, "/EFI/OLIVE", sizeof(emk.path));
+        (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&emk);
+        static const struct { u32 idx; const char *path; } k_mods[] = {
+            { OLIVE_MOD_BOOTX64,    "/EFI/OLIVE/BOOTX64.EFI" },
+            { OLIVE_MOD_KERNEL,     "/EFI/OLIVE/KERNEL.ELF" },
+            { OLIVE_MOD_INIT,       "/EFI/OLIVE/INIT.ELF" },
+            { OLIVE_MOD_SHELL,      "/EFI/OLIVE/SHELL.ELF" },
+            { OLIVE_MOD_RAMFS,      "/EFI/OLIVE/RAMFS.ELF" },
+            { OLIVE_MOD_DESKTOP,    "/EFI/OLIVE/DESKTOP.ELF" },
+            { OLIVE_MOD_APPS,       "/EFI/OLIVE/APPS.ELF" },
+            { OLIVE_MOD_NETD,       "/EFI/OLIVE/NETD.ELF" },
+            { OLIVE_MOD_RTW_FW,     "/EFI/OLIVE/RTW8851B.BIN" },
+            { OLIVE_MOD_WALLPAPERS, "/EFI/OLIVE/WALLPAPR.PAK" },
+            { OLIVE_MOD_BUILDID,    "/EFI/OLIVE/BUILDID.TXT" },
+        };
+        iok = true;
+        u32 written_mods = 0;
+        for (usize mi = 0; mi < sizeof(k_mods) / sizeof(k_mods[0]); mi++) {
+            u64 msz = 0;
+            if (sys_boot_mod_info(INIT_CAP_SYSINFO, k_mods[mi].idx, &msz) != OLIVE_OK || msz == 0) continue;
+            usize vsz = ((usize)msz + 4095U) & ~(usize)4095U;
+            i64 vc = sys_vmo_create(vsz);
+            u64 va = 0;
+            if (vc <= 0 || sys_vmo_map((u32)vc, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK) {
+                if (vc > 0) sys_cap_close((u32)vc);
+                iok = false; break;
+            }
+            if (sys_boot_mod_read(INIT_CAP_SYSINFO, k_mods[mi].idx, (void *)(usize)va, (usize)msz) != (i64)msz) {
+                iok = false;
+            } else {
+                u32 off = 0;
+                while (off < (u32)msz) {
+                    u32 chunk = (u32)msz - off;
+                    if (chunk > 32768U) chunk = 32768U;
+                    OliveStorWriteReq mwr; g_memset(&mwr, 0, sizeof(mwr));
+                    mwr.vol_id = esp_vol; mwr.offset = off; mwr.len = chunk;
+                    mwr.flags = (off == 0) ? (OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) : 0U;
+                    mwr.buf_ptr = va + off;
+                    g_strcpy_lim(mwr.path, k_mods[mi].path, sizeof(mwr.path));
+                    sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+                    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&mwr) != (i64)chunk) {
+                        iok = false; break;
+                    }
+                    off += chunk;
+                }
+                if (iok) written_mods++;
+            }
+            sys_vmo_unmap(va, vsz);
+            sys_cap_close((u32)vc);
+            if (!iok) break;
+        }
+        if (iok && written_mods < 8U) iok = false;
+        if (iok) {
+            u8 eh[64]; g_memset(eh, 0, sizeof(eh));
+            OliveStorReadReq rr; g_memset(&rr, 0, sizeof(rr));
+            rr.vol_id = esp_vol; rr.max_len = 64; rr.buf_ptr = (u64)eh;
+            g_strcpy_lim(rr.path, "/EFI/OLIVE/KERNEL.ELF", sizeof(rr.path));
+            if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&rr) != 64 ||
+                eh[0] != 0x7F || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F') {
+                iok = false;
+            }
+        }
+        g_strcpy_lim(emk.path, "/loader", sizeof(emk.path));
+        (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&emk);
+        g_strcpy_lim(emk.path, "/loader/entries", sizeof(emk.path));
+        (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&emk);
+        const char *conf = "title Olive OS\nefi /EFI/OLIVE/BOOTX64.EFI\n";
+        OliveStorWriteReq cw; g_memset(&cw, 0, sizeof(cw));
+        cw.vol_id = esp_vol; cw.len = (u32)u_strlen(conf);
+        cw.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; cw.buf_ptr = (u64)conf;
+        g_strcpy_lim(cw.path, "/loader/entries/olive-os.conf", sizeof(cw.path));
+        if (iok && sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&cw) < 0) iok = false;
+        OliveStorSyncReq sy = { .vol_id = 0xFFFFFFFFU, .dev_id = dev_id };
+        (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_SYNC, (u64)&sy);
+    }
+    if (wok && iok) {
+        u_print("[STORTEST] PASS: disposable QEMU disk, 4-core concurrent FAT32 RW, and dual-boot ESP install ok\n");
+    } else {
+        u_print("[STORTEST] FAIL: storage/install verification failed\n");
+    }
+}
+
+static void run_storguard_disposable(u32 dev_id, bool expect_corrupt) {
+    u32 esp_vol = 0xFFFFFFFFU;
+    if (expect_corrupt) {
+        if (!is_disposable_qemu_disk(dev_id, NULL, NULL, NULL, "[STORGUARD]")) return;
+        static OliveDiskLayout s_lay;
+        OliveStorLayoutReq lr = { .dev_id = dev_id, .pad = 0, .layout_ptr = (u64)&s_lay };
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_DISK_LAYOUT, (u64)&lr) != OLIVE_OK ||
+            !s_lay.has_gpt || s_lay.gpt_valid) {
+            u_print("[STORGUARD] REFUSED: disk GPT is not corrupted\n");
+            return;
+        }
+        OlivePartCreateReq pc; g_memset(&pc, 0, sizeof(pc));
+        pc.dev_id = dev_id; pc.start_lba = 264192ULL; pc.size_mb = 64; pc.format_fat32 = 1;
+        OlivePartTargetReq pt = { .dev_id = dev_id, .part_idx = 1 };
+        OlivePartFormatReq pf; g_memset(&pf, 0, sizeof(pf)); pf.dev_id = dev_id; pf.part_idx = 1;
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_CREATE, (u64)&pc) == OLIVE_ERR_INVAL &&
+            sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_DELETE, (u64)&pt) == OLIVE_ERR_INVAL &&
+            sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_FORMAT, (u64)&pf) == OLIVE_ERR_INVAL) {
+            u_print("[STORGUARD] PASS: corrupted GPT entry-array CRC rejected\n");
+        } else {
+            u_print("[STORGUARD] FAIL: corrupted GPT mutation was not rejected with INVAL\n");
+        }
+        return;
+    }
+
+    if (!is_disposable_qemu_disk(dev_id, "/OLIVE_GUARD_DISPOSABLE_IMAGE.TAG",
+                                 "OLIVE_QEMU_GUARD_TEST_ONLY\n", &esp_vol, "[STORGUARD]")) {
+        return;
+    }
+    static OliveDiskLayout s_lay;
+    OliveStorLayoutReq lr = { .dev_id = dev_id, .pad = 0, .layout_ptr = (u64)&s_lay };
+    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_DISK_LAYOUT, (u64)&lr) != OLIVE_OK ||
+        !s_lay.gpt_valid || !s_lay.has_linux || !s_lay.has_esp) {
+        u_print("[STORGUARD] FAIL: invalid disposable guard disk layout\n");
+        return;
+    }
+    u32 linux_idx = 0, esp_idx = s_lay.esp_part_idx;
+    for (u32 i = 0; i < s_lay.part_count; i++) {
+        if (s_lay.parts[i].kind == OLIVE_PART_LINUX_FS) linux_idx = s_lay.parts[i].part_idx;
+    }
+    OlivePartTargetReq td = { .dev_id = dev_id, .part_idx = linux_idx };
+    OlivePartFormatReq tf; g_memset(&tf, 0, sizeof(tf)); tf.dev_id = dev_id; tf.part_idx = linux_idx;
+    OlivePartTargetReq te = { .dev_id = dev_id, .part_idx = esp_idx };
+    OlivePartFormatReq tef; g_memset(&tef, 0, sizeof(tef)); tef.dev_id = dev_id; tef.part_idx = esp_idx;
+    OliveInitGptReq ti; g_memset(&ti, 0, sizeof(ti)); ti.dev_id = dev_id;
+    const char *bad = "CLOBBER";
+    OliveStorWriteReq bw1, bw2;
+    g_memset(&bw1, 0, sizeof(bw1)); bw1.vol_id = esp_vol; bw1.len = 7;
+    bw1.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; bw1.buf_ptr = (u64)bad;
+    g_strcpy_lim(bw1.path, "/EFI/ubuntu/grubx64.efi", sizeof(bw1.path));
+    g_memset(&bw2, 0, sizeof(bw2)); bw2.vol_id = esp_vol; bw2.len = 7;
+    bw2.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; bw2.buf_ptr = (u64)bad;
+    g_strcpy_lim(bw2.path, "/EFI/BOOT/BOOTX64.EFI", sizeof(bw2.path));
+    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_DELETE, (u64)&td) == OLIVE_ERR_ACCESS &&
+        sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_FORMAT, (u64)&tf) == OLIVE_ERR_ACCESS &&
+        sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_DELETE, (u64)&te) == OLIVE_ERR_ACCESS &&
+        sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_FORMAT, (u64)&tef) == OLIVE_ERR_ACCESS &&
+        sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_INIT_GPT, (u64)&ti) == OLIVE_ERR_ACCESS &&
+        sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&bw1) == OLIVE_ERR_ACCESS &&
+        sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&bw2) == OLIVE_ERR_ACCESS) {
+        u_print("[STORGUARD] PASS: disposable guard checks refused safely\n");
+    } else {
+        u_print("[STORGUARD] FAIL: guard breach detected\n");
+    }
+}
+
 static void handle_app_action(AppId id, const AppActionPayload *act) {
     const OliveAppMeta *meta = wm_app_meta(id);
     switch (act->action) {
@@ -1240,171 +1667,12 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
         break;
     case ACT_STOR_TEST:
         if (meta->needs_sysinfo) {
-            u32 dev_id = (u32)act->val;
-            static OliveDiskLayout s_lay;
-            static OliveStorageInfo s_si;
-            OliveStorLayoutReq lr = { .dev_id = dev_id, .pad = 0, .layout_ptr = (u64)&s_lay };
-            if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_DISK_LAYOUT, (u64)&lr) != OLIVE_OK ||
-                !s_lay.gpt_valid || !s_lay.has_linux || !s_lay.has_esp || s_lay.read_only) {
-                u_print("[STORTEST] FAIL: invalid target disk layout\n");
-                break;
-            }
-            u32 linux_idx = 0, esp_idx = s_lay.esp_part_idx;
-            for (u32 i = 0; i < s_lay.part_count; i++) {
-                if (s_lay.parts[i].kind == OLIVE_PART_LINUX_FS) linux_idx = s_lay.parts[i].part_idx;
-            }
-            OlivePartTargetReq td = { .dev_id = dev_id, .part_idx = linux_idx };
-            OlivePartFormatReq tf; g_memset(&tf, 0, sizeof(tf)); tf.dev_id = dev_id; tf.part_idx = linux_idx;
-            OlivePartTargetReq te = { .dev_id = dev_id, .part_idx = esp_idx };
-            OliveInitGptReq ti; g_memset(&ti, 0, sizeof(ti)); ti.dev_id = dev_id;
-            if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_DELETE, (u64)&td) != OLIVE_ERR_ACCESS ||
-                sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_FORMAT, (u64)&tf) != OLIVE_ERR_ACCESS ||
-                sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_DELETE, (u64)&te) != OLIVE_ERR_ACCESS ||
-                sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_INIT_GPT, (u64)&ti) != OLIVE_ERR_ACCESS) {
-                u_print("[STORTEST] FAIL: partition guard breach\n");
-                break;
-            }
-            (void)sys_storage_info(INIT_CAP_SYSINFO, &s_si);
-            u32 esp_vol = 0xFFFFFFFFU;
-            for (u32 v = 0; v < s_si.vol_count; v++) {
-                if (s_si.vols[v].dev_id == dev_id && s_si.vols[v].is_esp) esp_vol = v;
-            }
-            const char *bad = "CLOBBER";
-            OliveStorWriteReq bw1, bw2;
-            g_memset(&bw1, 0, sizeof(bw1)); bw1.vol_id = esp_vol; bw1.len = 7;
-            bw1.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; bw1.buf_ptr = (u64)bad;
-            g_strcpy_lim(bw1.path, "/EFI/ubuntu/grubx64.efi", sizeof(bw1.path));
-            g_memset(&bw2, 0, sizeof(bw2)); bw2.vol_id = esp_vol; bw2.len = 7;
-            bw2.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; bw2.buf_ptr = (u64)bad;
-            g_strcpy_lim(bw2.path, "/EFI/BOOT/BOOTX64.EFI", sizeof(bw2.path));
-            if (esp_vol == 0xFFFFFFFFU ||
-                sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&bw1) != OLIVE_ERR_ACCESS ||
-                sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&bw2) != OLIVE_ERR_ACCESS) {
-                u_print("[STORTEST] FAIL: ESP path guard breach\n");
-                break;
-            }
-            i64 new_p = 0;
-            if (s_lay.gap_count > 0) {
-                OlivePartCreateReq pc; g_memset(&pc, 0, sizeof(pc));
-                pc.dev_id = dev_id; pc.format_fat32 = 1;
-                pc.start_lba = s_lay.gaps[0].first_lba; pc.size_mb = 64;
-                g_strcpy_lim(pc.name, "Olive OS Data", sizeof(pc.name));
-                g_strcpy_lim(pc.label, "OLIVE-DATA", sizeof(pc.label));
-                sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-                new_p = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_CREATE, (u64)&pc);
-            }
-            (void)sys_storage_info(INIT_CAP_SYSINFO, &s_si);
-            u32 data_vol = 0xFFFFFFFFU;
-            for (u32 v = 0; v < s_si.vol_count; v++) {
-                if (s_si.vols[v].dev_id == dev_id && s_si.vols[v].is_olive_data) data_vol = v;
-            }
-            bool wok = false;
-            if (new_p > 0 && data_vol != 0xFFFFFFFFU) {
-                OliveStorPathReq mk = { .vol_id = data_vol, .pad = 0 };
-                g_strcpy_lim(mk.path, "/OliveNotes", sizeof(mk.path));
-                (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&mk);
-                const char *pmsg = "PERSISTENT_OLIVE_DATA_OK\n";
-                OliveStorWriteReq wr; g_memset(&wr, 0, sizeof(wr));
-                wr.vol_id = data_vol; wr.len = (u32)u_strlen(pmsg);
-                wr.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; wr.buf_ptr = (u64)pmsg;
-                g_strcpy_lim(wr.path, "/OliveNotes/PersistCheck.txt", sizeof(wr.path));
-                i64 w1 = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&wr);
-                g_memset(&wr, 0, sizeof(wr));
-                wr.vol_id = data_vol; wr.len = 3;
-                wr.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; wr.buf_ptr = (u64)"del";
-                g_strcpy_lim(wr.path, "/TEMP.TXT", sizeof(wr.path));
-                (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&wr);
-                OliveStorRenameReq rn; g_memset(&rn, 0, sizeof(rn)); rn.vol_id = data_vol;
-                g_strcpy_lim(rn.old_path, "/TEMP.TXT", sizeof(rn.old_path));
-                g_strcpy_lim(rn.new_path, "/MOVED.TXT", sizeof(rn.new_path));
-                i64 rnc = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_RENAME, (u64)&rn);
-                OliveStorPathReq ul; g_memset(&ul, 0, sizeof(ul)); ul.vol_id = data_vol;
-                g_strcpy_lim(ul.path, "/MOVED.TXT", sizeof(ul.path));
-                i64 ulc = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_UNLINK, (u64)&ul);
-                OliveStorSyncReq sy = { .vol_id = data_vol, .dev_id = dev_id };
-                i64 syc = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_SYNC, (u64)&sy);
-                wok = (w1 == (i64)u_strlen(pmsg) && rnc == OLIVE_OK && ulc == OLIVE_OK && syc == OLIVE_OK);
-            }
-            bool iok = false;
-            if (wok) {
-                OliveStorPathReq mk; g_memset(&mk, 0, sizeof(mk)); mk.vol_id = esp_vol;
-                g_strcpy_lim(mk.path, "/EFI/OLIVE", sizeof(mk.path));
-                (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&mk);
-                static const struct { u32 idx; const char *path; } k_mods[] = {
-                    { OLIVE_MOD_BOOTX64,    "/EFI/OLIVE/BOOTX64.EFI" },
-                    { OLIVE_MOD_KERNEL,     "/EFI/OLIVE/KERNEL.ELF" },
-                    { OLIVE_MOD_INIT,       "/EFI/OLIVE/INIT.ELF" },
-                    { OLIVE_MOD_SHELL,      "/EFI/OLIVE/SHELL.ELF" },
-                    { OLIVE_MOD_RAMFS,      "/EFI/OLIVE/RAMFS.ELF" },
-                    { OLIVE_MOD_DESKTOP,    "/EFI/OLIVE/DESKTOP.ELF" },
-                    { OLIVE_MOD_APPS,       "/EFI/OLIVE/APPS.ELF" },
-                    { OLIVE_MOD_NETD,       "/EFI/OLIVE/NETD.ELF" },
-                    { OLIVE_MOD_RTW_FW,     "/EFI/OLIVE/RTW8851B.BIN" },
-                    { OLIVE_MOD_WALLPAPERS, "/EFI/OLIVE/WALLPAPR.PAK" },
-                    { OLIVE_MOD_BUILDID,    "/EFI/OLIVE/BUILDID.TXT" },
-                };
-                iok = true;
-                u32 written_mods = 0;
-                for (usize mi = 0; mi < sizeof(k_mods) / sizeof(k_mods[0]); mi++) {
-                    u64 msz = 0;
-                    if (sys_boot_mod_info(INIT_CAP_SYSINFO, k_mods[mi].idx, &msz) != OLIVE_OK || msz == 0) continue;
-                    usize vsz = ((usize)msz + 4095U) & ~(usize)4095U;
-                    i64 vc = sys_vmo_create(vsz);
-                    u64 va = 0;
-                    if (vc <= 0 || sys_vmo_map((u32)vc, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK) {
-                        if (vc > 0) sys_cap_close((u32)vc);
-                        iok = false; break;
-                    }
-                    if (sys_boot_mod_read(INIT_CAP_SYSINFO, k_mods[mi].idx, (void *)(usize)va, (usize)msz) != (i64)msz) {
-                        iok = false;
-                    } else {
-                        u32 off = 0;
-                        while (off < (u32)msz) {
-                            u32 chunk = (u32)msz - off;
-                            if (chunk > 32768U) chunk = 32768U;
-                            OliveStorWriteReq wr; g_memset(&wr, 0, sizeof(wr));
-                            wr.vol_id = esp_vol; wr.offset = off; wr.len = chunk;
-                            wr.flags = (off == 0) ? (OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) : 0U;
-                            wr.buf_ptr = va + off;
-                            g_strcpy_lim(wr.path, k_mods[mi].path, sizeof(wr.path));
-                            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-                            if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&wr) != (i64)chunk) {
-                                iok = false; break;
-                            }
-                            off += chunk;
-                        }
-                        if (iok) written_mods++;
-                    }
-                    sys_vmo_unmap(va, vsz);
-                    sys_cap_close((u32)vc);
-                    if (!iok) break;
-                }
-                if (iok && written_mods < 8U) iok = false;
-                if (iok) {
-                    u8 eh[64]; g_memset(eh, 0, sizeof(eh));
-                    OliveStorReadReq rr; g_memset(&rr, 0, sizeof(rr));
-                    rr.vol_id = esp_vol; rr.max_len = 64; rr.buf_ptr = (u64)eh;
-                    g_strcpy_lim(rr.path, "/EFI/OLIVE/KERNEL.ELF", sizeof(rr.path));
-                    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&rr) != 64 ||
-                        eh[0] != 0x7F || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F') {
-                        iok = false;
-                    }
-                }
-                g_strcpy_lim(mk.path, "/loader", sizeof(mk.path));
-                (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&mk);
-                g_strcpy_lim(mk.path, "/loader/entries", sizeof(mk.path));
-                (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)&mk);
-                const char *conf = "title Olive OS\nefi /EFI/OLIVE/BOOTX64.EFI\n";
-                OliveStorWriteReq cw; g_memset(&cw, 0, sizeof(cw));
-                cw.vol_id = esp_vol; cw.len = (u32)u_strlen(conf);
-                cw.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC; cw.buf_ptr = (u64)conf;
-                g_strcpy_lim(cw.path, "/loader/entries/olive-os.conf", sizeof(cw.path));
-                if (iok && sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&cw) < 0) iok = false;
-                OliveStorSyncReq sy = { .vol_id = 0xFFFFFFFFU, .dev_id = dev_id };
-                (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_SYNC, (u64)&sy);
-            }
-            if (wok && iok) u_print("[STORTEST] PASS: guards, GPT, FAT32 RW, and dual-boot ESP install ok\n");
-            else u_print("[STORTEST] FAIL: storage/install verification failed\n");
+            run_stortest_disposable((u32)act->val);
+        }
+        break;
+    case ACT_STOR_GUARD_TEST:
+        if (meta->needs_sysinfo) {
+            run_storguard_disposable((u32)(act->val & 0xFF), (act->val & 0x100) != 0);
         }
         break;
     case ACT_KILL_APP:

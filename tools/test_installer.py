@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Automated QEMU end-to-end test for Linux-safe dual-boot install & FAT32 persistence."""
+"""Automated QEMU end-to-end tests for Linux-safe dual-boot install, guards, and concurrent FAT32."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import os
-import re
 import select
 import shutil
 import signal
@@ -43,6 +42,11 @@ UBUNTU_GRUB_CANARY = b"LINUX_UBUNTU_GRUB_CANARY\n"
 FALLBACK_BOOTX64_CANARY = b"LINUX_GRUB_FALLBACK_DO_NOT_TOUCH\n"
 LINUX_CONF_CANARY = b"title Linux\nlinux /vmlinuz\n"
 
+INSTALL_SENTINEL_PATH = "OLIVE_DISPOSABLE_TEST_DISK.TAG"
+INSTALL_SENTINEL_BODY = b"OLIVE_QEMU_DISPOSABLE_TEST_IMAGE\n"
+GUARD_SENTINEL_PATH = "OLIVE_GUARD_DISPOSABLE_IMAGE.TAG"
+GUARD_SENTINEL_BODY = b"OLIVE_QEMU_GUARD_TEST_ONLY\n"
+
 
 def lfn_checksum(short11: bytes) -> int:
     s = 0
@@ -53,7 +57,7 @@ def lfn_checksum(short11: bytes) -> int:
 
 def make_lfn_entries(name: str, short11: bytes) -> list[bytes]:
     enc = name.encode("utf-16le") + b"\x00\x00"
-    n_ents = (len(name) + 13) // 13
+    n_ents = (len(name) + 12) // 13
     chk = lfn_checksum(short11)
     offs = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
     out = []
@@ -78,6 +82,22 @@ def make_lfn_entries(name: str, short11: bytes) -> list[bytes]:
 
 
 class LfnFat32Builder(mkimage.Fat32Builder):
+    def _unique_short(self, parent: int, name: str, is_dir: bool) -> bytes:
+        existing = {ent[:11] for ent in self.dir_entries[parent] if ent[11] != 0x0F}
+        if "." in name and not is_dir:
+            raw_stem, raw_ext = name.rsplit(".", 1)
+        else:
+            raw_stem, raw_ext = name, ""
+        stem = "".join(c for c in raw_stem.upper() if c.isalnum() or c in "_-")[:6] or ("DIR" if is_dir else "FILE")
+        ext = "".join(c for c in raw_ext.upper() if c.isalnum())[:3].ljust(3, " ")
+        for n in range(1, 999):
+            suffix = f"~{n}"
+            short_stem = (stem[: 8 - len(suffix)] + suffix).ljust(8, " ")
+            cand = (short_stem + ext).encode("ascii")[:11]
+            if cand not in existing:
+                return cand
+        raise RuntimeError(f"Could not allocate unique 8.3 alias for {name!r}")
+
     def add_file_any(self, fat_path: str, data: bytes) -> None:
         parts = [p for p in fat_path.strip("/").split("/") if p]
         parent = self.root_cluster
@@ -91,9 +111,7 @@ class LfnFat32Builder(mkimage.Fat32Builder):
         except ValueError:
             short_ok = False
         if not short_ok:
-            stem = "".join(c for c in name.rsplit(".", 1)[0].upper() if c.isalnum())[:6] or "FILE"
-            ext = (name.rsplit(".", 1)[1].upper()[:3] if "." in name else "").ljust(3, " ")
-            short = f"{stem}~1".ljust(8, " ").encode("ascii")[:8] + ext.encode("ascii")[:3]
+            short = self._unique_short(parent, name, False)
             for e in make_lfn_entries(name, short):
                 self.dir_entries[parent].append(e)
 
@@ -118,13 +136,15 @@ class LfnFat32Builder(mkimage.Fat32Builder):
             is_exact = (comp == comp.upper())
         except ValueError:
             is_exact = False
-            stem = "".join(c for c in comp.upper() if c.isalnum())[:6] or "DIR"
-            short = f"{stem}~1".ljust(8, " ").encode("ascii")[:8] + b"   "
-        for ent in self.dir_entries[parent]:
-            if ent[11] != 0x0F and ent[:11] == short and (ent[11] & 0x10):
-                hi = struct.unpack_from("<H", ent, 20)[0]
-                lo = struct.unpack_from("<H", ent, 26)[0]
-                return (hi << 16) | lo
+            short = None
+        if is_exact and short is not None:
+            for ent in self.dir_entries[parent]:
+                if ent[11] != 0x0F and ent[:11] == short and (ent[11] & 0x10):
+                    hi = struct.unpack_from("<H", ent, 20)[0]
+                    lo = struct.unpack_from("<H", ent, 26)[0]
+                    return (hi << 16) | lo
+        if short is None:
+            short = self._unique_short(parent, comp, True)
         found = self._alloc_cluster()
         self.dir_entries[found] = [
             mkimage.make_dir_entry(mkimage.make_short_name("."), 0x10, found, 0),
@@ -137,23 +157,27 @@ class LfnFat32Builder(mkimage.Fat32Builder):
         return found
 
 
-def create_simulated_linux_disk(path: Path) -> dict[str, object]:
+def create_simulated_linux_disk(
+    path: Path,
+    sentinel_path: str | None = None,
+    sentinel_data: bytes | None = None,
+    corrupt_gpt_entries: bool = False,
+) -> dict[str, object]:
     """Create a 256 MiB simulated Linux GPT disk with ESP, ext4 canary, and 126 MiB free tail gap."""
     total_lbas = (DISK_MIB * 1024 * 1024) // SECTOR_SIZE
     first_usable = 2 + GPT_ENTRY_SECTORS
     last_usable = total_lbas - 2 - GPT_ENTRY_SECTORS
 
-    # Partition 1: EFI System Partition with Ubuntu GRUB + fallback BOOTX64 + systemd-boot linux.conf
     fat = LfnFat32Builder(P1_SECTORS, volume_label="LINUXESP")
     fat.add_file_any("EFI/ubuntu/grubx64.efi", UBUNTU_GRUB_CANARY)
     fat.add_file_any("EFI/BOOT/BOOTX64.EFI", FALLBACK_BOOTX64_CANARY)
     fat.add_file_any("loader/entries/linux.conf", LINUX_CONF_CANARY)
+    if sentinel_path and sentinel_data is not None:
+        fat.add_file_any(sentinel_path, sentinel_data)
     esp_bytes = fat.build()
-    # Fix hidden sectors to match P1_START in BPB + backup BPB
     struct.pack_into("<I", esp_bytes, 28, P1_START)
     struct.pack_into("<I", esp_bytes, 6 * SECTOR_SIZE + 28, P1_START)
 
-    # Partition 2: Deterministic Linux ext4 canary
     p2_size = P2_SECTORS * SECTOR_SIZE
     pattern = bytes((i * 37 + 13) & 0xFF for i in range(4096))
     ext4 = bytearray(pattern * (p2_size // 4096))
@@ -163,7 +187,6 @@ def create_simulated_linux_disk(path: Path) -> dict[str, object]:
 
     disk = bytearray(total_lbas * SECTOR_SIZE)
 
-    # Protective MBR
     mbr = bytearray(SECTOR_SIZE)
     struct.pack_into("<BBBBBBBBII", mbr, 446, 0x00, 0x00, 0x02, 0x00, 0xEE, 0xFF, 0xFF, 0xFF, 1, total_lbas - 1)
     mbr[510:512] = b"\x55\xAA"
@@ -196,7 +219,12 @@ def create_simulated_linux_disk(path: Path) -> dict[str, object]:
 
     bak_ent_lba = total_lbas - 1 - GPT_ENTRY_SECTORS
     disk[1 * SECTOR_SIZE : 2 * SECTOR_SIZE] = make_hdr(1, total_lbas - 1, 2)
-    disk[2 * SECTOR_SIZE : (2 + GPT_ENTRY_SECTORS) * SECTOR_SIZE] = entries
+    if corrupt_gpt_entries:
+        corrupted = bytearray(entries)
+        corrupted[60] ^= 0x01
+        disk[2 * SECTOR_SIZE : (2 + GPT_ENTRY_SECTORS) * SECTOR_SIZE] = corrupted
+    else:
+        disk[2 * SECTOR_SIZE : (2 + GPT_ENTRY_SECTORS) * SECTOR_SIZE] = entries
     disk[bak_ent_lba * SECTOR_SIZE : (bak_ent_lba + GPT_ENTRY_SECTORS) * SECTOR_SIZE] = entries
     disk[(total_lbas - 1) * SECTOR_SIZE : total_lbas * SECTOR_SIZE] = make_hdr(total_lbas - 1, 1, bak_ent_lba)
 
@@ -204,7 +232,7 @@ def create_simulated_linux_disk(path: Path) -> dict[str, object]:
     disk[P2_START * SECTOR_SIZE : (P2_END + 1) * SECTOR_SIZE] = ext4
 
     path.write_bytes(disk)
-    return {"ext4_sha256": ext4_sha, "total_lbas": total_lbas}
+    return {"ext4_sha256": ext4_sha, "total_lbas": total_lbas, "disk_sha256": hashlib.sha256(disk).hexdigest()}
 
 
 def parse_gpt(disk: bytes) -> tuple[bool, str, list[dict[str, object]]]:
@@ -251,9 +279,12 @@ class Fat32Reader:
         self.bps, self.spc, self.resv, self.nfats = struct.unpack_from("<HBHB", part, 11)
         self.fatsz = struct.unpack_from("<I", part, 36)[0]
         self.root_clus = struct.unpack_from("<I", part, 44)[0]
+        self.fsinfo_sec = struct.unpack_from("<H", part, 48)[0]
         self.clus_bytes = self.bps * self.spc
         self.fat_off = self.resv * self.bps
         self.data_off = (self.resv + self.nfats * self.fatsz) * self.bps
+        tot_sec = struct.unpack_from("<I", part, 32)[0]
+        self.total_clusters = (tot_sec - self.resv - self.nfats * self.fatsz) // self.spc
 
     def _next(self, c: int) -> int:
         return struct.unpack_from("<I", self.part, self.fat_off + c * 4)[0] & 0x0FFFFFFF
@@ -323,6 +354,160 @@ class Fat32Reader:
         return None
 
 
+def structural_fat32_check(part: bytes, label: str) -> tuple[bool, str]:
+    fs = Fat32Reader(part)
+    # 1. BPB matches backup boot sector
+    if part[:512] != part[6 * fs.bps : 6 * fs.bps + 512]:
+        return False, f"{label}: BPB does not match backup boot sector"
+    # 2. FAT1 == FAT2
+    fbytes = fs.fatsz * fs.bps
+    if fs.nfats >= 2:
+        f1 = part[fs.fat_off : fs.fat_off + fbytes]
+        for fi in range(1, fs.nfats):
+            fo = fs.fat_off + fi * fbytes
+            if part[fo : fo + fbytes] != f1:
+                return False, f"{label}: FAT copy {fi} differs from FAT 0"
+
+    # 3. Walk directory tree checking chains, cross-links, LFN checksums & exact file sizes
+    used: dict[int, str] = {}
+    visited_dirs: set[int] = set()
+
+    def claim_chain(start_c: int, who: str, expect_min_bytes: int) -> tuple[bool, str, int]:
+        if start_c == 0:
+            if expect_min_bytes > 0:
+                return False, f"{label}: {who} has cluster=0 with size={expect_min_bytes}", 0
+            return True, "", 0
+        c = start_c
+        cnt = 0
+        while 2 <= c < 0x0FFFFFF8:
+            if c >= fs.total_clusters + 2:
+                return False, f"{label}: {who} references out-of-range cluster {c}", 0
+            if c in used:
+                return False, f"{label}: cross-linked cluster {c} ({who} vs {used[c]})", 0
+            used[c] = who
+            cnt += 1
+            c = fs._next(c)
+            if cnt > fs.total_clusters:
+                return False, f"{label}: cycle in cluster chain for {who}", 0
+        if cnt * fs.clus_bytes < expect_min_bytes:
+            return False, f"{label}: truncated chain for {who} ({cnt * fs.clus_bytes} < {expect_min_bytes})", 0
+        return True, "", cnt
+
+    def walk_dir(dir_c: int, dpath: str) -> tuple[bool, str]:
+        if dir_c in visited_dirs:
+            return True, ""
+        visited_dirs.add(dir_c)
+        ok, msg, _ = claim_chain(dir_c, dpath, 0)
+        if not ok:
+            return False, msg
+        raw = fs._read_chain(dir_c)
+        lfn_chk: int | None = None
+        lfn_seen: list[int] = []
+        for off in range(0, len(raw), 32):
+            e = raw[off : off + 32]
+            if e[0] == 0:
+                break
+            if e[0] == 0xE5:
+                lfn_chk = None
+                lfn_seen.clear()
+                continue
+            attr = e[11]
+            if attr == 0x0F:
+                lfn_seen.append(e[0] & 0x3F)
+                if lfn_chk is None:
+                    lfn_chk = e[13]
+                elif lfn_chk != e[13]:
+                    return False, f"{label}: inconsistent LFN checksum in {dpath}"
+                continue
+            if attr & 0x08:
+                lfn_chk = None
+                lfn_seen.clear()
+                continue
+            if lfn_chk is not None:
+                if lfn_checksum(e[:11]) != lfn_chk:
+                    return False, f"{label}: bad LFN checksum in {dpath}"
+                if sorted(lfn_seen) != list(range(1, len(lfn_seen) + 1)):
+                    return False, f"{label}: invalid LFN sequence in {dpath}"
+            lfn_chk = None
+            lfn_seen.clear()
+            stem = e[:8].decode("ascii", errors="ignore").rstrip(" ")
+            ext = e[8:11].decode("ascii", errors="ignore").rstrip(" ")
+            name = f"{stem}.{ext}" if ext else stem
+            if name in (".", ".."):
+                continue
+            clus = (struct.unpack_from("<H", e, 20)[0] << 16) | struct.unpack_from("<H", e, 26)[0]
+            size = struct.unpack_from("<I", e, 28)[0]
+            child = f"{dpath.rstrip('/')}/{name}"
+            if attr & 0x10:
+                ok, msg = walk_dir(clus, child)
+                if not ok:
+                    return False, msg
+            else:
+                ok, msg, _ = claim_chain(clus, child, size)
+                if not ok:
+                    return False, msg
+        return True, ""
+
+    ok, msg = walk_dir(fs.root_clus, "/")
+    if not ok:
+        return False, msg
+
+    # 4. Verify zero orphan clusters and FSInfo free count matches FAT
+    free_actual = 0
+    for c in range(2, fs.total_clusters + 2):
+        val = fs._next(c)
+        if val == 0:
+            free_actual += 1
+        elif c not in used:
+            return False, f"{label}: orphan allocated cluster {c} (FAT={val:#x})"
+
+    if fs.fsinfo_sec > 0 and fs.fsinfo_sec < fs.resv:
+        fsi_off = fs.fsinfo_sec * fs.bps
+        fsi_free = struct.unpack_from("<I", part, fsi_off + 488)[0]
+        if fsi_free != 0xFFFFFFFF and fsi_free != free_actual:
+            return False, f"{label}: FSInfo free_clusters mismatch ({fsi_free} != {free_actual})"
+    return True, "ok"
+
+
+def find_fsck_fat() -> str | None:
+    for cand in (
+        shutil.which("fsck.fat"),
+        "/opt/homebrew/sbin/fsck.fat",
+        "/usr/local/sbin/fsck.fat",
+        "/sbin/fsck.fat",
+        "/usr/sbin/fsck.fat",
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def verify_fat32_fsck(part_bytes: bytes, label: str, require_fsck_fat: bool) -> tuple[bool, str]:
+    ok, msg = structural_fat32_check(part_bytes, label)
+    if not ok:
+        return False, msg
+
+    fsck_fat = find_fsck_fat()
+    with tempfile.NamedTemporaryFile(suffix=".fat") as f:
+        f.write(part_bytes)
+        f.flush()
+        if fsck_fat:
+            r = subprocess.run([fsck_fat, "-n", "-v", f.name], capture_output=True, text=True)
+            if r.returncode != 0:
+                return False, f"{label}: fsck.fat failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}"
+            print(f"  [OK] {label}: fsck.fat -n -v clean + structural check clean")
+            return True, "ok"
+        if require_fsck_fat:
+            return False, f"{label}: fsck.fat not found (--require-fsck-fat specified)"
+        if os.path.isfile("/sbin/fsck_msdos"):
+            r = subprocess.run(["/sbin/fsck_msdos", "-n", f.name], capture_output=True, text=True)
+            if r.returncode != 0:
+                return False, f"{label}: fsck_msdos failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}"
+            print(f"  [OK] {label}: fsck_msdos -n clean + structural FAT32 check clean (fsck.fat runs in CI)")
+            return True, "ok"
+    return True, "ok"
+
+
 def run_qemu(ovmf: str, boot_img: Path, target_img: Path, cmds: list[str], timeout: float) -> tuple[str, bool]:
     cmd = [
         "qemu-system-x86_64",
@@ -367,8 +552,11 @@ def run_qemu(ovmf: str, boot_img: Path, target_img: Path, cmds: list[str], timeo
                 break
             if "[DESKTOP] Olive GUI online" in full and idx < len(cmds):
                 gap = 0.9 if idx == 0 else (1.0 if cmds[idx] != "shutdown" else 0.6)
-                if idx > 0 and cmds[idx - 1].startswith("stortest"):
-                    if "[STORTEST]" not in full:
+                if idx > 0:
+                    prev = cmds[idx - 1]
+                    if prev.startswith("stortest") and "[STORTEST]" not in full:
+                        continue
+                    if prev.startswith("storguardtest") and "[STORGUARD]" not in full:
                         continue
                 if time.monotonic() - last_send >= gap:
                     c = cmds[idx]
@@ -408,36 +596,76 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ovmf", required=True)
     parser.add_argument("--image", required=True)
+    parser.add_argument("--require-fsck-fat", action="store_true")
     args = parser.parse_args()
 
     build_dir = Path(args.image).resolve().parent
     with tempfile.TemporaryDirectory(prefix="olive_inst_") as td:
-        target = Path(td) / "linux_laptop.img"
-        meta = create_simulated_linux_disk(target)
+        d = Path(td)
+
+        # ---- Scenario 1: Refuse stortest & storguardtest on non-disposable disk (no sentinel) ----
+        print("[INSTALLER TEST] 1/4 Refusal on non-disposable disk (no sentinel)...")
+        no_sent = d / "non_disposable.img"
+        m1 = create_simulated_linux_disk(no_sent)
+        out_r, ok_r = run_qemu(args.ovmf, Path(args.image), no_sent, ["stortest 0", "storguardtest 0", "shutdown"], timeout=90.0)
+        if not ok_r:
+            return fail("Scenario 1 did not exit cleanly", out_r)
+        if "[STORTEST] REFUSED" not in out_r or "[STORGUARD] REFUSED" not in out_r:
+            return fail("Scenario 1 did not refuse non-disposable disk", out_r)
+        if hashlib.sha256(no_sent.read_bytes()).hexdigest() != m1["disk_sha256"]:
+            return fail("Scenario 1 MODIFIED a non-disposable disk!")
+
+        # ---- Scenario 2: Guard refusal checks on dedicated disposable guard image ----
+        print("[INSTALLER TEST] 2/4 Guard checks on disposable guard disk...")
+        guard_img = d / "guard_disposable.img"
+        m2 = create_simulated_linux_disk(guard_img, GUARD_SENTINEL_PATH, GUARD_SENTINEL_BODY)
+        out_g, ok_g = run_qemu(args.ovmf, Path(args.image), guard_img, ["storguardtest 0", "shutdown"], timeout=90.0)
+        if not ok_g:
+            return fail("Scenario 2 did not exit cleanly", out_g)
+        if "[STORGUARD] PASS: disposable guard checks refused safely" not in out_g:
+            return fail("Scenario 2 guard checks failed", out_g)
+        if hashlib.sha256(guard_img.read_bytes()).hexdigest() != m2["disk_sha256"]:
+            return fail("Scenario 2 MODIFIED the disposable guard disk!")
+
+        # ---- Scenario 3: Corrupted GPT entry-array CRC rejected without touching disk ----
+        print("[INSTALLER TEST] 3/4 Corrupted GPT entry-array CRC rejection...")
+        corrupt_img = d / "corrupt_gpt.img"
+        m3 = create_simulated_linux_disk(corrupt_img, corrupt_gpt_entries=True)
+        out_c, ok_c = run_qemu(args.ovmf, Path(args.image), corrupt_img, ["storguardtest 0 corrupt", "shutdown"], timeout=90.0)
+        if not ok_c:
+            return fail("Scenario 3 did not exit cleanly", out_c)
+        if "[STORGUARD] PASS: corrupted GPT entry-array CRC rejected" not in out_c:
+            return fail("Scenario 3 did not reject corrupted GPT entry-array CRC", out_c)
+        if hashlib.sha256(corrupt_img.read_bytes()).hexdigest() != m3["disk_sha256"]:
+            return fail("Scenario 3 MODIFIED corrupted GPT disk!")
+
+        # ---- Scenario 4: Disposable dual-boot install + 4-core concurrent FAT32 write + fsck ----
+        print("[INSTALLER TEST] 4/4 Dual-boot install + 4-core concurrent FAT32 RW + fsck + reboot...")
+        target = d / "linux_laptop_disposable.img"
+        meta = create_simulated_linux_disk(target, INSTALL_SENTINEL_PATH, INSTALL_SENTINEL_BODY)
         orig_ext4_sha = meta["ext4_sha256"]
 
-        print("[INSTALLER TEST] 1/3 Boot 1: guards, GPT create, FAT32 RW, /EFI/OLIVE/ install...")
         out1, ok1 = run_qemu(args.ovmf, Path(args.image), target, ["partls 0", "stortest 0", "shutdown"], timeout=180.0)
         if not ok1:
             return fail("Boot 1 did not exit cleanly with code 0", out1)
         if "[STORTEST] PASS" not in out1:
             return fail("Boot 1 did not report [STORTEST] PASS", out1)
 
-        print("[INSTALLER TEST] 2/3 Host binary verification of GPT, Linux ext4 & ESP files...")
         disk = target.read_bytes()
         got_ext4_sha = hashlib.sha256(disk[P2_START * SECTOR_SIZE : (P2_END + 1) * SECTOR_SIZE]).hexdigest()
         if got_ext4_sha != orig_ext4_sha:
             return fail(f"LINUX EXT4 PARTITION WAS MODIFIED! {got_ext4_sha} != {orig_ext4_sha}")
 
         gok, gmsg, parts = parse_gpt(disk)
-        if not gok:
-            return fail(f"GPT validation failed: {gmsg}")
-        if len(parts) != 3:
-            return fail(f"Expected 3 GPT partitions, found {len(parts)}: {parts}")
+        if not gok or len(parts) != 3:
+            return fail(f"GPT validation failed: {gmsg} parts={len(parts)}")
 
         p1 = parts[0]
         p3 = parts[2]
-        esp = Fat32Reader(disk[int(p1["first"]) * SECTOR_SIZE : (int(p1["last"]) + 1) * SECTOR_SIZE])
+        p1_bytes = disk[int(p1["first"]) * SECTOR_SIZE : (int(p1["last"]) + 1) * SECTOR_SIZE]
+        p3_bytes = disk[int(p3["first"]) * SECTOR_SIZE : (int(p3["last"]) + 1) * SECTOR_SIZE]
+
+        esp = Fat32Reader(p1_bytes)
         if esp.read_file("/EFI/ubuntu/grubx64.efi") != UBUNTU_GRUB_CANARY:
             return fail("Ubuntu grubx64.efi was modified or missing!")
         if esp.read_file("/EFI/BOOT/BOOTX64.EFI") != FALLBACK_BOOTX64_CANARY:
@@ -459,21 +687,48 @@ def main() -> int:
         if olive_conf is None or b"/EFI/OLIVE/BOOTX64.EFI" not in olive_conf:
             return fail("olive-os.conf missing or invalid")
 
-        p3_fs = Fat32Reader(disk[int(p3["first"]) * SECTOR_SIZE : (int(p3["last"]) + 1) * SECTOR_SIZE])
+        p3_fs = Fat32Reader(p3_bytes)
         if p3_fs.read_file("/OLIVEOS.TAG") is None:
             return fail("p3 missing /OLIVEOS.TAG")
-        pcheck = p3_fs.read_file("/OliveNotes/PersistCheck.txt")
-        if pcheck != b"PERSISTENT_OLIVE_DATA_OK\n":
-            return fail(f"p3 PersistCheck.txt mismatch: {pcheck!r}")
+        if p3_fs.read_file("/OliveNotes/PersistCheck.txt") != b"PERSISTENT_OLIVE_DATA_OK\n":
+            return fail("p3 PersistCheck.txt mismatch")
 
-        print("[INSTALLER TEST] 3/3 Boot 2: verify /mnt/olive persistence across reboot...")
-        out2, ok2 = run_qemu(args.ovmf, Path(args.image), target, ["cat /mnt/olive/OliveNotes/PersistCheck.txt", "shutdown"], timeout=90.0)
+        # Verify all 20 concurrent multi-cluster files & 8 shared-dir files byte-for-byte
+        for w in range(4):
+            for i in range(5):
+                fp = f"/MT_W{w}/Data_{w}_{i}.bin"
+                total = 3072 + 512 * i
+                want = bytes(((w * 53 + i * 17 + k * 7) & 0xFF) for k in range(total))
+                got = p3_fs.read_file(fp)
+                if got != want:
+                    return fail(f"Concurrent file {fp} mismatch (got {None if got is None else len(got)}B, want {total}B)")
+            for i in range(2):
+                sp = f"/MT_SHARED/W{w}_{i}.txt"
+                want = f"MT_OK_{w}_{i}\n".encode("ascii")
+                got = p3_fs.read_file(sp)
+                if got != want:
+                    return fail(f"Shared-dir file {sp} mismatch: {got!r} != {want!r}")
+
+        # Verify FAT32 consistency on BOTH p1 (ESP) and p3 (OLIVE-DATA)
+        ok_f1, msg_f1 = verify_fat32_fsck(p1_bytes, "p1-ESP", args.require_fsck_fat)
+        if not ok_f1:
+            return fail(msg_f1)
+        ok_f3, msg_f3 = verify_fat32_fsck(p3_bytes, "p3-OLIVE-DATA", args.require_fsck_fat)
+        if not ok_f3:
+            return fail(msg_f3)
+
+        # Boot 2: persistence across reboot
+        out2, ok2 = run_qemu(
+            args.ovmf, Path(args.image), target,
+            ["cat /mnt/olive/OliveNotes/PersistCheck.txt", "ls /mnt/olive/MT_W3", "shutdown"],
+            timeout=90.0,
+        )
         if not ok2:
             return fail("Boot 2 did not exit cleanly with code 0", out2)
-        if "PERSISTENT_OLIVE_DATA_OK" not in out2:
-            return fail("Boot 2 failed to read persisted file from /mnt/olive", out2)
+        if "PERSISTENT_OLIVE_DATA_OK" not in out2 or "Data_3_4.bin" not in out2:
+            return fail("Boot 2 failed to read persisted concurrent files from /mnt/olive", out2)
 
-    print("[INSTALLER TEST] PASS: Linux ext4 & ESP untouched, dual GPT valid, Olive installed & persisted across reboot!")
+    print("[INSTALLER TEST] PASS: all 4 scenarios verified (refusal, guards, corrupt GPT CRC, 4-core concurrent RW + fsck + reboot)!")
     return 0
 
 

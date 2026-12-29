@@ -860,11 +860,11 @@ static void cmd_sectest(void) {
             sec_expect(sys_watchdog_pet((u32)ro_sys, 0) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects watchdog_pet", &fails);
             {
-                OliveStorWriteReq sw; a_memset(&sw, 0, sizeof(sw));
-                OlivePartCreateReq pc; a_memset(&pc, 0, sizeof(pc));
-                OlivePartTargetReq pt; a_memset(&pt, 0, sizeof(pt));
-                OlivePartFormatReq pf; a_memset(&pf, 0, sizeof(pf));
-                OliveInitGptReq ig; a_memset(&ig, 0, sizeof(ig));
+                OliveStorWriteReq sw; a_memset(&sw, 0, sizeof(sw)); sw.vol_id = 0xFFFFFFFFU;
+                OlivePartCreateReq pc; a_memset(&pc, 0, sizeof(pc)); pc.dev_id = 0xFFFFFFFFU;
+                OlivePartTargetReq pt; a_memset(&pt, 0, sizeof(pt)); pt.dev_id = 0xFFFFFFFFU; pt.part_idx = 0xFFFFFFFFU;
+                OlivePartFormatReq pf; a_memset(&pf, 0, sizeof(pf)); pf.dev_id = 0xFFFFFFFFU; pf.part_idx = 0xFFFFFFFFU;
+                OliveInitGptReq ig; a_memset(&ig, 0, sizeof(ig)); ig.dev_id = 0xFFFFFFFFU;
                 sec_expect(sys_storage_ctl((u32)ro_sys, OLIVE_STOR_OP_WRITE, (u64)&sw) == OLIVE_ERR_ACCESS,
                            "RO sysinfo rejects storage WRITE", &fails);
                 sec_expect(sys_storage_ctl((u32)ro_sys, OLIVE_STOR_OP_PART_CREATE, (u64)&pc) == OLIVE_ERR_ACCESS,
@@ -1445,6 +1445,11 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
         i32 dev_id = (argc >= 2 && argv[1][0] >= '0' && argv[1][0] <= '9') ? (argv[1][0] - '0') : 0;
         term_println_c("Running brokered dual-boot storage verification...", 1);
         app_send_action(ACT_STOR_TEST, dev_id, NULL);
+    } else if (u_strcmp(c, "storguardtest") == 0) {
+        i32 dev_id = (argc >= 2 && argv[1][0] >= '0' && argv[1][0] <= '9') ? (argv[1][0] - '0') : 0;
+        i32 corrupt = (argc >= 3 && u_strcmp(argv[2], "corrupt") == 0) ? 0x100 : 0;
+        term_println_c("Running disposable-image storage guard test...", 1);
+        app_send_action(ACT_STOR_GUARD_TEST, dev_id | corrupt, NULL);
     }
     else if (u_strcmp(c, "ipcbench") == 0) cmd_ipcbench();
     else if (u_strcmp(c, "fputest") == 0) cmd_fputest();

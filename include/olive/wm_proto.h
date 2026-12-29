@@ -130,6 +130,7 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define ACT_SAVELOG         11U
 #define ACT_BOOTLOG_TEST    12U
 #define ACT_STOR_TEST       13U
+#define ACT_STOR_GUARD_TEST 14U
 
 /* RPC ops for APP_MSG_RPC_REQ (brokered by desktop compositor to ramfs/netd) */
 #define RPC_FS_LIST    1U

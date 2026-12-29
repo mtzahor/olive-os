@@ -197,6 +197,10 @@ void sched_sleep_ms(u64 ms) {
     irq_restore(flags);
 }
 
+bool sched_is_running(void) {
+    return __atomic_load_n(&g_sched_go, __ATOMIC_ACQUIRE);
+}
+
 void sched_yield(void) {
     u64 flags = spin_lock_irqsave(&g_sched_lock);
     reschedule_locked(true);

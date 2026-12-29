@@ -877,6 +877,7 @@ bool fat32_mount_ctx(BlkDevice *dev, u64 part_byte_off, u64 part_size_bytes, Fat
     if (tot_clus == 0 || root_clus >= tot_clus + 2U) return false;
 
     memset(out, 0, sizeof(*out));
+    kmutex_init(&out->lock);
     out->dev = dev;
     out->part_byte_off = part_byte_off;
     out->part_size_bytes = part_size_bytes;
@@ -946,15 +947,25 @@ static bool list_cb(const Fat32WalkEntry *ent, void *arg) {
     return true;
 }
 
-i64 fat32_list_dir(const Fat32Vol *vol, const char *path, OliveDirEntry *out, u32 max_entries) {
+i64 fat32_list_dir(Fat32Vol *vol, const char *path, OliveDirEntry *out, u32 max_entries) {
     if (!vol || !out || max_entries == 0) return OLIVE_ERR_INVAL;
+    kmutex_lock(&vol->lock);
     bool is_dir = false;
     u32 cluster = 0;
-    if (!fat32_resolve(vol, path, &is_dir, &cluster, NULL)) return OLIVE_ERR_NOTFOUND;
-    if (!is_dir) return OLIVE_ERR_INVAL;
+    if (!fat32_resolve(vol, path, &is_dir, &cluster, NULL)) {
+        kmutex_unlock(&vol->lock);
+        return OLIVE_ERR_NOTFOUND;
+    }
+    if (!is_dir) {
+        kmutex_unlock(&vol->lock);
+        return OLIVE_ERR_INVAL;
+    }
 
     ListCtx lc = { out, max_entries, 0 };
-    if (!fat32_walk_dir(vol, cluster, list_cb, &lc)) return OLIVE_ERR_FAULT;
+    if (!fat32_walk_dir(vol, cluster, list_cb, &lc)) {
+        kmutex_unlock(&vol->lock);
+        return OLIVE_ERR_FAULT;
+    }
 
     for (u32 i = 0; i < lc.count; i++) {
         for (u32 j = i + 1; j < lc.count; j++) {
@@ -965,11 +976,11 @@ i64 fat32_list_dir(const Fat32Vol *vol, const char *path, OliveDirEntry *out, u3
             }
         }
     }
+    kmutex_unlock(&vol->lock);
     return (i64)lc.count;
 }
 
-i64 fat32_stat(const Fat32Vol *vol, const char *path, OliveDirEntry *out) {
-    if (!vol || !path || !out) return OLIVE_ERR_INVAL;
+static i64 fat32_stat_locked(const Fat32Vol *vol, const char *path, OliveDirEntry *out) {
     bool is_dir = false;
     u32 clus = 0, sz = 0;
     Fat32WalkEntry ent;
@@ -981,6 +992,14 @@ i64 fat32_stat(const Fat32Vol *vol, const char *path, OliveDirEntry *out) {
     out->is_dir = is_dir ? 1U : 0U;
     out->attr = ent.attr;
     return OLIVE_OK;
+}
+
+i64 fat32_stat(Fat32Vol *vol, const char *path, OliveDirEntry *out) {
+    if (!vol || !path || !out) return OLIVE_ERR_INVAL;
+    kmutex_lock(&vol->lock);
+    i64 rc = fat32_stat_locked(vol, path, out);
+    kmutex_unlock(&vol->lock);
+    return rc;
 }
 
 static bool buf_contains_ascii_or_utf16le(const u8 *hay, usize hlen, const char *needle) {
@@ -1005,46 +1024,7 @@ static bool buf_contains_ascii_or_utf16le(const u8 *hay, usize hlen, const char 
     return false;
 }
 
-bool fat32_file_is_olive_bootx64(const Fat32Vol *vol, const char *path) {
-    if (!vol || !path) return false;
-    OliveDirEntry st;
-    if (fat32_stat(vol, path, &st) != OLIVE_OK || st.is_dir || st.size == 0) return false;
-
-    const u32 max_scan = 131072U;
-    const u32 chunk_sz = 4096U;
-    const u32 overlap = 96U;
-    u32 limit = st.size < max_scan ? st.size : max_scan;
-    u8 *buf = (u8 *)kzalloc(chunk_sz + overlap);
-    if (!buf) return false;
-
-    static const char k_marker[] = "Olive Microkernel UEFI Bootloader";
-    u32 off = 0;
-    u32 carry = 0;
-    bool found = false;
-    while (off < limit) {
-        u32 to_read = limit - off;
-        if (to_read > chunk_sz) to_read = chunk_sz;
-        i64 got = fat32_read_file(vol, path, off, buf + carry, to_read);
-        if (got <= 0) break;
-        usize total = (usize)carry + (usize)got;
-        if (buf_contains_ascii_or_utf16le(buf, total, k_marker)) {
-            found = true;
-            break;
-        }
-        off += (u32)got;
-        if (total >= overlap) {
-            memmove(buf, buf + total - overlap, overlap);
-            carry = overlap;
-        } else {
-            carry = (u32)total;
-        }
-    }
-    kfree(buf);
-    return found;
-}
-
-i64 fat32_read_file(const Fat32Vol *vol, const char *path, u32 offset, u8 *out, u32 max_len) {
-    if (!vol || !path || !out || max_len == 0) return OLIVE_ERR_INVAL;
+static i64 fat32_read_file_locked(const Fat32Vol *vol, const char *path, u32 offset, u8 *out, u32 max_len) {
     bool is_dir = false;
     u32 cluster = 0, file_sz = 0;
     if (!fat32_resolve(vol, path, &is_dir, &cluster, &file_sz)) return OLIVE_ERR_NOTFOUND;
@@ -1080,7 +1060,61 @@ i64 fat32_read_file(const Fat32Vol *vol, const char *path, u32 offset, u8 *out, 
     return (i64)done;
 }
 
-i64 fat32_write_file(Fat32Vol *vol, const char *path, u32 offset, const u8 *data, u32 len, u32 flags) {
+bool fat32_file_is_olive_bootx64(Fat32Vol *vol, const char *path) {
+    if (!vol || !path) return false;
+    kmutex_lock(&vol->lock);
+    OliveDirEntry st;
+    if (fat32_stat_locked(vol, path, &st) != OLIVE_OK || st.is_dir || st.size == 0) {
+        kmutex_unlock(&vol->lock);
+        return false;
+    }
+
+    const u32 max_scan = 131072U;
+    const u32 chunk_sz = 4096U;
+    const u32 overlap = 96U;
+    u32 limit = st.size < max_scan ? st.size : max_scan;
+    u8 *buf = (u8 *)kzalloc(chunk_sz + overlap);
+    if (!buf) {
+        kmutex_unlock(&vol->lock);
+        return false;
+    }
+
+    static const char k_marker[] = "Olive Microkernel UEFI Bootloader";
+    u32 off = 0;
+    u32 carry = 0;
+    bool found = false;
+    while (off < limit) {
+        u32 to_read = limit - off;
+        if (to_read > chunk_sz) to_read = chunk_sz;
+        i64 got = fat32_read_file_locked(vol, path, off, buf + carry, to_read);
+        if (got <= 0) break;
+        usize total = (usize)carry + (usize)got;
+        if (buf_contains_ascii_or_utf16le(buf, total, k_marker)) {
+            found = true;
+            break;
+        }
+        off += (u32)got;
+        if (total >= overlap) {
+            memmove(buf, buf + total - overlap, overlap);
+            carry = overlap;
+        } else {
+            carry = (u32)total;
+        }
+    }
+    kfree(buf);
+    kmutex_unlock(&vol->lock);
+    return found;
+}
+
+i64 fat32_read_file(Fat32Vol *vol, const char *path, u32 offset, u8 *out, u32 max_len) {
+    if (!vol || !path || !out || max_len == 0) return OLIVE_ERR_INVAL;
+    kmutex_lock(&vol->lock);
+    i64 rc = fat32_read_file_locked(vol, path, offset, out, max_len);
+    kmutex_unlock(&vol->lock);
+    return rc;
+}
+
+static i64 fat32_write_file_locked(Fat32Vol *vol, const char *path, u32 offset, const u8 *data, u32 len, u32 flags) {
     if (!vol || !path || (len > 0 && !data)) return OLIVE_ERR_INVAL;
     if (vol->read_only) return OLIVE_ERR_ACCESS;
 
@@ -1230,7 +1264,15 @@ i64 fat32_write_file(Fat32Vol *vol, const char *path, u32 offset, const u8 *data
     return (i64)done;
 }
 
-i64 fat32_mkdir(Fat32Vol *vol, const char *path) {
+i64 fat32_write_file(Fat32Vol *vol, const char *path, u32 offset, const u8 *data, u32 len, u32 flags) {
+    if (!vol || !path || (len > 0 && !data)) return OLIVE_ERR_INVAL;
+    kmutex_lock(&vol->lock);
+    i64 rc = fat32_write_file_locked(vol, path, offset, data, len, flags);
+    kmutex_unlock(&vol->lock);
+    return rc;
+}
+
+static i64 fat32_mkdir_locked(Fat32Vol *vol, const char *path) {
     if (!vol || !path) return OLIVE_ERR_INVAL;
     if (vol->read_only) return OLIVE_ERR_ACCESS;
 
@@ -1286,6 +1328,14 @@ i64 fat32_mkdir(Fat32Vol *vol, const char *path) {
     return fat32_fat_flush(vol) ? OLIVE_OK : OLIVE_ERR_FAULT;
 }
 
+i64 fat32_mkdir(Fat32Vol *vol, const char *path) {
+    if (!vol || !path) return OLIVE_ERR_INVAL;
+    kmutex_lock(&vol->lock);
+    i64 rc = fat32_mkdir_locked(vol, path);
+    kmutex_unlock(&vol->lock);
+    return rc;
+}
+
 typedef struct {
     bool has_entry;
 } NonEmptyCtx;
@@ -1300,7 +1350,7 @@ static bool non_empty_cb(const Fat32WalkEntry *ent, void *arg) {
     return false;
 }
 
-i64 fat32_unlink(Fat32Vol *vol, const char *path) {
+static i64 fat32_unlink_locked(Fat32Vol *vol, const char *path) {
     if (!vol || !path) return OLIVE_ERR_INVAL;
     if (vol->read_only) return OLIVE_ERR_ACCESS;
 
@@ -1333,7 +1383,15 @@ i64 fat32_unlink(Fat32Vol *vol, const char *path) {
     return fat32_fat_flush(vol) ? OLIVE_OK : OLIVE_ERR_FAULT;
 }
 
-i64 fat32_rename(Fat32Vol *vol, const char *old_path, const char *new_path) {
+i64 fat32_unlink(Fat32Vol *vol, const char *path) {
+    if (!vol || !path) return OLIVE_ERR_INVAL;
+    kmutex_lock(&vol->lock);
+    i64 rc = fat32_unlink_locked(vol, path);
+    kmutex_unlock(&vol->lock);
+    return rc;
+}
+
+static i64 fat32_rename_locked(Fat32Vol *vol, const char *old_path, const char *new_path) {
     if (!vol || !old_path || !new_path) return OLIVE_ERR_INVAL;
     if (vol->read_only) return OLIVE_ERR_ACCESS;
 
@@ -1384,10 +1442,25 @@ i64 fat32_rename(Fat32Vol *vol, const char *old_path, const char *new_path) {
     return fat32_fat_flush(vol) ? OLIVE_OK : OLIVE_ERR_FAULT;
 }
 
+i64 fat32_rename(Fat32Vol *vol, const char *old_path, const char *new_path) {
+    if (!vol || !old_path || !new_path) return OLIVE_ERR_INVAL;
+    kmutex_lock(&vol->lock);
+    i64 rc = fat32_rename_locked(vol, old_path, new_path);
+    kmutex_unlock(&vol->lock);
+    return rc;
+}
+
 i64 fat32_sync(Fat32Vol *vol) {
     if (!vol) return OLIVE_ERR_INVAL;
-    if (vol->read_only) return OLIVE_OK;
-    if (!fat32_fat_flush(vol)) return OLIVE_ERR_FAULT;
+    kmutex_lock(&vol->lock);
+    if (vol->read_only) {
+        kmutex_unlock(&vol->lock);
+        return OLIVE_OK;
+    }
+    if (!fat32_fat_flush(vol)) {
+        kmutex_unlock(&vol->lock);
+        return OLIVE_ERR_FAULT;
+    }
     if (vol->fsinfo_sector > 0 && vol->fsinfo_sector < vol->reserved_sectors) {
         u8 fsi[512];
         memset(fsi, 0, sizeof(fsi));
@@ -1398,8 +1471,14 @@ i64 fat32_sync(Fat32Vol *vol) {
         wr32(fsi + 508, 0xAA550000U);
         u64 off = vol->part_byte_off + (u64)vol->fsinfo_sector * (u64)vol->bytes_per_sector;
         (void)blk_write_bytes(vol->dev, off, fsi, 512);
+        if (vol->fsinfo_sector == 1U && vol->reserved_sectors >= 8U) {
+            u64 boff = vol->part_byte_off + 7ULL * (u64)vol->bytes_per_sector;
+            (void)blk_write_bytes(vol->dev, boff, fsi, 512);
+        }
     }
-    return blk_flush(vol->dev) ? OLIVE_OK : OLIVE_ERR_FAULT;
+    bool ok = blk_flush(vol->dev);
+    kmutex_unlock(&vol->lock);
+    return ok ? OLIVE_OK : OLIVE_ERR_FAULT;
 }
 
 i64 fat32_format_range(BlkDevice *dev, u64 part_byte_off, u64 part_size_bytes,

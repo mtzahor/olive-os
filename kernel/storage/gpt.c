@@ -296,7 +296,44 @@ static bool validate_header_crc(const u8 hdr[512]) {
     return gpt_crc32(copy, hsz) == le32(hdr + 16);
 }
 
-i64 gpt_read_layout(BlkDevice *dev, OliveDiskLayout *out) {
+static bool load_and_verify_gpt(BlkDevice *dev, u32 *out_lsz, u8 hdr[512],
+                                u8 **out_entries, u32 *out_num, u32 *out_esz) {
+    u32 lsz = dev->sector_size;
+    if (!detect_gpt_lba_size(dev, &lsz, hdr)) return false;
+    if (!validate_header_crc(hdr)) return false;
+
+    u64 entries_lba = le64(hdr + 72);
+    u32 num_entries = le32(hdr + 80);
+    u32 entry_size = le32(hdr + 84);
+    if (num_entries == 0 || num_entries > 256U ||
+        entry_size < 128U || entry_size > 512U ||
+        (entry_size & (entry_size - 1U)) != 0U) {
+        return false;
+    }
+
+    usize ent_bytes = (usize)num_entries * (usize)entry_size;
+    u8 *entries = (u8 *)kzalloc(ent_bytes);
+    if (!entries) return false;
+    if (!blk_read_bytes(dev, entries_lba * (u64)lsz, entries, ent_bytes)) {
+        kfree(entries);
+        return false;
+    }
+
+    /* Strictly verify GPT partition entry-array CRC32 before trusting or modifying entries */
+    if (gpt_crc32(entries, ent_bytes) != le32(hdr + 88)) {
+        kfree(entries);
+        return false;
+    }
+
+    if (out_lsz) *out_lsz = lsz;
+    if (out_num) *out_num = num_entries;
+    if (out_esz) *out_esz = entry_size;
+    if (out_entries) *out_entries = entries;
+    else kfree(entries);
+    return true;
+}
+
+static i64 gpt_read_layout_locked(BlkDevice *dev, OliveDiskLayout *out) {
     if (!dev || !out) return OLIVE_ERR_INVAL;
     memset(out, 0, sizeof(*out));
     out->dev_id = dev->dev_id;
@@ -320,21 +357,19 @@ i64 gpt_read_layout(BlkDevice *dev, OliveDiskLayout *out) {
 
     out->has_gpt = 1U;
     out->gpt_lba_size = lsz;
-    out->gpt_valid = validate_header_crc(hdr) ? 1U : 0U;
     out->first_usable_lba = le64(hdr + 40);
     out->last_usable_lba = le64(hdr + 48);
-    u64 entries_lba = le64(hdr + 72);
-    u32 num_entries = le32(hdr + 80);
-    u32 entry_size = le32(hdr + 84);
-    if (num_entries == 0 || entry_size < 128 || entry_size > 512) return OLIVE_OK;
-    if (num_entries > 128) num_entries = 128;
 
-    u8 *ent = (u8 *)kzalloc(entry_size);
-    if (!ent) return OLIVE_ERR_NOMEM;
+    u8 *entries = NULL;
+    u32 num_entries = 0, entry_size = 0;
+    if (!load_and_verify_gpt(dev, &lsz, hdr, &entries, &num_entries, &entry_size)) {
+        out->gpt_valid = 0U;
+        return OLIVE_OK;
+    }
+    out->gpt_valid = 1U;
 
     for (u32 i = 0; i < num_entries; i++) {
-        u64 eoff = entries_lba * (u64)lsz + (u64)i * (u64)entry_size;
-        if (!blk_read_bytes(dev, eoff, ent, entry_size)) break;
+        const u8 *ent = entries + (usize)i * (usize)entry_size;
         if (guid_is_zero(ent)) continue;
         u64 flba = le64(ent + 32);
         u64 llba = le64(ent + 40);
@@ -367,7 +402,7 @@ i64 gpt_read_layout(BlkDevice *dev, OliveDiskLayout *out) {
             out->has_linux = 1U;
         }
     }
-    kfree(ent);
+    kfree(entries);
 
     /* Sort parts by first_lba to compute free-space gaps cleanly */
     u64 order_s[OLIVE_BLK_MAX_PARTS];
@@ -416,6 +451,14 @@ i64 gpt_read_layout(BlkDevice *dev, OliveDiskLayout *out) {
     return OLIVE_OK;
 }
 
+i64 gpt_read_layout(BlkDevice *dev, OliveDiskLayout *out) {
+    if (!dev || !out) return OLIVE_ERR_INVAL;
+    kmutex_lock(&dev->gpt_lock);
+    i64 rc = gpt_read_layout_locked(dev, out);
+    kmutex_unlock(&dev->gpt_lock);
+    return rc;
+}
+
 static bool write_both_gpts(BlkDevice *dev, u32 lsz, u8 hdr[512], u8 *entries, u32 num_entries, u32 entry_size) {
     u64 entries_bytes = (u64)num_entries * (u64)entry_size;
     u64 entry_lbas = (entries_bytes + (u64)lsz - 1ULL) / (u64)lsz;
@@ -459,37 +502,21 @@ static void make_unique_guid(u8 g[16], u64 seed) {
     g[8] = (u8)((g[8] & 0x3FU) | 0x80U);
 }
 
-i64 gpt_create_partition(BlkDevice *dev, const OlivePartCreateReq *req) {
-    if (!dev || !req) return OLIVE_ERR_INVAL;
-    if (dev->read_only || !dev->write_fn) return OLIVE_ERR_ACCESS;
-
+static i64 gpt_create_partition_locked(BlkDevice *dev, const OlivePartCreateReq *req) {
     u32 lsz = 0;
     u8 hdr[512];
-    if (!detect_gpt_lba_size(dev, &lsz, hdr) || !validate_header_crc(hdr)) {
+    u8 *entries = NULL;
+    u32 num_entries = 0, entry_size = 0;
+    if (!load_and_verify_gpt(dev, &lsz, hdr, &entries, &num_entries, &entry_size)) {
         return OLIVE_ERR_INVAL;
     }
 
     u64 first_u = le64(hdr + 40);
     u64 last_u = le64(hdr + 48);
-    u64 p_entries_lba = le64(hdr + 72);
-    u32 num_entries = le32(hdr + 80);
-    u32 entry_size = le32(hdr + 84);
-    if (num_entries == 0 || num_entries > 128 || entry_size < 128 || entry_size > 512) {
-        return OLIVE_ERR_INVAL;
-    }
-
     u64 align = (1024ULL * 1024ULL) / (u64)lsz;
     if (align == 0) align = 1;
     u64 min_lbas = (40ULL * 1024ULL * 1024ULL) / (u64)lsz;
     u64 start = ((req->start_lba + align - 1ULL) / align) * align;
-
-    usize ent_bytes = (usize)num_entries * (usize)entry_size;
-    u8 *entries = (u8 *)kzalloc(ent_bytes);
-    if (!entries) return OLIVE_ERR_NOMEM;
-    if (!blk_read_bytes(dev, p_entries_lba * (u64)lsz, entries, ent_bytes)) {
-        kfree(entries);
-        return OLIVE_ERR_FAULT;
-    }
 
     u64 end = 0;
     if (req->size_mb == 0) {
@@ -570,27 +597,26 @@ i64 gpt_create_partition(BlkDevice *dev, const OlivePartCreateReq *req) {
     return (i64)(free_slot + 1);
 }
 
-i64 gpt_delete_partition(BlkDevice *dev, u32 part_idx) {
-    if (!dev || part_idx == 0) return OLIVE_ERR_INVAL;
+i64 gpt_create_partition(BlkDevice *dev, const OlivePartCreateReq *req) {
+    if (!dev || !req) return OLIVE_ERR_INVAL;
     if (dev->read_only || !dev->write_fn) return OLIVE_ERR_ACCESS;
+    kmutex_lock(&dev->gpt_lock);
+    i64 rc = gpt_create_partition_locked(dev, req);
+    kmutex_unlock(&dev->gpt_lock);
+    return rc;
+}
 
+static i64 gpt_delete_partition_locked(BlkDevice *dev, u32 part_idx) {
     u32 lsz = 0;
     u8 hdr[512];
-    if (!detect_gpt_lba_size(dev, &lsz, hdr) || !validate_header_crc(hdr)) return OLIVE_ERR_INVAL;
-
-    u64 p_entries_lba = le64(hdr + 72);
-    u32 num_entries = le32(hdr + 80);
-    u32 entry_size = le32(hdr + 84);
-    if (part_idx > num_entries || num_entries > 128 || entry_size < 128 || entry_size > 512) {
+    u8 *entries = NULL;
+    u32 num_entries = 0, entry_size = 0;
+    if (!load_and_verify_gpt(dev, &lsz, hdr, &entries, &num_entries, &entry_size)) {
         return OLIVE_ERR_INVAL;
     }
-
-    usize ent_bytes = (usize)num_entries * (usize)entry_size;
-    u8 *entries = (u8 *)kzalloc(ent_bytes);
-    if (!entries) return OLIVE_ERR_NOMEM;
-    if (!blk_read_bytes(dev, p_entries_lba * (u64)lsz, entries, ent_bytes)) {
+    if (part_idx > num_entries) {
         kfree(entries);
-        return OLIVE_ERR_FAULT;
+        return OLIVE_ERR_INVAL;
     }
 
     u8 *e = entries + (usize)(part_idx - 1U) * (usize)entry_size;
@@ -612,14 +638,31 @@ i64 gpt_delete_partition(BlkDevice *dev, u32 part_idx) {
     return ok ? OLIVE_OK : OLIVE_ERR_FAULT;
 }
 
+i64 gpt_delete_partition(BlkDevice *dev, u32 part_idx) {
+    if (!dev || part_idx == 0) return OLIVE_ERR_INVAL;
+    if (dev->read_only || !dev->write_fn) return OLIVE_ERR_ACCESS;
+    kmutex_lock(&dev->gpt_lock);
+    i64 rc = gpt_delete_partition_locked(dev, part_idx);
+    kmutex_unlock(&dev->gpt_lock);
+    return rc;
+}
+
 i64 gpt_format_partition(BlkDevice *dev, const OlivePartFormatReq *req) {
     if (!dev || !req || req->part_idx == 0) return OLIVE_ERR_INVAL;
     if (dev->read_only || !dev->write_fn) return OLIVE_ERR_ACCESS;
 
+    kmutex_lock(&dev->gpt_lock);
     OliveDiskLayout *lay = (OliveDiskLayout *)kzalloc(sizeof(OliveDiskLayout));
-    if (!lay) return OLIVE_ERR_NOMEM;
-    i64 rc = gpt_read_layout(dev, lay);
-    if (rc != OLIVE_OK || !lay->gpt_valid) { kfree(lay); return OLIVE_ERR_INVAL; }
+    if (!lay) {
+        kmutex_unlock(&dev->gpt_lock);
+        return OLIVE_ERR_NOMEM;
+    }
+    i64 rc = gpt_read_layout_locked(dev, lay);
+    if (rc != OLIVE_OK || !lay->gpt_valid) {
+        kfree(lay);
+        kmutex_unlock(&dev->gpt_lock);
+        return OLIVE_ERR_INVAL;
+    }
 
     i64 ret = OLIVE_ERR_NOTFOUND;
     for (u32 i = 0; i < lay->part_count; i++) {
@@ -636,12 +679,11 @@ i64 gpt_format_partition(BlkDevice *dev, const OlivePartFormatReq *req) {
         break;
     }
     kfree(lay);
+    kmutex_unlock(&dev->gpt_lock);
     return ret;
 }
 
-i64 gpt_init_blank_disk(BlkDevice *dev, const OliveInitGptReq *req) {
-    if (!dev || !req) return OLIVE_ERR_INVAL;
-    if (dev->read_only || !dev->write_fn) return OLIVE_ERR_ACCESS;
+static i64 gpt_init_blank_disk_locked(BlkDevice *dev, const OliveInitGptReq *req) {
     if (!disk_is_blank(dev)) return OLIVE_ERR_ACCESS; /* HARD PROTECTION: never wipe existing disk */
 
     u64 total_bytes = dev->sector_count * (u64)dev->sector_size;
@@ -727,6 +769,15 @@ i64 gpt_init_blank_disk(BlkDevice *dev, const OliveInitGptReq *req) {
     return fat32_format_range(dev, data_start * (u64)lsz,
                               (data_end - data_start + 1ULL) * (u64)lsz,
                               req->data_label[0] ? req->data_label : "OLIVE-DATA", true);
+}
+
+i64 gpt_init_blank_disk(BlkDevice *dev, const OliveInitGptReq *req) {
+    if (!dev || !req) return OLIVE_ERR_INVAL;
+    if (dev->read_only || !dev->write_fn) return OLIVE_ERR_ACCESS;
+    kmutex_lock(&dev->gpt_lock);
+    i64 rc = gpt_init_blank_disk_locked(dev, req);
+    kmutex_unlock(&dev->gpt_lock);
+    return rc;
 }
 
 /* ==================== Deterministic Self-Test (Sparse Virtual Disk) ==================== */
@@ -874,6 +925,19 @@ bool gpt_selftest(void) {
     if (gpt_delete_partition(&dev, 2) != OLIVE_OK) goto out;
     if (gpt_read_layout(&dev, lay) != OLIVE_OK) goto out;
     if (!lay->gpt_valid || lay->part_count != 1 || lay->parts[0].kind != OLIVE_PART_LINUX_FS) goto out;
+
+    /* Flip 1 bit in GPT entry array without updating CRC -> MUST fail closed */
+    u8 ent_sec[512];
+    sp_read(&sd, 2ULL, 1, ent_sec);
+    ent_sec[10] ^= 0x01U;
+    sp_write(&sd, 2ULL, 1, ent_sec);
+    if (gpt_read_layout(&dev, lay) != OLIVE_OK || lay->gpt_valid != 0 || lay->part_count != 0) goto out;
+    if (gpt_create_partition(&dev, &good) != OLIVE_ERR_INVAL) goto out;
+    if (gpt_delete_partition(&dev, 1) != OLIVE_ERR_INVAL) goto out;
+    if (gpt_format_partition(&dev, &freq) != OLIVE_ERR_INVAL) goto out;
+    ent_sec[10] ^= 0x01U;
+    sp_write(&sd, 2ULL, 1, ent_sec);
+    if (gpt_read_layout(&dev, lay) != OLIVE_OK || !lay->gpt_valid || lay->part_count != 1) goto out;
     ok = true;
 
 out:
