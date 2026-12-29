@@ -155,6 +155,12 @@ typedef enum {
 #define OLIVE_MOD_NETD       3
 #define OLIVE_MOD_WALLPAPERS 4
 #define OLIVE_MOD_APPS       5
+#define OLIVE_MOD_KERNEL     6
+#define OLIVE_MOD_INIT       7
+#define OLIVE_MOD_RTW_FW     8
+#define OLIVE_MOD_BOOTX64    9
+#define OLIVE_MOD_BUILDID    10
+#define OLIVE_MOD_COUNT      11
 
 /* VMO map protection flags */
 #define VMO_PROT_READ   (1ULL << 0)

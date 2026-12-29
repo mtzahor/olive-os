@@ -111,6 +111,17 @@ bool rpc_net_dhcp(OliveNetStatus *out, char *err, usize err_cap);
 bool rpc_net_fetch_vmo(const char *url, u32 vmo_cap, OliveHttpResp *resp_va);
 i64  rpc_wifi_ctl(OliveWifiCtl *ctl);
 i64  rpc_audio_ctl(u32 op, u64 arg1, u64 arg2);
+i64  rpc_stor_write(u32 vol_id, const char *path, u32 offset, const void *data, u32 len, u32 flags);
+i64  rpc_stor_mkdir(u32 vol_id, const char *path);
+i64  rpc_stor_unlink(u32 vol_id, const char *path);
+i64  rpc_stor_rename(u32 vol_id, const char *old_path, const char *new_path);
+i64  rpc_stor_sync(u32 vol_id, u32 dev_id);
+i64  rpc_stor_part_create(const OlivePartCreateReq *req);
+i64  rpc_stor_part_delete(u32 dev_id, u32 part_idx);
+i64  rpc_stor_part_format(const OlivePartFormatReq *req);
+i64  rpc_stor_init_gpt(const OliveInitGptReq *req);
+i64  rpc_stor_rescan(u32 dev_id);
+i64  rpc_stor_install_mod(u32 vol_id, u32 mod_idx, const char *dst_path, u32 *out_bytes, char *err, usize err_cap);
 
 /* App callback accessors */
 const AppCallbacks *app_terminal_cb(void);
@@ -130,3 +141,4 @@ const AppCallbacks *app_snake_cb(void);
 const AppCallbacks *app_crashlab_cb(void);
 const AppCallbacks *app_bench3d_cb(void);
 const AppCallbacks *app_wifi_cb(void);
+const AppCallbacks *app_installer_cb(void);

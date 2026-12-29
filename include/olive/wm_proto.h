@@ -26,7 +26,8 @@ typedef enum {
     APP_CRASHLAB   = 14,
     APP_BENCH3D    = 15,
     APP_WIFI       = 16,
-    APP_COUNT      = 17,
+    APP_INSTALLER  = 17,
+    APP_COUNT      = 18,
 } AppId;
 
 /* Special startup arguments used by init.c / terminal crash-isolation self-tests */
@@ -128,6 +129,7 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define ACT_SET_BRIGHTNESS  10U
 #define ACT_SAVELOG         11U
 #define ACT_BOOTLOG_TEST    12U
+#define ACT_STOR_TEST       13U
 
 /* RPC ops for APP_MSG_RPC_REQ (brokered by desktop compositor to ramfs/netd) */
 #define RPC_FS_LIST    1U
@@ -144,6 +146,32 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define RPC_FS_MKDIR   12U
 #define RPC_FS_CHMOD   13U
 #define RPC_AUDIO_CTL  14U  /* AppAudioCtlReq stored in shm->rpc_buf */
+#define RPC_STOR_WRITE 15U  /* AppStorWriteHdr + payload stored in shm->rpc_buf */
+#define RPC_STOR_MKDIR 16U  /* OliveStorPathReq stored in shm->rpc_buf */
+#define RPC_STOR_UNLINK 17U /* OliveStorPathReq stored in shm->rpc_buf */
+#define RPC_STOR_RENAME 18U /* OliveStorRenameReq stored in shm->rpc_buf */
+#define RPC_STOR_SYNC  19U  /* OliveStorSyncReq stored in shm->rpc_buf */
+/* Installer-exclusive RPC ops (rejected with OLIVE_ERR_ACCESS for other apps) */
+#define RPC_STOR_PART_CREATE 20U
+#define RPC_STOR_PART_DELETE 21U
+#define RPC_STOR_PART_FORMAT 22U
+#define RPC_STOR_INIT_GPT    23U
+#define RPC_STOR_RESCAN      24U
+#define RPC_STOR_INSTALL_MOD 25U
+
+typedef struct {
+    u32 vol_id;
+    u32 offset;
+    u32 len;
+    u32 flags;
+    char path[128];
+} AppStorWriteHdr;
+
+typedef struct {
+    u32 vol_id;
+    u32 mod_idx;
+    char dst_path[128];
+} AppStorInstallModReq;
 
 typedef struct {
     u32 op;

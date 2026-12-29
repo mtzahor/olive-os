@@ -647,9 +647,10 @@ static bool xhci_bulk_xfer_locked(MscDev *m, bool is_in, u64 buf_phys, u32 len, 
     return false;
 }
 
-static bool msc_scsi_read_locked(MscDev *m, const u8 *cdb, u8 cdb_len,
-                                 u8 *data_out, u32 data_in_len, u8 *out_status, u32 timeout_ms) {
-    if (data_in_len > PAGE_SIZE || cdb_len == 0 || cdb_len > 16) return false;
+static bool msc_scsi_cmd_locked(MscDev *m, const u8 *cdb, u8 cdb_len,
+                                u8 *data_buf, u32 data_len, bool is_write,
+                                u8 *out_status, u32 timeout_ms) {
+    if (data_len > PAGE_SIZE || cdb_len == 0 || cdb_len > 16) return false;
     u32 tag = ++m->tag;
 
     u8 *cbw = m->dma_buf;
@@ -657,23 +658,31 @@ static bool msc_scsi_read_locked(MscDev *m, const u8 *cdb, u8 cdb_len,
     cbw[0] = 'U'; cbw[1] = 'S'; cbw[2] = 'B'; cbw[3] = 'C';
     cbw[4] = (u8)tag; cbw[5] = (u8)(tag >> 8);
     cbw[6] = (u8)(tag >> 16); cbw[7] = (u8)(tag >> 24);
-    cbw[8] = (u8)data_in_len; cbw[9] = (u8)(data_in_len >> 8);
-    cbw[10] = (u8)(data_in_len >> 16); cbw[11] = (u8)(data_in_len >> 24);
-    cbw[12] = data_in_len > 0 ? 0x80U : 0x00U;
+    cbw[8] = (u8)data_len; cbw[9] = (u8)(data_len >> 8);
+    cbw[10] = (u8)(data_len >> 16); cbw[11] = (u8)(data_len >> 24);
+    cbw[12] = (data_len > 0 && !is_write) ? 0x80U : 0x00U;
     cbw[13] = 0;
     cbw[14] = cdb_len;
     memcpy(cbw + 15, cdb, cdb_len);
 
     if (!xhci_bulk_xfer_locked(m, false, m->dma_phys, 31U, timeout_ms)) return false;
 
-    if (data_in_len > 0) {
-        memset(m->dma_buf, 0, data_in_len);
-        if (!xhci_bulk_xfer_locked(m, true, m->dma_phys, data_in_len, timeout_ms)) {
-            /* Drain CSW on STALL */
-            xhci_bulk_xfer_locked(m, true, m->dma_phys, 13U, 500U);
-            return false;
+    if (data_len > 0) {
+        if (is_write) {
+            if (data_buf) memcpy(m->dma_buf, data_buf, data_len);
+            if (!xhci_bulk_xfer_locked(m, false, m->dma_phys, data_len, timeout_ms)) {
+                xhci_bulk_xfer_locked(m, true, m->dma_phys, 13U, 500U);
+                return false;
+            }
+        } else {
+            memset(m->dma_buf, 0, data_len);
+            if (!xhci_bulk_xfer_locked(m, true, m->dma_phys, data_len, timeout_ms)) {
+                /* Drain CSW on STALL */
+                xhci_bulk_xfer_locked(m, true, m->dma_phys, 13U, 500U);
+                return false;
+            }
+            if (data_buf) memcpy(data_buf, m->dma_buf, data_len);
         }
-        if (data_out) memcpy(data_out, m->dma_buf, data_in_len);
     }
 
     memset(m->dma_buf, 0, 13);
@@ -686,6 +695,52 @@ static bool msc_scsi_read_locked(MscDev *m, const u8 *cdb, u8 cdb_len,
     u8 st = m->dma_buf[12];
     if (out_status) *out_status = st;
     return sig == 0x53425355U && rtag == tag && st == 0;
+}
+
+static bool msc_scsi_read_locked(MscDev *m, const u8 *cdb, u8 cdb_len,
+                                 u8 *data_out, u32 data_in_len, u8 *out_status, u32 timeout_ms) {
+    return msc_scsi_cmd_locked(m, cdb, cdb_len, data_out, data_in_len, false, out_status, timeout_ms);
+}
+
+static bool msc_blk_write(void *ctx, u64 lba, u32 count, const void *buf) {
+    MscDev *m = (MscDev *)ctx;
+    XhciCtrl *c = m->ctrl;
+    if (!m->active || !c || lba > 0xFFFFFFFFULL) return false;
+    u32 max_per_cmd = PAGE_SIZE / m->sector_size;
+    if (max_per_cmd == 0) return false;
+
+    const u8 *src = (const u8 *)buf;
+    u32 done = 0;
+    while (done < count) {
+        u32 n = count - done;
+        if (n > max_per_cmd) n = max_per_cmd;
+        u32 cur_lba = (u32)(lba + done);
+        u32 bytes = n * m->sector_size;
+        u8 cdb[10] = {
+            0x2AU, 0,
+            (u8)(cur_lba >> 24), (u8)(cur_lba >> 16), (u8)(cur_lba >> 8), (u8)cur_lba,
+            0, (u8)(n >> 8), (u8)n, 0
+        };
+        xhci_io_acquire(c);
+        bool ok = msc_scsi_cmd_locked(m, cdb, 10,
+                                      (u8 *)(src + (usize)done * m->sector_size),
+                                      bytes, true, NULL, 4000U);
+        xhci_io_release(c);
+        if (!ok) return false;
+        done += n;
+    }
+    return true;
+}
+
+static bool msc_blk_flush(void *ctx) {
+    MscDev *m = (MscDev *)ctx;
+    XhciCtrl *c = m->ctrl;
+    if (!m->active || !c) return false;
+    u8 cdb[10] = { 0x35U, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    xhci_io_acquire(c);
+    bool ok = msc_scsi_cmd_locked(m, cdb, 10, NULL, 0, false, NULL, 4000U);
+    xhci_io_release(c);
+    return ok;
 }
 
 static bool msc_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
@@ -880,9 +935,19 @@ static bool enumerate_msc(XhciCtrl *c, u8 slot_id, u8 speed,
             c->index, vid, pid, dname, m->model[0] ? m->model : "USB Drive",
             (m->sector_count * (u64)m->sector_size) / (1024ULL * 1024ULL), slot_id);
 
-    blk_register_device(OLIVE_BLK_TYPE_USB, dname,
-                        m->model[0] ? m->model : "USB Mass Storage",
-                        m->sector_size, m->sector_count, m, msc_blk_read);
+    /* MODE SENSE(6) write-protect check */
+    bool read_only = false;
+    u8 ms6[6] = { 0x1AU, 0, 0x3FU, 0, 12, 0 };
+    u8 ms_buf[12];
+    memset(ms_buf, 0, sizeof(ms_buf));
+    if (msc_scsi_read_locked(m, ms6, 6, ms_buf, 12, NULL, 1000U) && (ms_buf[2] & 0x80U)) {
+        read_only = true;
+    }
+
+    blk_register_device_rw(OLIVE_BLK_TYPE_USB, dname,
+                           m->model[0] ? m->model : "USB Mass Storage",
+                           m->sector_size, m->sector_count, m,
+                           msc_blk_read, msc_blk_write, msc_blk_flush, read_only);
     return true;
 }
 

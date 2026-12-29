@@ -8,7 +8,12 @@ import os
 import select
 import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_installer
 
 
 def main() -> int:
@@ -20,6 +25,10 @@ def main() -> int:
 
     os.makedirs(args.out, exist_ok=True)
     out_abs = os.path.abspath(args.out)
+
+    td = tempfile.TemporaryDirectory(prefix="olive_shots_")
+    linux_disk = Path(td.name) / "linux_laptop.img"
+    test_installer.create_simulated_linux_disk(linux_disk)
 
     cmd = [
         "qemu-system-x86_64",
@@ -34,8 +43,10 @@ def main() -> int:
         "-device", "ich9-intel-hda,id=hda0",
         "-device", "hda-duplex,bus=hda0.0,audiodev=snd0",
         "-drive", f"id=ufs0,if=none,format=raw,readonly=on,file.locking=off,file={args.image}",
+        "-drive", f"id=ufs1,if=none,format=raw,readonly=off,file.locking=off,file={linux_disk}",
         "-device", "ufs,id=ufsc0",
         "-device", "ufs-lu,bus=ufsc0,drive=ufs0,lun=0",
+        "-device", "ufs-lu,bus=ufsc0,drive=ufs1,lun=1",
         "-drive", f"id=nvme0,if=none,format=raw,readonly=on,file.locking=off,file={args.image}",
         "-device", "nvme,drive=nvme0,serial=OLIVENVME01",
         "-drive", f"id=usb0,if=none,format=raw,readonly=on,file.locking=off,file={args.image}",
@@ -218,9 +229,18 @@ def main() -> int:
         shot("14_wifi_aurora_theme.png")
         sendkey("alt-t", wait=2.0)
         shot("15_wifi_dusk_theme.png")
+
+        # 16. Safe Dual-Boot Installer (Alt+I) — Welcome & Partitions views
+        sendkey("alt-t", wait=1.8)
+        sendkey("alt-t", wait=1.8)
+        sendkey("alt-i", wait=1.5)
+        shot("16_installer_welcome.png")
+        sendkey("ret", wait=1.3)
+        shot("17_installer_partitions.png")
     finally:
         p.kill()
         p.wait()
+        td.cleanup()
 
     return 0
 

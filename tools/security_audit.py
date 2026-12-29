@@ -141,22 +141,37 @@ def check_ring0_no_fpu_sse(findings: list[dict]) -> bool:
     return True
 
 
-def check_storage_readonly(findings: list[dict]) -> None:
-    sdir = ROOT / "kernel/storage"
-    bad_re = re.compile(r"\b(NVME_CMD_WRITE|UPIU_CMD_WRITE|SCSI_WRITE_10|SCSI_WRITE_16)\b|0x2A\b|0x8A\b")
-    for p in sorted(sdir.glob("*.[ch]")):
-        for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-            stripped = line.strip()
-            if stripped.startswith("/*") or stripped.startswith("*") or stripped.startswith("//"):
-                continue
-            if bad_re.search(line):
-                findings.append({
-                    "ruleId": "OLIVE-SEC-STOR-WRITE",
-                    "level": "error",
-                    "message": f"Potential storage write opcode in read-only storage stack: {stripped}",
-                    "file": str(p.relative_to(ROOT)),
-                    "line": lineno,
-                })
+def check_storage_safety_guards(findings: list[dict]) -> None:
+    """Verify kernel storage mutations require RIGHT_WRITE and enforce Linux/ESP guards."""
+    blk_p = ROOT / "kernel/storage/blk.c"
+    gpt_p = ROOT / "kernel/storage/gpt.c"
+    sys_p = ROOT / "kernel/sys/syscalls.c"
+    if not blk_p.is_file() or "blk_esp_path_allowed" not in blk_p.read_text(encoding="utf-8"):
+        findings.append({
+            "ruleId": "OLIVE-SEC-ESP-GUARD",
+            "level": "error",
+            "message": "Missing blk_esp_path_allowed ESP write guard in kernel/storage/blk.c",
+            "file": "kernel/storage/blk.c",
+            "line": 1,
+        })
+    if not gpt_p.is_file() or gpt_p.read_text(encoding="utf-8").count("kind != OLIVE_PART_OLIVE_DATA") < 2:
+        findings.append({
+            "ruleId": "OLIVE-SEC-GPT-GUARD",
+            "level": "error",
+            "message": "Missing OLIVE_PART_OLIVE_DATA hard protection in kernel/storage/gpt.c",
+            "file": "kernel/storage/gpt.c",
+            "line": 1,
+        })
+    if sys_p.is_file():
+        st = sys_p.read_text(encoding="utf-8")
+        if "is_mut ? RIGHT_WRITE : RIGHT_READ" not in st:
+            findings.append({
+                "ruleId": "OLIVE-SEC-STOR-RIGHTS",
+                "level": "error",
+                "message": "SYS_STORAGE_CTL must enforce RIGHT_WRITE for mutating ops",
+                "file": "kernel/sys/syscalls.c",
+                "line": 1,
+            })
 
 
 def check_unsafe_c_apis(findings: list[dict]) -> None:
@@ -297,7 +312,7 @@ def main() -> int:
     findings: list[dict] = []
     elfs_checked = check_elf_wx_nx(findings)
     fpu_checked = check_ring0_no_fpu_sse(findings)
-    check_storage_readonly(findings)
+    check_storage_safety_guards(findings)
     check_unsafe_c_apis(findings)
     check_firmware_not_tracked(findings)
     check_rolling_release_policy(findings)

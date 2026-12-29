@@ -302,6 +302,118 @@ i64 rpc_audio_ctl(u32 op, u64 arg1, u64 arg2) {
     return rep.status;
 }
 
+i64 rpc_stor_write(u32 vol_id, const char *path, u32 offset, const void *data, u32 len, u32 flags) {
+    if (!path) return OLIVE_ERR_INVAL;
+    const u32 max_chunk = 8192U;
+    const u8 *p = (const u8 *)data;
+    u32 done = 0;
+    do {
+        u32 chunk = (len > done) ? (len - done) : 0U;
+        if (chunk > max_chunk) chunk = max_chunk;
+        AppStorWriteHdr wh;
+        a_memset(&wh, 0, sizeof(wh));
+        wh.vol_id = vol_id;
+        wh.offset = offset + done;
+        wh.len = chunk;
+        wh.flags = (done == 0) ? flags : 0U;
+        a_strcpy(wh.path, path, sizeof(wh.path));
+        a_memcpy(g_shm->rpc_buf, &wh, sizeof(wh));
+        if (chunk > 0 && p) a_memcpy(g_shm->rpc_buf + sizeof(wh), p + done, chunk);
+        g_shm->rpc_len = (u32)(sizeof(wh) + chunk);
+        WmRpcRepPayload rep;
+        if (!rpc_call(RPC_STOR_WRITE, NULL, (u32)(sizeof(wh) + chunk), 0, &rep)) return OLIVE_ERR_CLOSED;
+        if (rep.status < 0) return rep.status;
+        done += chunk;
+    } while (done < len);
+    return (i64)done;
+}
+
+i64 rpc_stor_mkdir(u32 vol_id, const char *path) {
+    OliveStorPathReq req; a_memset(&req, 0, sizeof(req));
+    req.vol_id = vol_id; a_strcpy(req.path, path, sizeof(req.path));
+    a_memcpy(g_shm->rpc_buf, &req, sizeof(req)); g_shm->rpc_len = sizeof(req);
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_STOR_MKDIR, NULL, sizeof(req), 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+i64 rpc_stor_unlink(u32 vol_id, const char *path) {
+    OliveStorPathReq req; a_memset(&req, 0, sizeof(req));
+    req.vol_id = vol_id; a_strcpy(req.path, path, sizeof(req.path));
+    a_memcpy(g_shm->rpc_buf, &req, sizeof(req)); g_shm->rpc_len = sizeof(req);
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_STOR_UNLINK, NULL, sizeof(req), 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+i64 rpc_stor_rename(u32 vol_id, const char *old_path, const char *new_path) {
+    OliveStorRenameReq req; a_memset(&req, 0, sizeof(req));
+    req.vol_id = vol_id;
+    a_strcpy(req.old_path, old_path, sizeof(req.old_path));
+    a_strcpy(req.new_path, new_path, sizeof(req.new_path));
+    a_memcpy(g_shm->rpc_buf, &req, sizeof(req)); g_shm->rpc_len = sizeof(req);
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_STOR_RENAME, NULL, sizeof(req), 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+i64 rpc_stor_sync(u32 vol_id, u32 dev_id) {
+    OliveStorSyncReq req = { .vol_id = vol_id, .dev_id = dev_id };
+    a_memcpy(g_shm->rpc_buf, &req, sizeof(req)); g_shm->rpc_len = sizeof(req);
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_STOR_SYNC, NULL, sizeof(req), 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+i64 rpc_stor_part_create(const OlivePartCreateReq *req) {
+    a_memcpy(g_shm->rpc_buf, req, sizeof(*req)); g_shm->rpc_len = sizeof(*req);
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_STOR_PART_CREATE, NULL, sizeof(*req), 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+i64 rpc_stor_part_delete(u32 dev_id, u32 part_idx) {
+    OlivePartTargetReq req = { .dev_id = dev_id, .part_idx = part_idx };
+    a_memcpy(g_shm->rpc_buf, &req, sizeof(req)); g_shm->rpc_len = sizeof(req);
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_STOR_PART_DELETE, NULL, sizeof(req), 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+i64 rpc_stor_part_format(const OlivePartFormatReq *req) {
+    a_memcpy(g_shm->rpc_buf, req, sizeof(*req)); g_shm->rpc_len = sizeof(*req);
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_STOR_PART_FORMAT, NULL, sizeof(*req), 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+i64 rpc_stor_init_gpt(const OliveInitGptReq *req) {
+    a_memcpy(g_shm->rpc_buf, req, sizeof(*req)); g_shm->rpc_len = sizeof(*req);
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_STOR_INIT_GPT, NULL, sizeof(*req), 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+i64 rpc_stor_rescan(u32 dev_id) {
+    OlivePartTargetReq req = { .dev_id = dev_id, .part_idx = 0 };
+    a_memcpy(g_shm->rpc_buf, &req, sizeof(req)); g_shm->rpc_len = sizeof(req);
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_STOR_RESCAN, NULL, sizeof(req), 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+i64 rpc_stor_install_mod(u32 vol_id, u32 mod_idx, const char *dst_path, u32 *out_bytes, char *err, usize err_cap) {
+    AppStorInstallModReq req; a_memset(&req, 0, sizeof(req));
+    req.vol_id = vol_id; req.mod_idx = mod_idx;
+    a_strcpy(req.dst_path, dst_path, sizeof(req.dst_path));
+    a_memcpy(g_shm->rpc_buf, &req, sizeof(req)); g_shm->rpc_len = sizeof(req);
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_STOR_INSTALL_MOD, NULL, sizeof(req), 0, &rep)) return OLIVE_ERR_CLOSED;
+    if (out_bytes) *out_bytes = rep.v0;
+    if (rep.status != OLIVE_OK && err && err_cap) a_strcpy(err, rep.err[0] ? rep.err : "install failed", err_cap);
+    return rep.status;
+}
+
 static void dispatch_wm_msg(const OliveMsg *m) {
     switch (m->tag) {
     case WM_EV_INIT:
@@ -396,6 +508,7 @@ static const AppCallbacks *lookup_cb(u64 app_id) {
         case APP_CRASHLAB:   return app_crashlab_cb();
     case APP_BENCH3D:    return app_bench3d_cb();
     case APP_WIFI:       return app_wifi_cb();
+    case APP_INSTALLER:  return app_installer_cb();
     default:             return NULL;
     }
 }

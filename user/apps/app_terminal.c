@@ -777,7 +777,7 @@ static void cmd_sectest(void) {
     if (g_shm->has_sysinfo) {
         sec_expect(sys_audio_ctl(APP_CAP_SYSINFO, 999, 0, 0) < 0,
                    "audio_ctl rejects unknown op", &fails);
-        sec_expect(sys_storage_ctl(APP_CAP_SYSINFO, 999, 0) == OLIVE_ERR_INVAL,
+        sec_expect(sys_storage_ctl(APP_CAP_SYSINFO, 999, 0) < 0,
                    "storage_ctl rejects unknown op", &fails);
         sec_expect(sys_acpi_info(APP_CAP_SYSINFO, (OliveAcpiInfo *)0xFFFFFFFF80000000ULL) == OLIVE_ERR_FAULT,
                    "acpi_info rejects kernel pointer", &fails);
@@ -859,6 +859,23 @@ static void cmd_sectest(void) {
                        "RO sysinfo rejects audio_ctl set_mute", &fails);
             sec_expect(sys_watchdog_pet((u32)ro_sys, 0) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects watchdog_pet", &fails);
+            {
+                OliveStorWriteReq sw; a_memset(&sw, 0, sizeof(sw));
+                OlivePartCreateReq pc; a_memset(&pc, 0, sizeof(pc));
+                OlivePartTargetReq pt; a_memset(&pt, 0, sizeof(pt));
+                OlivePartFormatReq pf; a_memset(&pf, 0, sizeof(pf));
+                OliveInitGptReq ig; a_memset(&ig, 0, sizeof(ig));
+                sec_expect(sys_storage_ctl((u32)ro_sys, OLIVE_STOR_OP_WRITE, (u64)&sw) == OLIVE_ERR_ACCESS,
+                           "RO sysinfo rejects storage WRITE", &fails);
+                sec_expect(sys_storage_ctl((u32)ro_sys, OLIVE_STOR_OP_PART_CREATE, (u64)&pc) == OLIVE_ERR_ACCESS,
+                           "RO sysinfo rejects storage PART_CREATE", &fails);
+                sec_expect(sys_storage_ctl((u32)ro_sys, OLIVE_STOR_OP_PART_DELETE, (u64)&pt) == OLIVE_ERR_ACCESS,
+                           "RO sysinfo rejects storage PART_DELETE", &fails);
+                sec_expect(sys_storage_ctl((u32)ro_sys, OLIVE_STOR_OP_PART_FORMAT, (u64)&pf) == OLIVE_ERR_ACCESS,
+                           "RO sysinfo rejects storage PART_FORMAT", &fails);
+                sec_expect(sys_storage_ctl((u32)ro_sys, OLIVE_STOR_OP_INIT_GPT, (u64)&ig) == OLIVE_ERR_ACCESS,
+                           "RO sysinfo rejects storage INIT_GPT", &fails);
+            }
             sys_cap_close((u32)ro_sys);
         }
     }
@@ -1012,7 +1029,7 @@ static void cmd_faultstorm(void) {
 static int find_app_id(const char *s) {
     static const char *names[APP_COUNT] = {
         "terminal","monitor","files","notes","calc","browser","appearance",
-        "clock","paint","calendar","converter","2048","mines","snake","crashlab","bench3d","wifi"
+        "clock","paint","calendar","converter","2048","mines","snake","crashlab","bench3d","wifi","installer"
     };
     for (int i = 0; i < APP_COUNT; i++) if (u_strcmp(s, names[i]) == 0) return i;
     return -1;
@@ -1085,6 +1102,27 @@ static i64 term_sh_stor_read(void *ctx, u32 vol, const char *path, u64 off, void
     req.vol_id = vol; req.offset = off; req.max_len = (u32)max_l; req.buf_ptr = (u64)buf;
     a_strcpy(req.path, path, sizeof(req.path));
     return sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&req);
+}
+
+static i64 term_sh_stor_write(void *ctx, u32 vol, const char *path, u64 off, const void *buf, usize len, u32 flags) {
+    (void)ctx;
+    return rpc_stor_write(vol, path, (u32)off, buf, (u32)len, flags);
+}
+static i64 term_sh_stor_mkdir(void *ctx, u32 vol, const char *path) {
+    (void)ctx;
+    return rpc_stor_mkdir(vol, path);
+}
+static i64 term_sh_stor_unlink(void *ctx, u32 vol, const char *path) {
+    (void)ctx;
+    return rpc_stor_unlink(vol, path);
+}
+static i64 term_sh_stor_rename(void *ctx, u32 vol, const char *op, const char *np) {
+    (void)ctx;
+    return rpc_stor_rename(vol, op, np);
+}
+static i64 term_sh_stor_sync(void *ctx, u32 vol, u32 dev) {
+    (void)ctx;
+    return rpc_stor_sync(vol, dev);
 }
 
 static bool term_sh_sysinfo(void *ctx, OliveSysInfo *out) {
@@ -1339,6 +1377,49 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
         term_println_c(rc == OLIVE_OK ? "  playing Olive chime" : "  audio unavailable", rc == OLIVE_OK ? 1 : 4);
     }
     else if (u_strcmp(c, "lsblk") == 0) print_diag(OLIVE_DIAG_STORAGE, "Storage (UFS / NVMe / USB):");
+    else if (u_strcmp(c, "sync") == 0) {
+        i64 rc = rpc_stor_sync(0xFFFFFFFFU, 0xFFFFFFFFU);
+        term_println_c(rc == OLIVE_OK ? "  synced all storage volumes" : "  sync failed", rc == OLIVE_OK ? 1 : 4);
+    } else if (u_strcmp(c, "partls") == 0) {
+        u32 dev_id = 0;
+        if (argc >= 2 && argv[1][0] >= '0' && argv[1][0] <= '9') dev_id = (u32)(argv[1][0] - '0');
+        static OliveDiskLayout s_lay;
+        OliveStorLayoutReq lr = { .dev_id = dev_id, .pad = 0, .layout_ptr = (u64)&s_lay };
+        if (sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_DISK_LAYOUT, (u64)&lr) != OLIVE_OK) {
+            term_println_c("  partls: disk not found", 4);
+        } else {
+            char line[128]; usize p = 0;
+            a_append(line, &p, sizeof(line), "  Disk "); p += a_fmt_u64(line + p, sizeof(line) - p, s_lay.dev_id);
+            a_append(line, &p, sizeof(line), ": "); p += a_fmt_u64(line + p, sizeof(line) - p, s_lay.size_mb);
+            a_append(line, &p, sizeof(line), " MiB  sec="); p += a_fmt_u64(line + p, sizeof(line) - p, s_lay.sector_size);
+            a_append(line, &p, sizeof(line) - p, s_lay.read_only ? "  RO" : "  RW");
+            if (s_lay.has_linux) a_append(line, &p, sizeof(line) - p, "  [Linux Protected]");
+            term_println_c(line, 3);
+            if (s_lay.esp_bootloaders[0]) {
+                p = 0; line[0] = 0;
+                a_append(line, &p, sizeof(line), "  ESP bootloaders: ");
+                a_append(line, &p, sizeof(line), s_lay.esp_bootloaders);
+                term_println_c(line, 0);
+            }
+            for (u32 i = 0; i < s_lay.part_count; i++) {
+                const OlivePartEntry *pe = &s_lay.parts[i];
+                p = 0; line[0] = 0;
+                a_append(line, &p, sizeof(line), "    p"); p += a_fmt_u64(line + p, sizeof(line) - p, pe->part_idx);
+                a_append(line, &p, sizeof(line), "  "); p += a_fmt_u64(line + p, sizeof(line) - p, pe->size_mb);
+                a_append(line, &p, sizeof(line), " MiB  "); a_append(line, &p, sizeof(line), pe->fs_hint);
+                a_append(line, &p, sizeof(line), pe->is_protected ? "  [LOCKED]" : "  [OLIVE RW]");
+                if (pe->name[0]) { a_append(line, &p, sizeof(line), "  "); a_append(line, &p, sizeof(line), pe->name); }
+                term_println_c(line, pe->is_protected ? 0 : 1);
+            }
+            for (u32 i = 0; i < s_lay.gap_count; i++) {
+                p = 0; line[0] = 0;
+                a_append(line, &p, sizeof(line), "    FREE  ");
+                p += a_fmt_u64(line + p, sizeof(line) - p, s_lay.gaps[i].size_mb);
+                a_append(line, &p, sizeof(line), " MiB  unallocated");
+                term_println_c(line, 2);
+            }
+        }
+    }
     else if (u_strcmp(c, "lsusb") == 0 || u_strcmp(c, "usb") == 0) print_diag(OLIVE_DIAG_USB, "USB xHCI:");
     else if (u_strcmp(c, "input") == 0) print_diag(OLIVE_DIAG_INPUT, "Input & Touchpad:");
     else if (u_strcmp(c, "ps") == 0) print_diag(OLIVE_DIAG_PROCS, "Threads:");
@@ -1360,6 +1441,10 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
     } else if (u_strcmp(c, "testfreezedesktop") == 0) {
         term_println_c("Freezing desktop compositor only (watchdog test)...", 3);
         app_send_action(ACT_BOOTLOG_TEST, OLIVE_REBOOT_TEST_DESKTOP_FREEZE, NULL);
+    } else if (u_strcmp(c, "stortest") == 0) {
+        i32 dev_id = (argc >= 2 && argv[1][0] >= '0' && argv[1][0] <= '9') ? (argv[1][0] - '0') : 0;
+        term_println_c("Running brokered dual-boot storage verification...", 1);
+        app_send_action(ACT_STOR_TEST, dev_id, NULL);
     }
     else if (u_strcmp(c, "ipcbench") == 0) cmd_ipcbench();
     else if (u_strcmp(c, "fputest") == 0) cmd_fputest();
@@ -1521,6 +1606,11 @@ static void term_init(void) {
     ops.stor_info = term_sh_stor_info;
     ops.stor_list = term_sh_stor_list;
     ops.stor_read = term_sh_stor_read;
+    ops.stor_write = term_sh_stor_write;
+    ops.stor_mkdir = term_sh_stor_mkdir;
+    ops.stor_unlink = term_sh_stor_unlink;
+    ops.stor_rename = term_sh_stor_rename;
+    ops.stor_sync = term_sh_stor_sync;
     ops.get_sysinfo = term_sh_sysinfo;
     ops.get_diag = term_sh_diag;
     ops.get_time_ns = term_sh_time;

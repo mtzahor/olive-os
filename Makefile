@@ -117,6 +117,7 @@ KERNEL_C_SRCS := \
 	kernel/audio/intel_hda.c \
 	kernel/storage/blk.c \
 	kernel/storage/fat32.c \
+	kernel/storage/gpt.c \
 	kernel/storage/ufs.c \
 	kernel/storage/nvme.c \
 	kernel/input/kbd.c \
@@ -199,7 +200,8 @@ APPS_SRCS := \
 	user/apps/app_games.c \
 	user/apps/app_crashlab.c \
 	user/apps/app_bench3d.c \
-	user/apps/app_wifi.c
+	user/apps/app_wifi.c \
+	user/apps/app_installer.c
 
 APPS_OBJS := \
 	$(BUILD)/user/crt0.o \
@@ -253,7 +255,7 @@ QEMU_FLAGS := \
 	-drive format=raw,file=$(IMAGE_OUT) \
 	-no-reboot
 
-.PHONY: all clean clean-symbols run run-headless test bootlog-test shots info fetch-fw fuzz fault-test security-audit tls-test acpi-test commit-stamp
+.PHONY: all clean clean-symbols run run-headless test bootlog-test installer-test shots info fetch-fw fuzz fault-test security-audit tls-test acpi-test commit-stamp
 
 all: $(IMAGE_OUT)
 
@@ -388,6 +390,10 @@ test: $(IMAGE_OUT)
 bootlog-test: $(IMAGE_OUT)
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
 	python3 tools/test_bootlog.py --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
+
+installer-test: $(IMAGE_OUT)
+	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
+	python3 tools/test_installer.py --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
 
 shots: all
 	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi

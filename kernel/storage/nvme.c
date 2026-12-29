@@ -184,6 +184,59 @@ static bool nvme_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
     return true;
 }
 
+static bool nvme_blk_write(void *ctx, u64 lba, u32 count, const void *buf) {
+    NvmeNsCtx *ns = (NvmeNsCtx *)ctx;
+    NvmeCtrl *c = ns->ctrl;
+    if (count == 0 || lba >= ns->sector_count || (u64)count > ns->sector_count - lba) {
+        return false;
+    }
+    u32 max_per_cmd = PAGE_SIZE / ns->sector_size;
+    if (max_per_cmd == 0) return false;
+
+    const u8 *src = (const u8 *)buf;
+    u32 done = 0;
+    while (done < count) {
+        u32 n = count - done;
+        if (n > max_per_cmd) n = max_per_cmd;
+        u64 cur_lba = lba + done;
+
+        NvmeSqe cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.cdw0 = 0x01U; /* NVM Write */
+        cmd.nsid = ns->nsid;
+        cmd.prp1 = c->dma_phys;
+        cmd.prp2 = 0;
+        cmd.cdw10 = (u32)(cur_lba & 0xFFFFFFFFULL);
+        cmd.cdw11 = (u32)(cur_lba >> 32);
+        cmd.cdw12 = n - 1U;
+
+        u64 flags = spin_lock_irqsave(&c->lock);
+        memcpy(c->dma, src + (usize)done * ns->sector_size, (usize)n * ns->sector_size);
+        bool ok = nvme_submit_locked(c, 1, c->iosq, c->iocq,
+                                     &c->iosq_tail, &c->iocq_head, &c->iocq_phase,
+                                     &cmd, 4000U);
+        spin_unlock_irqrestore(&c->lock, flags);
+        if (!ok) return false;
+        done += n;
+    }
+    return true;
+}
+
+static bool nvme_blk_flush(void *ctx) {
+    NvmeNsCtx *ns = (NvmeNsCtx *)ctx;
+    NvmeCtrl *c = ns->ctrl;
+    NvmeSqe cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cdw0 = 0x00U; /* NVM Flush */
+    cmd.nsid = ns->nsid;
+    u64 flags = spin_lock_irqsave(&c->lock);
+    bool ok = nvme_submit_locked(c, 1, c->iosq, c->iocq,
+                                 &c->iosq_tail, &c->iocq_head, &c->iocq_phase,
+                                 &cmd, 4000U);
+    spin_unlock_irqrestore(&c->lock, flags);
+    return ok;
+}
+
 static void nvme_trim_model(char *dst, const u8 *src, usize n, usize cap) {
     usize p = 0;
     for (usize i = 0; i < n && p + 1 < cap; i++) {
@@ -329,8 +382,9 @@ static void nvme_init_one(const PciDevice *dev) {
         dname[6] = (char)('0' + nsid);
         dname[7] = 0;
 
-        blk_register_device(OLIVE_BLK_TYPE_NVME, dname, c->model[0] ? c->model : "NVMe SSD",
-                            sec_sz, nsze, ns, nvme_blk_read);
+        blk_register_device_rw(OLIVE_BLK_TYPE_NVME, dname, c->model[0] ? c->model : "NVMe SSD",
+                               sec_sz, nsze, ns,
+                               nvme_blk_read, nvme_blk_write, nvme_blk_flush, false);
     }
 }
 

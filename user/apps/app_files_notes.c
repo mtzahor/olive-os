@@ -150,7 +150,7 @@ static void files_draw(i32 w, i32 h) {
         a_append(lbl, &lp, sizeof(lbl), g_stor.vols[v].label);
         a_append(lbl, &lp, sizeof(lbl), " (");
         a_append(lbl, &lp, sizeof(lbl), g_stor.vols[v].dev_name);
-        a_append(lbl, &lp, sizeof(lbl), " RO)");
+        a_append(lbl, &lp, sizeof(lbl), g_stor.vols[v].read_only ? " RO)" : (g_stor.vols[v].is_esp ? " ESP)" : " RW)"));
         agfx_draw_text_trunc(&g_font_ui12, vr.x + 10, vr.y + 6, vr.w - 16, lbl,
                              act ? g_th->accent_text : g_th->text_primary);
         sy += 30;
@@ -219,9 +219,13 @@ static void files_draw(i32 w, i32 h) {
     if (u_strcmp(g_disk_path, "/") != 0) {
         aui_button((ARect){ 10, h - 42, (sw - 26) / 2, 30 }, "Up", false, false);
         aui_button((ARect){ 16 + (sw - 26) / 2, h - 42, (sw - 26) / 2, 30 }, "Refresh", false, false);
+    } else if (!g_stor.vols[g_src_vol].read_only && !g_stor.vols[g_src_vol].is_esp) {
+        aui_button((ARect){ 10, h - 42, (sw - 26) / 2, 30 }, "+ New", true, false);
+        aui_button((ARect){ 16 + (sw - 26) / 2, h - 42, (sw - 26) / 2, 30 }, "Refresh", false, false);
     } else {
         agfx_fill_rrect(10, h - 40, sw - 20, 26, 7, g_th->accent_soft);
-        agfx_draw_text_center(&g_font_ui12, (ARect){ 10, h - 40, sw - 20, 26 }, "Read-Only Volume", g_th->accent);
+        agfx_draw_text_center(&g_font_ui12, (ARect){ 10, h - 40, sw - 20, 26 },
+                              g_stor.vols[g_src_vol].is_esp ? "ESP (Protected)" : "Read-Only Volume", g_th->accent);
     }
 
     i32 px = sw + 18, pw = w - sw - 34;
@@ -230,9 +234,13 @@ static void files_draw(i32 w, i32 h) {
         return;
     }
     const OliveDirEntry *de = &g_dents[g_dsel];
-    agfx_draw_text_trunc(&g_font_ui17, px, 16, pw - 130, de->name, g_th->text_primary);
+    bool disk_rw = (!g_stor.vols[g_src_vol].read_only && !g_stor.vols[g_src_vol].is_esp);
+    agfx_draw_text_trunc(&g_font_ui17, px, 16, pw - 210, de->name, g_th->text_primary);
     if (!de->is_dir && !g_dprev_bin && g_dprev_len > 0) {
-        aui_button((ARect){ w - 124, 14, 108, 30 }, "Open in Notes", true, false);
+        aui_button((ARect){ w - (disk_rw ? 196 : 124), 14, 108, 30 }, "Open in Notes", true, false);
+    }
+    if (disk_rw) {
+        aui_button((ARect){ w - 80, 14, 62, 30 }, "Delete", false, false);
     }
     aui_card(px, 56, pw, h - 72);
     if (de->is_dir) {
@@ -330,8 +338,25 @@ static void files_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type,
     }
 
     /* Disk volume clicks */
+    bool disk_rw = (!g_stor.vols[g_src_vol].read_only && !g_stor.vols[g_src_vol].is_esp);
     if (u_strcmp(g_disk_path, "/") != 0) {
         if (apt_in(x, y, (ARect){ 10, g_h - 42, (sw - 26) / 2, 30 })) { disk_go_up(); return; }
+        if (apt_in(x, y, (ARect){ 16 + (sw - 26) / 2, g_h - 42, (sw - 26) / 2, 30 })) { disk_refresh(); return; }
+    } else if (disk_rw) {
+        if (apt_in(x, y, (ARect){ 10, g_h - 42, (sw - 26) / 2, 30 })) {
+            char fp[96]; usize pp = 0;
+            a_append(fp, &pp, sizeof(fp), "/NOTE");
+            pp += a_fmt_u64(fp + pp, sizeof(fp) - pp, (u64)g_new_idx++);
+            a_append(fp, &pp, sizeof(fp), ".TXT");
+            const char *body = "Saved persistently on FAT32!\n";
+            if (rpc_stor_write((u32)g_src_vol, fp, 0, body, (u32)u_strlen(body),
+                               OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) >= 0) {
+                (void)rpc_stor_sync((u32)g_src_vol, 0);
+                disk_refresh();
+                app_toast("Created file on FAT32");
+            }
+            return;
+        }
         if (apt_in(x, y, (ARect){ 16 + (sw - 26) / 2, g_h - 42, (sw - 26) / 2, 30 })) { disk_refresh(); return; }
     }
     for (i32 i = 0; i < g_dcount && sy + 30 < g_h - 50; i++) {
@@ -354,10 +379,32 @@ static void files_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type,
         }
         sy += 30;
     }
+    if (g_dcount > 0 && disk_rw && apt_in(x, y, (ARect){ g_w - 80, 14, 62, 30 })) {
+        char fp[160]; usize pp = 0;
+        a_append(fp, &pp, sizeof(fp), g_disk_path);
+        if (pp > 1 && fp[pp - 1] != '/') a_append(fp, &pp, sizeof(fp), "/");
+        a_append(fp, &pp, sizeof(fp), g_dents[g_dsel].name);
+        if (rpc_stor_unlink((u32)g_src_vol, fp) == OLIVE_OK) {
+            (void)rpc_stor_sync((u32)g_src_vol, 0);
+            disk_refresh();
+            app_toast("Deleted from FAT32");
+        } else {
+            app_toast("Delete failed");
+        }
+        return;
+    }
     if (g_dcount > 0 && !g_dents[g_dsel].is_dir && !g_dprev_bin && g_dprev_len > 0 &&
-        apt_in(x, y, (ARect){ g_w - 124, 14, 108, 30 })) {
-        /* Copy read-only disk text into RAMFS before opening in Notes */
-        if (rpc_fs_write(g_dents[g_dsel].name, (const char *)g_dprev, (usize)g_dprev_len) == OLIVE_OK) {
+        apt_in(x, y, (ARect){ g_w - (disk_rw ? 196 : 124), 14, 108, 30 })) {
+        if (disk_rw) {
+            char fp[64]; usize pp = 0;
+            a_append(fp, &pp, sizeof(fp), "v");
+            pp += a_fmt_u64(fp + pp, sizeof(fp) - pp, (u64)g_src_vol);
+            a_append(fp, &pp, sizeof(fp), ":");
+            a_append(fp, &pp, sizeof(fp), g_disk_path);
+            if (pp > 1 && fp[pp - 1] != '/') a_append(fp, &pp, sizeof(fp), "/");
+            a_append(fp, &pp, sizeof(fp), g_dents[g_dsel].name);
+            app_open_app(APP_NOTES, fp);
+        } else if (rpc_fs_write(g_dents[g_dsel].name, (const char *)g_dprev, (usize)g_dprev_len) == OLIVE_OK) {
             app_open_app(APP_NOTES, g_dents[g_dsel].name);
             app_toast("Opened copy in RAMFS");
         }
@@ -374,16 +421,33 @@ const AppCallbacks *app_files_cb(void) { return &g_files_cb; }
 /* ================= NOTES APP (upgraded editor w/ word/line count) ================= */
 
 #define NOTE_CAP 2048
-static char g_note_name[24] = "NOTES.TXT";
+static char g_note_name[64] = "NOTES.TXT";
 static char g_note_buf[NOTE_CAP];
 static usize g_note_len = 0;
 static bool g_note_dirty = false;
 
+static bool notes_parse_disk_target(const char *name, u32 *out_vol, const char **out_sub) {
+    if (!name || name[0] != 'v' || name[1] < '0' || name[1] > '9' || name[2] != ':') return false;
+    *out_vol = (u32)(name[1] - '0');
+    *out_sub = name + 3;
+    return (*out_sub)[0] == '/';
+}
+
 static void notes_load(const char *name) {
     a_strcpy(g_note_name, name, sizeof(g_note_name));
-    i64 n = rpc_fs_read(name, g_note_buf, NOTE_CAP);
-    if (n >= 0) { g_note_len = (usize)n; g_note_dirty = false; }
-    else { g_note_buf[0] = 0; g_note_len = 0; g_note_dirty = true; }
+    u32 dv = 0; const char *sub = NULL;
+    if (notes_parse_disk_target(name, &dv, &sub) && g_shm->has_sysinfo) {
+        OliveStorReadReq req; a_memset(&req, 0, sizeof(req));
+        req.vol_id = dv; req.offset = 0; req.max_len = NOTE_CAP - 1; req.buf_ptr = (u64)g_note_buf;
+        a_strcpy(req.path, sub, sizeof(req.path));
+        i64 got = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&req);
+        if (got >= 0) { g_note_len = (usize)got; g_note_buf[got] = 0; g_note_dirty = false; }
+        else { g_note_buf[0] = 0; g_note_len = 0; g_note_dirty = true; }
+    } else {
+        i64 n = rpc_fs_read(name, g_note_buf, NOTE_CAP);
+        if (n >= 0) { g_note_len = (usize)n; g_note_dirty = false; }
+        else { g_note_buf[0] = 0; g_note_len = 0; g_note_dirty = true; }
+    }
     app_send_action(ACT_SET_SUBTITLE, 0, g_note_name);
 }
 
@@ -412,6 +476,18 @@ static void notes_open_file(const char *name, const char *content, u32 len) {
 }
 
 static void notes_save(void) {
+    u32 dv = 0; const char *sub = NULL;
+    if (notes_parse_disk_target(g_note_name, &dv, &sub)) {
+        if (rpc_stor_write(dv, sub, 0, g_note_buf, (u32)g_note_len,
+                           OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) >= 0) {
+            (void)rpc_stor_sync(dv, 0);
+            g_note_dirty = false;
+            app_toast("Saved note to FAT32");
+        } else {
+            app_toast("FAT32 save failed");
+        }
+        return;
+    }
     if (rpc_fs_write(g_note_name, g_note_buf, g_note_len) == OLIVE_OK) {
         g_note_dirty = false;
         app_toast("Saved note to RAMFS");

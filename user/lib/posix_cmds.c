@@ -1055,9 +1055,15 @@ static i32 cmd_df(PosixShell *sh, PshBuf *out) {
         psh_memset(&sh->stor_info_cache, 0, sizeof(sh->stor_info_cache));
         if (sh->ops.stor_info(sh->ops.ctx, &sh->stor_info_cache) >= 0) {
             for (u32 v = 0; v < sh->stor_info_cache.vol_count; v++) {
-                psh_buf_puts(out, sh->stor_info_cache.vols[v].dev_name);
-                psh_buf_puts(out, " (fat32 ro)              /mnt/vol");
+                const OliveVolInfo *vi = &sh->stor_info_cache.vols[v];
+                psh_buf_puts(out, vi->dev_name);
+                psh_buf_puts(out, vi->read_only ? " (fat32 ro)  " : (vi->is_esp ? " (esp guard) " : " (fat32 rw)  "));
+                psh_buf_put_u64(out, vi->size_mb);
+                psh_buf_puts(out, "M/");
+                psh_buf_put_u64(out, vi->free_mb);
+                psh_buf_puts(out, "Mfree  /mnt/vol");
                 psh_buf_put_u64(out, v);
+                if (vi->is_olive_data) psh_buf_puts(out, " (/mnt/olive)");
                 psh_buf_putc(out, '\n');
             }
         }

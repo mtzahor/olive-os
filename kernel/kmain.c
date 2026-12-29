@@ -47,6 +47,9 @@ extern void syscalls_set_desktop_module(u64 phys, u64 size);
 extern void syscalls_set_netd_module(u64 phys, u64 size);
 extern void syscalls_set_wallpaper_module(u64 phys, u64 size);
 extern void syscalls_set_apps_module(u64 phys, u64 size);
+extern void syscalls_set_extra_modules(u64 k_phys, u64 k_sz, u64 i_phys, u64 i_sz,
+                                       u64 fw_phys, u64 fw_sz, u64 b_phys, u64 b_sz,
+                                       u64 id_phys, u64 id_sz);
 extern CapObject g_cap_console;
 extern CapObject g_cap_sysinfo;
 
@@ -340,6 +343,11 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     syscalls_set_netd_module(bi->netd_phys_base, bi->netd_size);
     syscalls_set_wallpaper_module(bi->wallpaper_phys_base, bi->wallpaper_size);
     syscalls_set_apps_module(bi->apps_phys_base, bi->apps_size);
+    syscalls_set_extra_modules(bi->kernel_elf_phys, bi->kernel_elf_size,
+                               bi->init_phys_base, bi->init_size,
+                               bi->rtw_fw_phys_base, bi->rtw_fw_size,
+                               bi->bootx64_phys_base, bi->bootx64_size,
+                               bi->buildid_phys_base, bi->buildid_size);
     sched_init_bsp();
     smp_start_aps();
     bootsplash_stage(3);

@@ -90,6 +90,10 @@ typedef struct {
 
     u64 kernel_elf_phys;
     u64 kernel_elf_size;
+    u64 bootx64_phys_base;
+    u64 bootx64_size;
+    u64 buildid_phys_base;
+    u64 buildid_size;
     u64 boot_unix_sec;
     u32 boot_time_valid;
     u32 reserved2;

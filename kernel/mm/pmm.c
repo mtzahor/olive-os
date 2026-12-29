@@ -113,6 +113,15 @@ void pmm_init(const OliveBootInfo *bi) {
     if (bi->apps_phys_base != 0 && bi->apps_size != 0) {
         record_ram_range(bi->apps_phys_base, bi->apps_size);
     }
+    if (bi->kernel_elf_phys != 0 && bi->kernel_elf_size != 0) {
+        record_ram_range(bi->kernel_elf_phys, bi->kernel_elf_size);
+    }
+    if (bi->bootx64_phys_base != 0 && bi->bootx64_size != 0) {
+        record_ram_range(bi->bootx64_phys_base, bi->bootx64_size);
+    }
+    if (bi->buildid_phys_base != 0 && bi->buildid_size != 0) {
+        record_ram_range(bi->buildid_phys_base, bi->buildid_size);
+    }
     record_ram_range(bi->mmap_phys, ALIGN_UP((u64)bi->mmap_count * (u64)sizeof(OliveMemRegion), PAGE_SIZE));
     record_ram_range((u64)bi - HHDM_BASE, PAGE_SIZE);
     if (bi->bootlog.reserved_ok) {
@@ -171,6 +180,15 @@ void pmm_init(const OliveBootInfo *bi) {
     }
     if (bi->apps_phys_base != 0 && bi->apps_size != 0) {
         mark_range_used(bi->apps_phys_base, bi->apps_size);
+    }
+    if (bi->kernel_elf_phys != 0 && bi->kernel_elf_size != 0) {
+        mark_range_used(bi->kernel_elf_phys, bi->kernel_elf_size);
+    }
+    if (bi->bootx64_phys_base != 0 && bi->bootx64_size != 0) {
+        mark_range_used(bi->bootx64_phys_base, bi->bootx64_size);
+    }
+    if (bi->buildid_phys_base != 0 && bi->buildid_size != 0) {
+        mark_range_used(bi->buildid_phys_base, bi->buildid_size);
     }
     u64 mmap_bytes = ALIGN_UP((u64)bi->mmap_count * (u64)sizeof(OliveMemRegion), PAGE_SIZE);
     if (mmap_bytes < 4 * PAGE_SIZE) mmap_bytes = 4 * PAGE_SIZE;

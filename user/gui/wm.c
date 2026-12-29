@@ -36,6 +36,7 @@ static const OliveAppMeta g_app_meta[APP_COUNT] = {
     [APP_CRASHLAB]   = { "crashlab",   "Crash Lab",         "sandbox",      "System",   560, 450, 420, 360, 1, 0, 0, 0 },
     [APP_BENCH3D]    = { "bench3d",    "Xe 3D Bench",       "3D + Xe HW",   "System",   920, 560, 660, 460, 1, 0, 0, 1 },
     [APP_WIFI]       = { "wifi",       "Wi-Fi",             "networks",     "Internet", 780, 520, 580, 400, 1, 1, 1, 1 },
+    [APP_INSTALLER]  = { "installer",  "Install Olive OS",  "dual-boot",    "System",   880, 580, 740, 500, 1, 1, 0, 1 },
 };
 
 const OliveAppMeta *wm_app_meta(AppId id) {
@@ -627,6 +628,7 @@ static void layout_default_windows(void) {
         g_wins[APP_CRASHLAB].rect = (Rect){ 72, work_top + 60, 620, 490 };
         g_wins[APP_BENCH3D].rect = (Rect){ (sw - 1060) / 2, work_top + 38, 1060, 660 };
         g_wins[APP_WIFI].rect = (Rect){ (sw - 860) / 2, work_top + 68, 860, 560 };
+        g_wins[APP_INSTALLER].rect = (Rect){ (sw - 920) / 2, work_top + 48, 920, 600 };
     } else {
         g_wins[APP_MONITOR].rect = (Rect){ sw - 540, work_top + 12, 512, work_h - 24 };
         g_wins[APP_CLOCK].rect = (Rect){ 48, work_top + 38, 430, 458 };
@@ -640,6 +642,7 @@ static void layout_default_windows(void) {
         g_wins[APP_CRASHLAB].rect = (Rect){ 54, work_top + 40, 560, 450 };
         g_wins[APP_BENCH3D].rect = (Rect){ (sw - 920) / 2, work_top + 24, 920, 560 };
         g_wins[APP_WIFI].rect = (Rect){ (sw - 780) / 2, work_top + 32, 780, 512 };
+        g_wins[APP_INSTALLER].rect = (Rect){ (sw - 880) / 2, work_top + 18, 880, 564 };
     }
 }
 
@@ -1204,6 +1207,7 @@ void wm_handle_event(const OliveInputEvent *ev) {
             if (ev->code == 'p' || ev->code == 'P') { wm_open_power_menu(!g_power_menu); return; }
             if (ev->code == 'b' || ev->code == 'B') { wm_open_battery_menu(!g_battery_menu); return; }
             if (ev->code == 'w' || ev->code == 'W') { wm_open_app(APP_WIFI); return; }
+            if (ev->code == 'i' || ev->code == 'I') { wm_open_app(APP_INSTALLER); return; }
             if (ev->code == '-' && (g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT)) {
                 u32 cur = g_gpu_info.brightness_pct > 15U ? g_gpu_info.brightness_pct - 10U : 5U;
                 wm_set_brightness(cur);

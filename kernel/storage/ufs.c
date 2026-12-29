@@ -54,6 +54,7 @@
 
 #define UFS_CT_STORAGE      (1U << 28)
 #define UFS_DD_NONE         (0U << 25)
+#define UFS_DD_TO_DEV       (1U << 25)
 #define UFS_DD_FROM_DEV     (2U << 25)
 #define UFS_OCS_INVALID     0x0FU
 
@@ -215,14 +216,14 @@ static bool ufs_nop_out(UfsCtrl *c, u32 timeout_ms) {
 }
 
 static bool ufs_scsi_cmd_locked(UfsCtrl *c, u8 lun, const u8 *cdb, usize cdb_len,
-                                u32 data_len, u8 *out_status, u32 timeout_ms) {
+                                u32 data_len, bool is_write, u8 *out_status, u32 timeout_ms) {
     if (data_len > PAGE_SIZE) return false;
     memset(c->ucd, 0, PAGE_SIZE);
-    if (data_len > 0) memset(c->dma, 0, data_len);
+    if (data_len > 0 && !is_write) memset(c->dma, 0, data_len);
 
     u8 *req = c->ucd;
     req[0] = UFS_TXN_COMMAND;
-    req[1] = data_len > 0 ? 0x40U /* UPIU_CMD_FLAGS_READ */ : 0x00U;
+    req[1] = data_len > 0 ? (is_write ? 0x20U /* WRITE */ : 0x40U /* READ */) : 0x00U;
     req[2] = lun;
     req[3] = ++c->tag;
     u32 be_len = bswap32(data_len);
@@ -232,7 +233,8 @@ static bool ufs_scsi_cmd_locked(UfsCtrl *c, u8 lun, const u8 *cdb, usize cdb_len
 
     UfsUtrd *d = &c->utrl[0];
     memset(d, 0, sizeof(*d));
-    d->dw0 = UFS_CT_STORAGE | (data_len > 0 ? UFS_DD_FROM_DEV : UFS_DD_NONE);
+    u32 dd = (data_len > 0) ? (is_write ? UFS_DD_TO_DEV : UFS_DD_FROM_DEV) : UFS_DD_NONE;
+    d->dw0 = UFS_CT_STORAGE | dd;
     d->ucd_lo = (u32)(c->ucd_phys & 0xFFFFFFFFULL);
     d->ucd_hi = (u32)(c->ucd_phys >> 32);
     d->resp_off = (u16)(UFS_UCD_RESP_OFF >> 2);
@@ -288,7 +290,7 @@ static bool ufs_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
             cdb[8] = (u8)n;
             u64 flags = spin_lock_irqsave(&c->lock);
             u8 st = 0xFF;
-            bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb, 10, bytes, &st, 2000);
+            bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb, 10, bytes, false, &st, 2000);
             if (ok) memcpy(dst + (usize)done * lc->sector_size, c->dma, bytes);
             spin_unlock_irqrestore(&c->lock, flags);
             if (!ok) return false;
@@ -303,7 +305,7 @@ static bool ufs_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
             cdb16[13] = (u8)n;
             u64 flags = spin_lock_irqsave(&c->lock);
             u8 st = 0xFF;
-            bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb16, 16, bytes, &st, 2000);
+            bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb16, 16, bytes, false, &st, 2000);
             if (ok) memcpy(dst + (usize)done * lc->sector_size, c->dma, bytes);
             spin_unlock_irqrestore(&c->lock, flags);
             if (!ok) return false;
@@ -313,6 +315,69 @@ static bool ufs_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
     return true;
 }
 
+static bool ufs_blk_write(void *ctx, u64 lba, u32 count, const void *buf) {
+    UfsLunCtx *lc = (UfsLunCtx *)ctx;
+    UfsCtrl *c = lc->ctrl;
+    u32 max_per_cmd = PAGE_SIZE / lc->sector_size;
+    if (max_per_cmd == 0) return false;
+
+    const u8 *src = (const u8 *)buf;
+    u32 done = 0;
+    while (done < count) {
+        u32 n = count - done;
+        if (n > max_per_cmd) n = max_per_cmd;
+        u64 cur_lba = lba + done;
+        u32 bytes = n * lc->sector_size;
+        if (cur_lba <= 0xFFFFFFFFULL) {
+            u8 cdb[10];
+            memset(cdb, 0, sizeof(cdb));
+            cdb[0] = 0x2AU; /* WRITE(10) */
+            cdb[2] = (u8)(cur_lba >> 24);
+            cdb[3] = (u8)(cur_lba >> 16);
+            cdb[4] = (u8)(cur_lba >> 8);
+            cdb[5] = (u8)cur_lba;
+            cdb[7] = (u8)(n >> 8);
+            cdb[8] = (u8)n;
+            u64 flags = spin_lock_irqsave(&c->lock);
+            memcpy(c->dma, src + (usize)done * lc->sector_size, bytes);
+            u8 st = 0xFF;
+            bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb, 10, bytes, true, &st, 4000);
+            spin_unlock_irqrestore(&c->lock, flags);
+            if (!ok) return false;
+        } else {
+            u8 cdb16[16];
+            memset(cdb16, 0, sizeof(cdb16));
+            cdb16[0] = 0x8AU; /* WRITE(16) */
+            for (int i = 0; i < 8; i++) cdb16[2 + i] = (u8)(cur_lba >> (56 - i * 8));
+            cdb16[10] = (u8)(n >> 24);
+            cdb16[11] = (u8)(n >> 16);
+            cdb16[12] = (u8)(n >> 8);
+            cdb16[13] = (u8)n;
+            u64 flags = spin_lock_irqsave(&c->lock);
+            memcpy(c->dma, src + (usize)done * lc->sector_size, bytes);
+            u8 st = 0xFF;
+            bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb16, 16, bytes, true, &st, 4000);
+            spin_unlock_irqrestore(&c->lock, flags);
+            if (!ok) return false;
+        }
+        done += n;
+    }
+    return true;
+}
+
+static bool ufs_blk_flush(void *ctx) {
+    UfsLunCtx *lc = (UfsLunCtx *)ctx;
+    UfsCtrl *c = lc->ctrl;
+    u8 cdb[10];
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x35U; /* SYNCHRONIZE CACHE(10) */
+    u64 flags = spin_lock_irqsave(&c->lock);
+    u8 st = 0xFF;
+    bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb, 10, 0, false, &st, 4000);
+    spin_unlock_irqrestore(&c->lock, flags);
+    return ok;
+}
+
 static void ufs_probe_lun(UfsCtrl *c, u8 lun) {
     /* 1. TEST UNIT READY (retry up to 3x clearing Unit Attention via REQUEST SENSE) */
     bool ready = false;
@@ -320,13 +385,13 @@ static void ufs_probe_lun(UfsCtrl *c, u8 lun) {
         u8 tur[6] = { 0, 0, 0, 0, 0, 0 };
         u8 st = 0xFF;
         u64 flags = spin_lock_irqsave(&c->lock);
-        bool ok = ufs_scsi_cmd_locked(c, lun, tur, 6, 0, &st, 1000);
+        bool ok = ufs_scsi_cmd_locked(c, lun, tur, 6, 0, false, &st, 1000);
         spin_unlock_irqrestore(&c->lock, flags);
         if (ok) { ready = true; break; }
         if (st == 0x02U) {
             u8 rs[6] = { 0x03U, 0, 0, 0, 18, 0 };
             flags = spin_lock_irqsave(&c->lock);
-            ufs_scsi_cmd_locked(c, lun, rs, 6, 18, NULL, 1000);
+            ufs_scsi_cmd_locked(c, lun, rs, 6, 18, false, NULL, 1000);
             spin_unlock_irqrestore(&c->lock, flags);
             timer_busy_wait_us(5000);
         } else {
@@ -339,7 +404,7 @@ static void ufs_probe_lun(UfsCtrl *c, u8 lun) {
     u8 inq[6] = { 0x12U, 0, 0, 0, 36, 0 };
     u8 inq_buf[36];
     u64 flags = spin_lock_irqsave(&c->lock);
-    bool ok = ufs_scsi_cmd_locked(c, lun, inq, 6, 36, NULL, 1000);
+    bool ok = ufs_scsi_cmd_locked(c, lun, inq, 6, 36, false, NULL, 1000);
     if (ok) memcpy(inq_buf, c->dma, 36);
     spin_unlock_irqrestore(&c->lock, flags);
     if (!ok || (inq_buf[0] & 0x1FU) != 0) return;
@@ -357,7 +422,7 @@ static void ufs_probe_lun(UfsCtrl *c, u8 lun) {
     u8 rc10[10] = { 0x25U, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     u8 rc_buf[32];
     flags = spin_lock_irqsave(&c->lock);
-    ok = ufs_scsi_cmd_locked(c, lun, rc10, 10, 8, NULL, 1000);
+    ok = ufs_scsi_cmd_locked(c, lun, rc10, 10, 8, false, NULL, 1000);
     if (ok) memcpy(rc_buf, c->dma, 8);
     spin_unlock_irqrestore(&c->lock, flags);
     if (!ok) return;
@@ -371,7 +436,7 @@ static void ufs_probe_lun(UfsCtrl *c, u8 lun) {
         rc16[1] = 0x10U;
         rc16[13] = 32;
         flags = spin_lock_irqsave(&c->lock);
-        ok = ufs_scsi_cmd_locked(c, lun, rc16, 16, 32, NULL, 1000);
+        ok = ufs_scsi_cmd_locked(c, lun, rc16, 16, 32, false, NULL, 1000);
         if (ok) memcpy(rc_buf, c->dma, 32);
         spin_unlock_irqrestore(&c->lock, flags);
         if (!ok) return;
@@ -379,6 +444,16 @@ static void ufs_probe_lun(UfsCtrl *c, u8 lun) {
         sec_sz = be32(rc_buf + 8);
     }
     if ((sec_sz != 512U && sec_sz != 4096U) || last_lba == 0) return;
+
+    /* 4. MODE SENSE(6) write-protect check */
+    bool read_only = false;
+    u8 ms6[6] = { 0x1AU, 0, 0x3FU, 0, 12, 0 };
+    u8 ms_buf[12];
+    flags = spin_lock_irqsave(&c->lock);
+    bool ms_ok = ufs_scsi_cmd_locked(c, lun, ms6, 6, 12, false, NULL, 1000);
+    if (ms_ok) memcpy(ms_buf, c->dma, 12);
+    spin_unlock_irqrestore(&c->lock, flags);
+    if (ms_ok && (ms_buf[2] & 0x80U)) read_only = true;
 
     UfsLunCtx *lc = &g_ufs_luns[lun];
     lc->ctrl = c;
@@ -390,8 +465,9 @@ static void ufs_probe_lun(UfsCtrl *c, u8 lun) {
     dname[0] = 'u'; dname[1] = 'f'; dname[2] = 's'; dname[3] = '0';
     dname[4] = 'l'; dname[5] = (char)('0' + lun); dname[6] = 0;
 
-    blk_register_device(OLIVE_BLK_TYPE_UFS, dname, model[0] ? model : "UFS Flash",
-                        sec_sz, lc->sector_count, lc, ufs_blk_read);
+    blk_register_device_rw(OLIVE_BLK_TYPE_UFS, dname, model[0] ? model : "UFS Flash",
+                           sec_sz, lc->sector_count, lc,
+                           ufs_blk_read, ufs_blk_write, ufs_blk_flush, read_only);
 }
 
 void ufs_init(void) {

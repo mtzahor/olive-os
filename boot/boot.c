@@ -962,6 +962,25 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
         puts16(u" bytes)\r\n");
     }
 
+    u64 bootx64_file_size = 0;
+    u8 *bootx64_file = (u8 *)try_load_file_to_pages(root, u"\\EFI\\OLIVE\\BOOTX64.EFI", &bootx64_file_size);
+    if (!bootx64_file || bootx64_file_size == 0) {
+        bootx64_file = (u8 *)try_load_file_to_pages(root, u"\\EFI\\BOOT\\BOOTX64.EFI", &bootx64_file_size);
+    }
+    if (bootx64_file && bootx64_file_size > 0) {
+        puts16(u"[OLIVE BOOT] Loaded BOOTX64.EFI(");
+        put_dec(bootx64_file_size);
+        puts16(u" bytes)\r\n");
+    }
+
+    u64 buildid_file_size = 0;
+    u8 *buildid_file = (u8 *)try_load_file_to_pages(root, u"\\EFI\\OLIVE\\BUILDID.TXT", &buildid_file_size);
+    if (buildid_file && buildid_file_size > 0) {
+        puts16(u"[OLIVE BOOT] Loaded BUILDID.TXT(");
+        put_dec(buildid_file_size);
+        puts16(u" bytes)\r\n");
+    }
+
     root->Close(root);
 
     /* Allocate BootInfo and compact memory map buffer before ExitBootServices */
@@ -1119,6 +1138,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
     bi->kernel_size = k_span;
     bi->kernel_elf_phys = (u64)kernel_file;
     bi->kernel_elf_size = kernel_file_size;
+    bi->bootx64_phys_base = (u64)bootx64_file;
+    bi->bootx64_size = bootx64_file_size;
+    bi->buildid_phys_base = (u64)buildid_file;
+    bi->buildid_size = buildid_file_size;
     bi->boot_unix_sec = boot_unix_sec;
     bi->boot_time_valid = boot_time_valid;
     bi->reserved2 = 0;

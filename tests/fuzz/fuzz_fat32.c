@@ -10,6 +10,8 @@ void *kmalloc(usize size) { return malloc(size ? size : 1); }
 void *kzalloc(usize size) { return calloc(1, size ? size : 1); }
 void  kfree(void *ptr)    { free(ptr); }
 
+u64 timer_wall_unix_sec(void) { return 1767000000ULL; }
+
 typedef struct {
     const u8 *data;
     usize size;
@@ -32,13 +34,31 @@ bool blk_read_bytes(BlkDevice *dev, u64 byte_off, void *buf, usize len) {
     return true;
 }
 
-/* Stubs for symbols not exercised directly in mount/list/read */
+bool blk_write_bytes(BlkDevice *dev, u64 byte_off, const void *buf, usize len) {
+    (void)dev; (void)byte_off; (void)buf; (void)len;
+    return false;
+}
+
+bool blk_flush(BlkDevice *dev) {
+    (void)dev;
+    return true;
+}
+
+i32 blk_register_volume_ex(BlkDevice *dev, u32 part_idx, u32 fs_type,
+                           u32 part_kind, bool is_esp, bool is_olive_data,
+                           bool read_only, u64 start_byte, u64 size_bytes,
+                           const char *label, void *fs_ctx) {
+    (void)dev; (void)part_idx; (void)fs_type; (void)part_kind;
+    (void)is_esp; (void)is_olive_data; (void)read_only;
+    (void)start_byte; (void)size_bytes; (void)label; (void)fs_ctx;
+    return 0;
+}
+
 i32 blk_register_volume(BlkDevice *dev, u32 part_idx, u32 fs_type,
                         u64 start_byte, u64 size_bytes, const char *label,
                         void *fs_ctx) {
-    (void)dev; (void)part_idx; (void)fs_type;
-    (void)start_byte; (void)size_bytes; (void)label; (void)fs_ctx;
-    return 0;
+    return blk_register_volume_ex(dev, part_idx, fs_type, 0, false, false, true,
+                                  start_byte, size_bytes, label, fs_ctx);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -48,6 +68,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     memset(&dev, 0, sizeof(dev));
     dev.sector_size = 512;
     dev.sector_count = size / 512;
+    dev.read_only = true;
     dev.ctx = &md;
     dev.read_fn = mem_read;
 

@@ -610,7 +610,8 @@ void psh_basename(const char *path, char *out, usize cap) {
     out[n] = 0;
 }
 
-/* Returns true if abs_path is /mnt (out_vol=-1, out_sub="/")
+/* Returns true if abs_path is /mnt (out_vol=-1, out_sub="/"),
+ * /mnt/olive[/sub] (out_vol=-2, out_sub="/sub" or "/"),
  * or /mnt/volN[/sub] (out_vol=N, out_sub="/sub" or "/"). */
 bool psh_is_mnt_path(const char *abs_path, i32 *out_vol, const char **out_sub) {
     if (!abs_path) return false;
@@ -618,6 +619,14 @@ bool psh_is_mnt_path(const char *abs_path, i32 *out_vol, const char **out_sub) {
         if (out_vol) *out_vol = -1;
         if (out_sub) *out_sub = "/";
         return true;
+    }
+    if (psh_strncmp(abs_path, "/mnt/olive", 10) == 0) {
+        const char *p = abs_path + 10;
+        if (*p == 0 || *p == '/') {
+            if (out_vol) *out_vol = -2;
+            if (out_sub) *out_sub = (*p == '/') ? p : "/";
+            return true;
+        }
     }
     if (psh_strncmp(abs_path, "/mnt/vol", 8) == 0) {
         const char *p = abs_path + 8;
@@ -631,6 +640,27 @@ bool psh_is_mnt_path(const char *abs_path, i32 *out_vol, const char **out_sub) {
         }
     }
     return false;
+}
+
+static i32 stor_refresh_info(PosixShell *sh) {
+    if (!sh->ops.stor_info) return 0;
+    psh_memset(&sh->stor_info_cache, 0, sizeof(sh->stor_info_cache));
+    if (sh->ops.stor_info(sh->ops.ctx, &sh->stor_info_cache) < 0) return 0;
+    return (i32)sh->stor_info_cache.vol_count;
+}
+
+static i32 stor_resolve_vol_id(PosixShell *sh, i32 vol) {
+    if (vol >= 0) {
+        i32 vc = stor_refresh_info(sh);
+        return (vol < vc) ? vol : -1;
+    }
+    if (vol == -2) {
+        i32 vc = stor_refresh_info(sh);
+        for (i32 i = 0; i < vc; i++) {
+            if (sh->stor_info_cache.vols[i].is_olive_data) return i;
+        }
+    }
+    return -1;
 }
 
 static bool is_ramfs_virtual_dir(const char *abs_path) {
@@ -648,13 +678,6 @@ static i32 ramfs_refresh(PosixShell *sh) {
     if (!sh->ops.fs_list) return 0;
     i32 n = sh->ops.fs_list(sh->ops.ctx, sh->fs_cache, RAMFS_MAX_FILES);
     return n > 0 ? n : 0;
-}
-
-static i32 stor_refresh_info(PosixShell *sh) {
-    if (!sh->ops.stor_info) return 0;
-    psh_memset(&sh->stor_info_cache, 0, sizeof(sh->stor_info_cache));
-    if (sh->ops.stor_info(sh->ops.ctx, &sh->stor_info_cache) < 0) return 0;
-    return (i32)sh->stor_info_cache.vol_count;
 }
 
 bool psh_vfs_stat(PosixShell *sh, const char *abs_path, PshVfsEntry *out) {
@@ -675,15 +698,16 @@ bool psh_vfs_stat(PosixShell *sh, const char *abs_path, PshVfsEntry *out) {
     i32 vol = -1;
     const char *sub = "/";
     if (psh_is_mnt_path(abs_path, &vol, &sub)) {
-        if (vol < 0) {
+        if (vol == -1) {
             psh_copy_lim(out->name, "mnt", sizeof(out->name));
             out->mode = 0555; out->is_dir = true; out->readonly = true; return true;
         }
-        i32 vc = stor_refresh_info(sh);
-        if (vol >= vc) return false;
+        vol = stor_resolve_vol_id(sh, vol);
+        if (vol < 0) return false;
+        bool vro = (sh->stor_info_cache.vols[vol].read_only != 0);
         if (psh_strcmp(sub, "/") == 0) {
             psh_basename(abs_path, out->name, sizeof(out->name));
-            out->mode = 0555; out->is_dir = true; out->readonly = true; return true;
+            out->mode = vro ? 0555 : 0755; out->is_dir = true; out->readonly = vro; return true;
         }
         if (!sh->ops.stor_list) return false;
         char parent[PSH_MAX_PATH], base[RAMFS_MAX_NAME];
@@ -695,8 +719,8 @@ bool psh_vfs_stat(PosixShell *sh, const char *abs_path, PshVfsEntry *out) {
                 psh_copy_lim(out->name, sh->stor_cache[i].name, sizeof(out->name));
                 out->size = sh->stor_cache[i].size;
                 out->is_dir = sh->stor_cache[i].is_dir != 0;
-                out->mode = out->is_dir ? 0555 : 0444;
-                out->readonly = true;
+                out->mode = out->is_dir ? (vro ? 0555 : 0755) : (vro ? 0444 : 0644);
+                out->readonly = vro;
                 return true;
             }
         }
@@ -748,21 +772,34 @@ i32 psh_vfs_list_dir(PosixShell *sh, const char *abs_dir, PshVfsEntry *out, i32 
     i32 vol = -1;
     const char *sub = "/";
     if (psh_is_mnt_path(abs_dir, &vol, &sub)) {
-        if (vol < 0) {
+        if (vol == -1) {
             i32 vc = stor_refresh_info(sh);
+            bool has_olive = false;
             for (i32 v = 0; v < vc && cnt < max_entries; v++) {
+                bool vro = (sh->stor_info_cache.vols[v].read_only != 0);
+                if (sh->stor_info_cache.vols[v].is_olive_data) has_olive = true;
                 psh_memset(&out[cnt], 0, sizeof(out[cnt]));
                 psh_copy_lim(out[cnt].name, "vol", sizeof(out[cnt].name));
                 char num[12]; psh_fmt_u64(num, sizeof(num), (u64)v);
                 psh_cat_lim(out[cnt].name, num, sizeof(out[cnt].name));
                 out[cnt].is_dir = true;
-                out[cnt].mode = 0555;
-                out[cnt].readonly = true;
+                out[cnt].mode = vro ? 0555 : 0755;
+                out[cnt].readonly = vro;
+                cnt++;
+            }
+            if (has_olive && cnt < max_entries) {
+                psh_memset(&out[cnt], 0, sizeof(out[cnt]));
+                psh_copy_lim(out[cnt].name, "olive", sizeof(out[cnt].name));
+                out[cnt].is_dir = true;
+                out[cnt].mode = 0755;
+                out[cnt].readonly = false;
                 cnt++;
             }
             return cnt;
         }
-        if (!sh->ops.stor_list) return -1;
+        vol = stor_resolve_vol_id(sh, vol);
+        if (vol < 0 || !sh->ops.stor_list) return -1;
+        bool vro = (sh->stor_info_cache.vols[vol].read_only != 0);
         i32 sc = sh->ops.stor_list(sh->ops.ctx, (u32)vol, sub, sh->stor_cache, PSH_MAX_STOR_ENTS);
         if (sc < 0) return -1;
         for (i32 i = 0; i < sc && cnt < max_entries; i++) {
@@ -772,8 +809,8 @@ i32 psh_vfs_list_dir(PosixShell *sh, const char *abs_dir, PshVfsEntry *out, i32 
             psh_copy_lim(out[cnt].name, sh->stor_cache[i].name, sizeof(out[cnt].name));
             out[cnt].size = sh->stor_cache[i].size;
             out[cnt].is_dir = sh->stor_cache[i].is_dir != 0;
-            out[cnt].mode = out[cnt].is_dir ? 0555 : 0444;
-            out[cnt].readonly = true;
+            out[cnt].mode = out[cnt].is_dir ? (vro ? 0555 : 0755) : (vro ? 0444 : 0644);
+            out[cnt].readonly = vro;
             cnt++;
         }
         return cnt;
@@ -851,6 +888,7 @@ i64 psh_vfs_read(PosixShell *sh, const char *abs_path, char *out, usize cap) {
     i32 vol = -1;
     const char *sub = "/";
     if (psh_is_mnt_path(abs_path, &vol, &sub)) {
+        vol = stor_resolve_vol_id(sh, vol);
         if (vol < 0 || !sh->ops.stor_read) return -1;
         i64 got = sh->ops.stor_read(sh->ops.ctx, (u32)vol, sub, 0, out, cap - 1);
         if (got < 0) return -1;
@@ -866,7 +904,30 @@ i64 psh_vfs_read(PosixShell *sh, const char *abs_path, char *out, usize cap) {
 i64 psh_vfs_write(PosixShell *sh, const char *abs_path, const char *data, usize len, bool append, PshBuf *err) {
     if (!sh || !abs_path) return -1;
     if (psh_strcmp(abs_path, "/dev/null") == 0) return (i64)len;
-    if (psh_is_mnt_path(abs_path, NULL, NULL) || is_ramfs_virtual_dir(abs_path)) {
+    i32 vol = -1;
+    const char *sub = "/";
+    if (psh_is_mnt_path(abs_path, &vol, &sub)) {
+        vol = stor_resolve_vol_id(sh, vol);
+        if (vol < 0 || psh_strcmp(sub, "/") == 0 || !sh->ops.stor_write ||
+            sh->stor_info_cache.vols[vol].read_only) {
+            if (err) { psh_buf_puts(err, abs_path); psh_buf_puts(err, ": Read-only file system\n"); }
+            return -1;
+        }
+        u64 off = 0;
+        u32 flags = OLIVE_WRITE_CREATE | (append ? 0U : OLIVE_WRITE_TRUNC);
+        if (append) {
+            PshVfsEntry st;
+            if (psh_vfs_stat(sh, abs_path, &st) && !st.is_dir) off = st.size;
+        }
+        i64 wrc = sh->ops.stor_write(sh->ops.ctx, (u32)vol, sub, off, data ? data : "", len, flags);
+        if (wrc < 0) {
+            if (err) { psh_buf_puts(err, abs_path); psh_buf_puts(err, wrc == OLIVE_ERR_ACCESS ? ": Protected ESP path\n" : ": write failed\n"); }
+            return -1;
+        }
+        if (sh->ops.stor_sync) (void)sh->ops.stor_sync(sh->ops.ctx, (u32)vol, 0);
+        return (i64)len;
+    }
+    if (is_ramfs_virtual_dir(abs_path)) {
         if (err) { psh_buf_puts(err, abs_path); psh_buf_puts(err, ": Read-only file system\n"); }
         return -1;
     }
@@ -900,7 +961,23 @@ i64 psh_vfs_write(PosixShell *sh, const char *abs_path, const char *data, usize 
 
 i64 psh_vfs_mkdir(PosixShell *sh, const char *abs_path, bool parents, PshBuf *err) {
     if (!sh || !abs_path) return -1;
-    if (psh_is_mnt_path(abs_path, NULL, NULL) || psh_strncmp(abs_path, "/dev", 4) == 0) {
+    i32 vol = -1;
+    const char *sub = "/";
+    if (psh_is_mnt_path(abs_path, &vol, &sub)) {
+        vol = stor_resolve_vol_id(sh, vol);
+        if (vol < 0 || !sh->ops.stor_mkdir || sh->stor_info_cache.vols[vol].read_only) {
+            if (err) { psh_buf_puts(err, "mkdir: "); psh_buf_puts(err, abs_path); psh_buf_puts(err, ": Read-only file system\n"); }
+            return -1;
+        }
+        i64 rc = sh->ops.stor_mkdir(sh->ops.ctx, (u32)vol, sub);
+        if (rc != OLIVE_OK) {
+            if (err) { psh_buf_puts(err, "mkdir: "); psh_buf_puts(err, abs_path); psh_buf_puts(err, rc == OLIVE_ERR_ACCESS ? ": Protected ESP path\n" : ": failed\n"); }
+            return -1;
+        }
+        if (sh->ops.stor_sync) (void)sh->ops.stor_sync(sh->ops.ctx, (u32)vol, 0);
+        return 0;
+    }
+    if (psh_strncmp(abs_path, "/dev", 4) == 0) {
         if (err) { psh_buf_puts(err, "mkdir: "); psh_buf_puts(err, abs_path); psh_buf_puts(err, ": Read-only file system\n"); }
         return -1;
     }
@@ -955,7 +1032,24 @@ i64 psh_vfs_mkdir(PosixShell *sh, const char *abs_path, bool parents, PshBuf *er
 
 i64 psh_vfs_remove(PosixShell *sh, const char *abs_path, bool recursive, bool force, PshBuf *err) {
     if (!sh || !abs_path) return -1;
-    if (psh_is_mnt_path(abs_path, NULL, NULL) || psh_strncmp(abs_path, "/dev", 4) == 0 || psh_strcmp(abs_path, "/") == 0) {
+    i32 vol = -1;
+    const char *sub = "/";
+    if (psh_is_mnt_path(abs_path, &vol, &sub)) {
+        vol = stor_resolve_vol_id(sh, vol);
+        if (vol < 0 || psh_strcmp(sub, "/") == 0 || !sh->ops.stor_unlink || sh->stor_info_cache.vols[vol].read_only) {
+            if (err) { psh_buf_puts(err, "rm: "); psh_buf_puts(err, abs_path); psh_buf_puts(err, ": Read-only or protected path\n"); }
+            return -1;
+        }
+        i64 rc = sh->ops.stor_unlink(sh->ops.ctx, (u32)vol, sub);
+        if (rc != OLIVE_OK) {
+            if (force && rc == OLIVE_ERR_NOTFOUND) return 0;
+            if (err) { psh_buf_puts(err, "rm: "); psh_buf_puts(err, abs_path); psh_buf_puts(err, rc == OLIVE_ERR_ACCESS ? ": Protected ESP path\n" : ": failed\n"); }
+            return -1;
+        }
+        if (sh->ops.stor_sync) (void)sh->ops.stor_sync(sh->ops.ctx, (u32)vol, 0);
+        return 0;
+    }
+    if (psh_strncmp(abs_path, "/dev", 4) == 0 || psh_strcmp(abs_path, "/") == 0) {
         if (err) { psh_buf_puts(err, "rm: "); psh_buf_puts(err, abs_path); psh_buf_puts(err, ": Read-only or protected path\n"); }
         return -1;
     }

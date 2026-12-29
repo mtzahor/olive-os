@@ -1855,6 +1855,22 @@ void gfx_draw_app_icon(AppId id, i32 x, i32 y, i32 size) {
         fill_circle_f((float)cx + 0.5f, (float)by - 1.0f * s, 2.8f * s, p->primary);
         break;
     }
+    case APP_INSTALLER: {
+        draw_icon_tile(x, y, size, r, p->primary, false);
+        /* Drive base tray */
+        i32 dw = (i32)(30.0f * s), dh = (i32)(10.0f * s);
+        i32 dx = cx - dw / 2, dy = cy + (i32)(7.0f * s);
+        gfx_fill_rrect(dx, dy, dw, dh, (i32)(3.5f * s), p->is_light ? p->paper : p->well_bg);
+        gfx_stroke_rrect(dx, dy, dw, dh, (i32)(3.5f * s), p->ink_soft);
+        fill_circle_f((float)(dx + dw - 6.0f * s), (float)(dy + dh * 0.5f), 2.0f * s, p->primary);
+        /* Install arrow descending onto drive */
+        i32 at = (i32)(3.4f * s); if (at < 2) at = 2;
+        i32 ay0 = cy - (i32)(14.0f * s), ay1 = dy - (i32)(3.5f * s);
+        gfx_draw_line(cx, ay0, cx, ay1, p->ink, at);
+        gfx_draw_line(cx - (i32)(7.0f * s), ay1 - (i32)(7.0f * s), cx, ay1, p->primary, at);
+        gfx_draw_line(cx + (i32)(7.0f * s), ay1 - (i32)(7.0f * s), cx, ay1, p->primary, at);
+        break;
+    }
     case APP_CLOCK: {
         draw_icon_tile(x, y, size, r, p->gold, false);
         i32 rad = (i32)(15.5f * s);

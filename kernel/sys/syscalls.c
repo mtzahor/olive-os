@@ -64,6 +64,16 @@ static u64 g_wp_mod_phys = 0;
 static u64 g_wp_mod_size = 0;
 static u64 g_apps_mod_phys = 0;
 static u64 g_apps_mod_size = 0;
+static u64 g_kernel_mod_phys = 0;
+static u64 g_kernel_mod_size = 0;
+static u64 g_init_mod_phys = 0;
+static u64 g_init_mod_size = 0;
+static u64 g_rtw_fw_mod_phys = 0;
+static u64 g_rtw_fw_mod_size = 0;
+static u64 g_bootx64_mod_phys = 0;
+static u64 g_bootx64_mod_size = 0;
+static u64 g_buildid_mod_phys = 0;
+static u64 g_buildid_mod_size = 0;
 
 void syscalls_set_fb_info(const OliveFramebuffer *fb) {
     if (fb) g_fb_snapshot = *fb;
@@ -97,6 +107,38 @@ void syscalls_set_wallpaper_module(u64 phys, u64 size) {
 void syscalls_set_apps_module(u64 phys, u64 size) {
     g_apps_mod_phys = phys;
     g_apps_mod_size = size;
+}
+
+void syscalls_set_extra_modules(u64 k_phys, u64 k_sz, u64 i_phys, u64 i_sz,
+                                u64 fw_phys, u64 fw_sz, u64 b_phys, u64 b_sz,
+                                u64 id_phys, u64 id_sz) {
+    g_kernel_mod_phys = k_phys;   g_kernel_mod_size = k_sz;
+    g_init_mod_phys = i_phys;     g_init_mod_size = i_sz;
+    g_rtw_fw_mod_phys = fw_phys;  g_rtw_fw_mod_size = fw_sz;
+    g_bootx64_mod_phys = b_phys;  g_bootx64_mod_size = b_sz;
+    g_buildid_mod_phys = id_phys; g_buildid_mod_size = id_sz;
+}
+
+static bool lookup_boot_module(u64 idx, u64 *out_phys, u64 *out_size) {
+    u64 p = 0, s = 0;
+    switch (idx) {
+    case OLIVE_MOD_SHELL:      p = g_shell_mod_phys;   s = g_shell_mod_size;   break;
+    case OLIVE_MOD_RAMFS:      p = g_ramfs_mod_phys;   s = g_ramfs_mod_size;   break;
+    case OLIVE_MOD_DESKTOP:    p = g_desktop_mod_phys; s = g_desktop_mod_size; break;
+    case OLIVE_MOD_NETD:       p = g_netd_mod_phys;    s = g_netd_mod_size;    break;
+    case OLIVE_MOD_WALLPAPERS: p = g_wp_mod_phys;      s = g_wp_mod_size;      break;
+    case OLIVE_MOD_APPS:       p = g_apps_mod_phys;    s = g_apps_mod_size;    break;
+    case OLIVE_MOD_KERNEL:     p = g_kernel_mod_phys;  s = g_kernel_mod_size;  break;
+    case OLIVE_MOD_INIT:       p = g_init_mod_phys;    s = g_init_mod_size;    break;
+    case OLIVE_MOD_RTW_FW:     p = g_rtw_fw_mod_phys;  s = g_rtw_fw_mod_size;  break;
+    case OLIVE_MOD_BOOTX64:    p = g_bootx64_mod_phys; s = g_bootx64_mod_size; break;
+    case OLIVE_MOD_BUILDID:    p = g_buildid_mod_phys; s = g_buildid_mod_size; break;
+    default: return false;
+    }
+    if (p == 0 || s == 0) return false;
+    *out_phys = p;
+    *out_size = s;
+    return true;
 }
 
 static u64 g_rng_state = 0x9E3779B97F4A7C15ULL;
@@ -748,14 +790,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
         if (rc != OLIVE_OK) return rc;
         u64 mod_phys = 0, mod_size = 0;
-        if (a1 == OLIVE_MOD_SHELL) { mod_phys = g_shell_mod_phys; mod_size = g_shell_mod_size; }
-        else if (a1 == OLIVE_MOD_RAMFS) { mod_phys = g_ramfs_mod_phys; mod_size = g_ramfs_mod_size; }
-        else if (a1 == OLIVE_MOD_DESKTOP) { mod_phys = g_desktop_mod_phys; mod_size = g_desktop_mod_size; }
-        else if (a1 == OLIVE_MOD_NETD) { mod_phys = g_netd_mod_phys; mod_size = g_netd_mod_size; }
-        else if (a1 == OLIVE_MOD_WALLPAPERS) { mod_phys = g_wp_mod_phys; mod_size = g_wp_mod_size; }
-        else if (a1 == OLIVE_MOD_APPS) { mod_phys = g_apps_mod_phys; mod_size = g_apps_mod_size; }
-        else return OLIVE_ERR_NOTFOUND;
-        if (mod_phys == 0) return OLIVE_ERR_NOTFOUND;
+        if (!lookup_boot_module(a1, &mod_phys, &mod_size)) return OLIVE_ERR_NOTFOUND;
         if (!copy_to_user(proc, a2, &mod_size, sizeof(mod_size))) {
             return OLIVE_ERR_FAULT;
         }
@@ -767,14 +802,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
         if (rc != OLIVE_OK) return rc;
         u64 mod_phys = 0, mod_size = 0;
-        if (a1 == OLIVE_MOD_SHELL) { mod_phys = g_shell_mod_phys; mod_size = g_shell_mod_size; }
-        else if (a1 == OLIVE_MOD_RAMFS) { mod_phys = g_ramfs_mod_phys; mod_size = g_ramfs_mod_size; }
-        else if (a1 == OLIVE_MOD_DESKTOP) { mod_phys = g_desktop_mod_phys; mod_size = g_desktop_mod_size; }
-        else if (a1 == OLIVE_MOD_NETD) { mod_phys = g_netd_mod_phys; mod_size = g_netd_mod_size; }
-        else if (a1 == OLIVE_MOD_WALLPAPERS) { mod_phys = g_wp_mod_phys; mod_size = g_wp_mod_size; }
-        else if (a1 == OLIVE_MOD_APPS) { mod_phys = g_apps_mod_phys; mod_size = g_apps_mod_size; }
-        else return OLIVE_ERR_NOTFOUND;
-        if (mod_phys == 0) return OLIVE_ERR_NOTFOUND;
+        if (!lookup_boot_module(a1, &mod_phys, &mod_size)) return OLIVE_ERR_NOTFOUND;
         if (a3 < mod_size) return OLIVE_ERR_NOMEM;
         if (!copy_to_user(proc, a2, phys_to_virt(mod_phys), (usize)mod_size)) {
             return OLIVE_ERR_FAULT;
@@ -1255,10 +1283,13 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
     }
 
     case SYS_STORAGE_CTL: {
-        CapSlot s;
-        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_READ, &s);
-        if (rc != OLIVE_OK) return rc;
         u32 op = (u32)a1;
+        bool is_mut = (op >= OLIVE_STOR_OP_WRITE);
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO,
+                                  is_mut ? RIGHT_WRITE : RIGHT_READ, &s);
+        if (rc != OLIVE_OK) return rc;
+
         if (op == OLIVE_STOR_OP_LIST) {
             OliveStorListReq req;
             if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
@@ -1282,7 +1313,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
             req.path[sizeof(req.path) - 1] = 0;
             u32 max_l = req.max_len;
             if (max_l == 0) return 0;
-            if (max_l > 16384U) max_l = 16384U;
+            if (max_l > 65536U) max_l = 65536U;
             u8 *buf = (u8 *)kzalloc(max_l);
             if (!buf) return OLIVE_ERR_NOMEM;
             i64 got = blk_read_file(req.vol_id, req.path, req.offset, buf, max_l);
@@ -1292,6 +1323,101 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
             }
             kfree(buf);
             return got;
+        }
+        if (op == OLIVE_STOR_OP_DISK_LAYOUT) {
+            OliveStorLayoutReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            OliveDiskLayout *lay = (OliveDiskLayout *)kzalloc(sizeof(OliveDiskLayout));
+            if (!lay) return OLIVE_ERR_NOMEM;
+            i64 lrc = blk_disk_layout(req.dev_id, lay);
+            if (lrc == OLIVE_OK && !copy_to_user(proc, req.layout_ptr, lay, sizeof(*lay))) {
+                kfree(lay);
+                return OLIVE_ERR_FAULT;
+            }
+            kfree(lay);
+            return lrc;
+        }
+        if (op == OLIVE_STOR_OP_STAT) {
+            OliveStorStatReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            req.path[sizeof(req.path) - 1] = 0;
+            OliveDirEntry ent;
+            i64 src = blk_stat_path(req.vol_id, req.path, &ent);
+            if (src == OLIVE_OK && !copy_to_user(proc, req.entry_ptr, &ent, sizeof(ent))) {
+                return OLIVE_ERR_FAULT;
+            }
+            return src;
+        }
+        if (op == OLIVE_STOR_OP_WRITE) {
+            OliveStorWriteReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            req.path[sizeof(req.path) - 1] = 0;
+            if (req.len > 65536U) return OLIVE_ERR_INVAL;
+            u8 *buf = NULL;
+            if (req.len > 0) {
+                buf = (u8 *)kmalloc(req.len);
+                if (!buf) return OLIVE_ERR_NOMEM;
+                if (!copy_from_user(proc, buf, req.buf_ptr, req.len)) {
+                    kfree(buf);
+                    return OLIVE_ERR_FAULT;
+                }
+            }
+            i64 wrc = blk_write_file(req.vol_id, req.path, req.offset, buf, req.len, req.flags);
+            if (buf) kfree(buf);
+            return wrc;
+        }
+        if (op == OLIVE_STOR_OP_MKDIR) {
+            OliveStorPathReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            req.path[sizeof(req.path) - 1] = 0;
+            return blk_mkdir(req.vol_id, req.path);
+        }
+        if (op == OLIVE_STOR_OP_UNLINK) {
+            OliveStorPathReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            req.path[sizeof(req.path) - 1] = 0;
+            return blk_unlink(req.vol_id, req.path);
+        }
+        if (op == OLIVE_STOR_OP_RENAME) {
+            OliveStorRenameReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            req.old_path[sizeof(req.old_path) - 1] = 0;
+            req.new_path[sizeof(req.new_path) - 1] = 0;
+            return blk_rename(req.vol_id, req.old_path, req.new_path);
+        }
+        if (op == OLIVE_STOR_OP_SYNC) {
+            OliveStorSyncReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            return blk_sync(req.vol_id, req.dev_id);
+        }
+        if (op == OLIVE_STOR_OP_PART_CREATE) {
+            OlivePartCreateReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            req.name[sizeof(req.name) - 1] = 0;
+            req.label[sizeof(req.label) - 1] = 0;
+            return blk_part_create(&req);
+        }
+        if (op == OLIVE_STOR_OP_PART_DELETE) {
+            OlivePartTargetReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            return blk_part_delete(req.dev_id, req.part_idx);
+        }
+        if (op == OLIVE_STOR_OP_PART_FORMAT) {
+            OlivePartFormatReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            req.label[sizeof(req.label) - 1] = 0;
+            return blk_part_format(&req);
+        }
+        if (op == OLIVE_STOR_OP_INIT_GPT) {
+            OliveInitGptReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            req.data_label[sizeof(req.data_label) - 1] = 0;
+            return blk_init_blank_gpt(&req);
+        }
+        if (op == OLIVE_STOR_OP_RESCAN) {
+            OlivePartTargetReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            return blk_rescan_device(req.dev_id);
         }
         return OLIVE_ERR_INVAL;
     }

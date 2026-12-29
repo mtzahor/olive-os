@@ -124,10 +124,15 @@ typedef struct {
     i64 (*fs_mkdir)(void *ctx, const char *name);
     i64 (*fs_chmod)(void *ctx, const char *name, u16 mode);
 
-    /* Read-only mounted FAT32 storage volumes (/mnt/vol0/...) */
+    /* Mounted FAT32 storage volumes (/mnt/vol0/..., /mnt/olive/...) */
     i32 (*stor_info)(void *ctx, OliveStorageInfo *out);
     i32 (*stor_list)(void *ctx, u32 vol_id, const char *path, OliveDirEntry *out, i32 max_entries);
     i64 (*stor_read)(void *ctx, u32 vol_id, const char *path, u64 offset, void *buf, usize max_len);
+    i64 (*stor_write)(void *ctx, u32 vol_id, const char *path, u64 offset, const void *buf, usize len, u32 flags);
+    i64 (*stor_mkdir)(void *ctx, u32 vol_id, const char *path);
+    i64 (*stor_unlink)(void *ctx, u32 vol_id, const char *path);
+    i64 (*stor_rename)(void *ctx, u32 vol_id, const char *old_path, const char *new_path);
+    i64 (*stor_sync)(void *ctx, u32 vol_id, u32 dev_id);
 
     /* System telemetry & actions */
     bool (*get_sysinfo)(void *ctx, OliveSysInfo *out);
