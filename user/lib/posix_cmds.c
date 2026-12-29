@@ -1250,9 +1250,9 @@ static i32 cmd_sed(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshB
     const char *sp = script;
     if (psh_isdigit(*sp)) {
         addr = 0;
-        while (psh_isdigit(*sp)) { addr = addr * 10 + (*sp - '0'); sp++; }
+        while (psh_isdigit(*sp)) { if (addr < 1000000000LL) addr = addr * 10 + (*sp - '0'); sp++; }
     }
-    char cmd = *sp++;
+    char cmd = *sp ? *sp++ : 0;
     char pat[128], rep[128]; pat[0] = 0; rep[0] = 0;
     bool global = false, icase = false, print_sub = false;
     if (cmd == 's' && *sp) {
@@ -1345,12 +1345,12 @@ static i32 cmd_cut(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshB
         } else if (argv[i][1] == 'c' || argv[i][1] == 'b') {
             const char *cs = argv[i][2] ? argv[i] + 2 : (i + 1 < argc ? argv[++i] : "1");
             cstart = 0;
-            while (psh_isdigit(*cs)) { cstart = cstart * 10 + (*cs - '0'); cs++; }
+            while (psh_isdigit(*cs)) { if (cstart < 100000) cstart = cstart * 10 + (*cs - '0'); cs++; }
             if (*cs == '-') {
                 if (cstart == 0) cstart = 1;
                 cs++;
                 cend = 0;
-                while (psh_isdigit(*cs)) { cend = cend * 10 + (*cs - '0'); cs++; }
+                while (psh_isdigit(*cs)) { if (cend < 100000) cend = cend * 10 + (*cs - '0'); cs++; }
                 if (cend == 0) cend = 99999;
             } else cend = cstart;
         }
@@ -1488,15 +1488,27 @@ static i32 cmd_sort(PosixShell *sh, int argc, char **argv, const PshBuf *in, Psh
                     usize k = 0; bool neg = false;
                     while (k < lens[a] && psh_isspace(sa[k])) k++;
                     if (k < lens[a] && (sa[k] == '-' || sa[k] == '+')) { neg = (sa[k] == '-'); k++; }
-                    while (k < lens[a] && psh_isdigit(sa[k])) { va = va * 10 + (sa[k] - '0'); k++; }
-                    if (neg) va = -va;
+                    u64 mag = 0;
+                    while (k < lens[a] && psh_isdigit(sa[k])) {
+                        u64 d = (u64)(sa[k] - '0');
+                        if (mag > (0x7FFFFFFFFFFFFFFFULL - d) / 10ULL) mag = 0x7FFFFFFFFFFFFFFFULL;
+                        else mag = mag * 10ULL + d;
+                        k++;
+                    }
+                    va = neg ? -(i64)mag : (i64)mag;
                 }
                 {
                     usize k = 0; bool neg = false;
                     while (k < lens[b] && psh_isspace(sb[k])) k++;
                     if (k < lens[b] && (sb[k] == '-' || sb[k] == '+')) { neg = (sb[k] == '-'); k++; }
-                    while (k < lens[b] && psh_isdigit(sb[k])) { vb = vb * 10 + (sb[k] - '0'); k++; }
-                    if (neg) vb = -vb;
+                    u64 mag = 0;
+                    while (k < lens[b] && psh_isdigit(sb[k])) {
+                        u64 d = (u64)(sb[k] - '0');
+                        if (mag > (0x7FFFFFFFFFFFFFFFULL - d) / 10ULL) mag = 0x7FFFFFFFFFFFFFFFULL;
+                        else mag = mag * 10ULL + d;
+                        k++;
+                    }
+                    vb = neg ? -(i64)mag : (i64)mag;
                 }
                 c = (va > vb) ? 1 : (va < vb ? -1 : 0);
                 if (c == 0) {
@@ -1800,7 +1812,7 @@ static i32 cmd_awk(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshB
         while (*d && *d != '$') d++;
         if (*d == '$') {
             d++; sum_col = 0;
-            while (psh_isdigit(*d)) { sum_col = sum_col * 10 + (*d - '0'); d++; }
+            while (psh_isdigit(*d)) { if (sum_col < 1000) sum_col = sum_col * 10 + (*d - '0'); d++; }
             if (sum_col == 0) sum_col = 1;
         }
         has_end_print = true;
@@ -1808,7 +1820,7 @@ static i32 cmd_awk(PosixShell *sh, int argc, char **argv, const PshBuf *in, PshB
         const char *d = p; while (*d && *d != '$') d++;
         if (*d == '$') {
             d++; print_col = 0;
-            while (psh_isdigit(*d)) { print_col = print_col * 10 + (*d - '0'); d++; }
+            while (psh_isdigit(*d)) { if (print_col < 1000) print_col = print_col * 10 + (*d - '0'); d++; }
         }
     } else if (psh_strncmp(p, "{print NR", 9) == 0) {
         print_col = -2;

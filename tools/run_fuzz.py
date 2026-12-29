@@ -220,6 +220,14 @@ def ensure_seeds(name: str) -> Path:
             b"man vi | head -n 5\n"
             b"vi -c 'a hello' -c '1s/hello/world/' -c 'wq' /tmp/f\n"
         )
+        (sdir / "for_glob.sh").write_bytes(
+            b"for n in $(seq 1 40); do echo x > /tmp/f$n; done\n"
+            b"for f in a b /tmp/*; do echo $f; done | wc -l\n"
+            b"printf '99999999999999999999\\n1\\n' | sort -n | head -n 1\n"
+            b"echo abc | cut -c 99999999999-99999999999\n"
+            b"echo abc | sed 99999999999999999999p\n"
+            b"echo 1 2 | awk '{print $99999999999}'\n"
+        )
     elif name == "vi_man":
         (sdir / "roff.1").write_bytes(
             b"\x01.TH DEMO 1\n.SH NAME\ndemo \\- sample\n.SH DESCRIPTION\n"

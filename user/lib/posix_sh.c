@@ -498,6 +498,8 @@ void psh_init(PosixShell *sh, const PosixShOps *ops) {
     sh->steps = 0;
     sh->depth = 0;
     sh->alias_depth = 0;
+    sh->compound_depth = 0;
+    sh->expand_depth = 0;
     sh->in_pipeline = false;
     sh->suppress_out_emit = false;
     sh->boot_ns = sh->ops.get_time_ns ? sh->ops.get_time_ns(sh->ops.ctx) : 0;
@@ -1154,7 +1156,7 @@ static bool rx_match_seq(const char *pat, const char *pat_end,
         /* Advance next past atom without matching */
         if (*pat == '[') {
             next = pat + 1;
-            if (*next == '^') next++;
+            if (next < pat_end && *next == '^') next++;
             bool first = true;
             while (next < pat_end && (*next != ']' || first)) {
                 first = false;
@@ -1622,6 +1624,9 @@ static void expand_word_into(PosixShell *sh, const char *src, usize slen,
     usize i = 0, op = 0;
     bool in_sq = false, in_dq = false;
     if (had_unquoted_glob) *had_unquoted_glob = false;
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (sh->expand_depth >= PSH_MAX_EXPAND_DEPTH) return;
 
     /* Leading tilde expansion */
     if (slen > 0 && src[0] == '~' && (slen == 1 || src[1] == '/')) {
@@ -1704,7 +1709,9 @@ static void expand_word_into(PosixShell *sh, const char *src, usize slen,
                 usize en = elen < sizeof(raw_expr) - 1 ? elen : sizeof(raw_expr) - 1;
                 psh_memcpy(raw_expr, src + start, en);
                 raw_expr[en] = 0;
+                sh->expand_depth++;
                 expand_word_into(sh, raw_expr, en, exp_expr, sizeof(exp_expr), NULL);
+                sh->expand_depth--;
                 bool ok = false;
                 i64 val = psh_eval_arith(sh, exp_expr, &ok);
                 if (ok) {
@@ -1985,10 +1992,12 @@ static bool is_valid_assign(const char *raw, usize raw_len, char *name_out, usiz
 }
 
 /* Expand unquoted glob against unified VFS */
-static void push_arg_pool(char *pool, usize *pp, usize pool_cap, char **argv, int *argc, const char *s) {
-    if (*argc >= (int)PSH_MAX_ARGS) return;
+static void push_arg_pool(char *pool, usize *pp, usize pool_cap,
+                          char **argv, int *argc, int argv_cap, const char *s) {
+    if (!pool || !pp || !argv || !argc || !s) return;
+    if (*argc < 0 || *argc >= argv_cap) return;
     usize n = psh_strlen(s);
-    if (*pp + n + 1 >= pool_cap) return;
+    if (n >= pool_cap || *pp >= pool_cap - n) return;
     argv[*argc] = pool + *pp;
     psh_memcpy(pool + *pp, s, n);
     pool[*pp + n] = 0;
@@ -1998,7 +2007,7 @@ static void push_arg_pool(char *pool, usize *pp, usize pool_cap, char **argv, in
 
 static void expand_glob_push(PosixShell *sh, const char *pat,
                              char *pool, usize *pp, usize pool_cap,
-                             char **argv, int *argc) {
+                             char **argv, int *argc, int argv_cap) {
     /* Split into directory and basename pattern */
     const char *last_slash = NULL;
     for (const char *p = pat; *p; p++) if (*p == '/') last_slash = p;
@@ -2023,6 +2032,7 @@ static void expand_glob_push(PosixShell *sh, const char *pat,
     i32 cnt = psh_vfs_list_dir(sh, abs_dir, sh->vfs_list_cache, PSH_MAX_STOR_ENTS);
     int matched = 0;
     for (i32 i = 0; i < cnt; i++) {
+        if (*argc >= argv_cap) break;
         const char *name = sh->vfs_list_cache[i].name;
         if (name[0] == '.' && bpat[0] != '.') continue;
         if (psh_glob_match(bpat, name)) {
@@ -2035,16 +2045,25 @@ static void expand_glob_push(PosixShell *sh, const char *pat,
             } else {
                 psh_copy_lim(full, name, sizeof(full));
             }
-            push_arg_pool(pool, pp, pool_cap, argv, argc, full);
+            push_arg_pool(pool, pp, pool_cap, argv, argc, argv_cap, full);
             matched++;
         }
     }
-    if (matched == 0) push_arg_pool(pool, pp, pool_cap, argv, argc, pat);
+    if (matched == 0) push_arg_pool(pool, pp, pool_cap, argv, argc, argv_cap, pat);
 }
 
 /* ==================== Compound Command Executor ==================== */
 
 static i32 exec_list(PosixShell *sh, const char *p, const PshBuf *in, PshBuf *out, PshBuf *err);
+
+static i32 exec_compound_list(PosixShell *sh, const char *body,
+                              const PshBuf *in, PshBuf *out, PshBuf *err) {
+    if (sh->compound_depth >= PSH_MAX_COMPOUND_DEPTH) return 1;
+    sh->compound_depth++;
+    i32 rc = exec_list(sh, body, in, out, err);
+    sh->compound_depth--;
+    return rc;
+}
 
 static void copy_slice(char *dst, usize cap, const char *s, const char *e) {
     usize n = (e > s) ? (usize)(e - s) : 0;
@@ -2105,7 +2124,7 @@ static bool exec_compound(PosixShell *sh, const char *src, const PshBuf *in, Psh
         }
         char body[768];
         copy_slice(body, sizeof(body), start, p);
-        *out_rc = exec_list(sh, body, in, out, err);
+        *out_rc = exec_compound_list(sh, body, in, out, err);
         return true;
     }
 
@@ -2125,11 +2144,11 @@ static bool exec_compound(PosixShell *sh, const char *src, const PshBuf *in, Psh
             const char *bend = find_matching_kw(p, "if", NULL, NULL, "fi", "elif", "else", &bhit);
             if (!done_branch) {
                 PshBuf *silent = NULL; (void)silent;
-                i32 crc = exec_list(sh, cond_s, in, out, err);
+                i32 crc = exec_compound_list(sh, cond_s, in, out, err);
                 if (crc == 0) {
                     char body[512];
                     copy_slice(body, sizeof(body), p, bend);
-                    rc = exec_list(sh, body, in, out, err);
+                    rc = exec_compound_list(sh, body, in, out, err);
                     done_branch = true;
                 }
             }
@@ -2141,7 +2160,7 @@ static bool exec_compound(PosixShell *sh, const char *src, const PshBuf *in, Psh
                 if (!done_branch) {
                     char body[512];
                     copy_slice(body, sizeof(body), p, fpos);
-                    rc = exec_list(sh, body, in, out, err);
+                    rc = exec_compound_list(sh, body, in, out, err);
                 }
                 break;
             }
@@ -2189,30 +2208,31 @@ static bool exec_compound(PosixShell *sh, const char *src, const PshBuf *in, Psh
         /* Expand list items (or iterate $@ when `in` is omitted) */
         char item_pool[512];
         char *items[32];
+        int items_cap = (int)(sizeof(items) / sizeof(items[0]));
         int nitems = 0;
         usize pp = 0;
         if (!has_in) {
-            for (u32 pi = 0; pi < sh->pos.count && nitems < 32; pi++) {
-                push_arg_pool(item_pool, &pp, sizeof(item_pool), items, &nitems, sh->pos.args[pi]);
+            for (u32 pi = 0; pi < sh->pos.count && nitems < items_cap; pi++) {
+                push_arg_pool(item_pool, &pp, sizeof(item_pool), items, &nitems, items_cap, sh->pos.args[pi]);
             }
         } else {
             const char *ip = items_raw;
-            while (*ip && nitems < 32) {
+            while (*ip && nitems < items_cap) {
                 const char *ws = NULL; usize wl = 0;
                 ip = scan_word(ip, &ws, &wl);
                 if (wl == 0) { ip = skip_hws(ip); if (*ip == ';') { ip++; continue; } break; }
                 char exp[PSH_VAR_VAL_MAX];
                 bool had_glob = false;
                 expand_word_into(sh, ws, wl, exp, sizeof(exp), &had_glob);
-                if (had_glob) expand_glob_push(sh, exp, item_pool, &pp, sizeof(item_pool), items, &nitems);
-                else push_arg_pool(item_pool, &pp, sizeof(item_pool), items, &nitems, exp);
+                if (had_glob) expand_glob_push(sh, exp, item_pool, &pp, sizeof(item_pool), items, &nitems, items_cap);
+                else push_arg_pool(item_pool, &pp, sizeof(item_pool), items, &nitems, items_cap, exp);
             }
         }
 
         i32 rc = 0;
         for (int i = 0; i < nitems && i < (int)PSH_MAX_LOOP_ITERS; i++) {
             if (vname[0]) psh_var_set(sh, vname, items[i], 0);
-            rc = exec_list(sh, body, in, out, err);
+            rc = exec_compound_list(sh, body, in, out, err);
             if (sh->flow == PSH_FLOW_BREAK) {
                 if (sh->flow_count <= 1) sh->flow = PSH_FLOW_NONE;
                 else sh->flow_count--;
@@ -2245,10 +2265,10 @@ static bool exec_compound(PosixShell *sh, const char *src, const PshBuf *in, Psh
         i32 rc = 0;
         for (u32 it = 0; it < PSH_MAX_LOOP_ITERS; it++) {
             if (++sh->steps > PSH_MAX_STEPS) break;
-            i32 crc = exec_list(sh, cond_s, in, out, err);
+            i32 crc = exec_compound_list(sh, cond_s, in, out, err);
             bool run = is_until ? (crc != 0) : (crc == 0);
             if (!run || sh->flow != PSH_FLOW_NONE) break;
-            rc = exec_list(sh, body, in, out, err);
+            rc = exec_compound_list(sh, body, in, out, err);
             if (sh->flow == PSH_FLOW_BREAK) {
                 if (sh->flow_count <= 1) sh->flow = PSH_FLOW_NONE;
                 else sh->flow_count--;
@@ -2318,7 +2338,7 @@ static bool exec_compound(PosixShell *sh, const char *src, const PshBuf *in, Psh
             if (matched) {
                 char body[512];
                 copy_slice(body, sizeof(body), bstart, bend);
-                rc = exec_list(sh, body, in, out, err);
+                rc = exec_compound_list(sh, body, in, out, err);
                 break;
             }
         }
@@ -2520,8 +2540,9 @@ static i32 exec_simple_str(PosixShell *sh, const char *raw_seg,
             }
         }
 
-        if (had_glob) expand_glob_push(sh, exp, fr->arg_pool, &pp, PSH_ARG_BUF_MAX, argv, &argc);
-        else push_arg_pool(fr->arg_pool, &pp, PSH_ARG_BUF_MAX, argv, &argc, exp);
+        int argv_cap = (int)(sizeof(argv) / sizeof(argv[0]));
+        if (had_glob) expand_glob_push(sh, exp, fr->arg_pool, &pp, PSH_ARG_BUF_MAX, argv, &argc, argv_cap);
+        else push_arg_pool(fr->arg_pool, &pp, PSH_ARG_BUF_MAX, argv, &argc, argv_cap, exp);
     }
 
     /* Assignment-only statement */
@@ -2796,6 +2817,8 @@ i32 psh_exec(PosixShell *sh, const char *line) {
     sh->steps = 0;
     sh->depth = 0;
     sh->alias_depth = 0;
+    sh->compound_depth = 0;
+    sh->expand_depth = 0;
     sh->flow = PSH_FLOW_NONE;
     sh->flow_count = 0;
     sh->suppress_out_emit = false;

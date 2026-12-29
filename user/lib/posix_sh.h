@@ -20,7 +20,9 @@
 #define PSH_MAX_ARGS       64U
 #define PSH_ARG_BUF_MAX    2048U
 #define PSH_MAX_PIPE       8U
-#define PSH_MAX_DEPTH      6U
+#define PSH_MAX_DEPTH          6U
+#define PSH_MAX_COMPOUND_DEPTH 12U
+#define PSH_MAX_EXPAND_DEPTH   8U
 #define PSH_MAX_LOOP_ITERS 512U
 #define PSH_MAX_STEPS      4096U
 #define PSH_MAX_PATH       128U
@@ -168,6 +170,8 @@ typedef struct PosixShell {
     u32      steps;
     u32      depth;
     u32      alias_depth;
+    u32      compound_depth;
+    u32      expand_depth;
     bool     in_pipeline;
     bool     suppress_out_emit;
     u64      boot_ns;
