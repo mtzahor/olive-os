@@ -20,25 +20,45 @@ static u32 be32_u(const u8 *p) {
     return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
 }
 
-static i64 ramfs_send_op(u64 tag, const void *data, usize len) {
+static bool msg_data_eq(const OliveMsg *rx, const char *s) {
+    usize slen = u_strlen(s);
+    if (rx->data_len != slen) return false;
+    for (usize i = 0; i < slen; i++) {
+        if (rx->data[i] != (u8)s[i]) return false;
+    }
+    return true;
+}
+
+static i64 ramfs_err_code(const OliveMsg *rx) {
+    if (msg_data_eq(rx, "permission denied")) return OLIVE_ERR_ACCESS;
+    if (msg_data_eq(rx, "not found")) return OLIVE_ERR_NOTFOUND;
+    if (msg_data_eq(rx, "is a dir") || msg_data_eq(rx, "not empty") ||
+        msg_data_eq(rx, "exists") || msg_data_eq(rx, "bad name") ||
+        msg_data_eq(rx, "bad req")) {
+        return OLIVE_ERR_INVAL;
+    }
+    return -1;
+}
+
+static i64 ramfs_send_op(u32 caller, u32 op, const void *data, usize len) {
     OliveMsg msg;
     g_memset(&msg, 0, sizeof(msg));
-    msg.tag = tag;
+    msg.tag = RAMFS_MAKE_TAG(op, caller);
     if (len > OLIVE_MSG_MAX_DATA) len = OLIVE_MSG_MAX_DATA;
     msg.data_len = (u32)len;
     if (len > 0) g_memcpy(msg.data, data, len);
     return sys_chan_send(INIT_CAP_RAMFS, &msg);
 }
 
-i64 ramfs_list_ex(RamfsEntry *out, i32 max_entries) {
+i64 ramfs_list_ex(u32 caller, RamfsEntry *out, i32 max_entries) {
     if (!g_has_ramfs || !out || max_entries <= 0) return 0;
-    if (ramfs_send_op(RAMFS_OP_LIST_EX, NULL, 0) != OLIVE_OK) return -1;
+    if (ramfs_send_op(caller, RAMFS_OP_LIST_EX, NULL, 0) != OLIVE_OK) return -1;
     i32 cnt = 0;
     for (;;) {
         OliveMsg rx;
         if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK) return -1;
         if (rx.tag == RAMFS_TAG_DONE) break;
-        if (rx.tag == RAMFS_TAG_ERR) return -1;
+        if (rx.tag == RAMFS_TAG_ERR) return ramfs_err_code(&rx);
         if (rx.tag == RAMFS_TAG_RESP && rx.data_len >= sizeof(RamfsEntry) && cnt < max_entries) {
             g_memcpy(&out[cnt], rx.data, sizeof(RamfsEntry));
             out[cnt].name[RAMFS_MAX_NAME - 1] = 0;
@@ -48,11 +68,11 @@ i64 ramfs_list_ex(RamfsEntry *out, i32 max_entries) {
     return cnt;
 }
 
-i64 ramfs_list_names(char names[][24], u32 sizes[], i32 max_files) {
+i64 ramfs_list_names(u32 caller, char names[][24], u32 sizes[], i32 max_files) {
     if (!g_has_ramfs || max_files <= 0) return 0;
     static RamfsEntry s_ents[RAMFS_MAX_FILES];
-    i64 total = ramfs_list_ex(s_ents, RAMFS_MAX_FILES);
-    if (total < 0) return -1;
+    i64 total = ramfs_list_ex(caller, s_ents, RAMFS_MAX_FILES);
+    if (total < 0) return total;
     i32 cnt = 0;
     for (i64 i = 0; i < total && cnt < max_files; i++) {
         if (s_ents[i].flags & RAMFS_FLAG_DIR) continue;
@@ -63,15 +83,15 @@ i64 ramfs_list_names(char names[][24], u32 sizes[], i32 max_files) {
     return cnt;
 }
 
-i64 ramfs_read_file(const char *name, char *out, usize cap) {
+i64 ramfs_read_file(u32 caller, const char *name, char *out, usize cap) {
     if (!g_has_ramfs || cap < 2) return -1;
-    if (ramfs_send_op(RAMFS_OP_READ, name, u_strlen(name)) != OLIVE_OK) return -1;
+    if (ramfs_send_op(caller, RAMFS_OP_READ, name, u_strlen(name)) != OLIVE_OK) return -1;
     usize pos = 0;
     for (;;) {
         OliveMsg rx;
         if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK) return -1;
         if (rx.tag == RAMFS_TAG_DONE) break;
-        if (rx.tag == RAMFS_TAG_ERR) return -1;
+        if (rx.tag == RAMFS_TAG_ERR) return ramfs_err_code(&rx);
         if (rx.tag == RAMFS_TAG_RESP) {
             usize copy = rx.data_len;
             if (pos + copy >= cap) copy = cap - 1 - pos;
@@ -82,7 +102,7 @@ i64 ramfs_read_file(const char *name, char *out, usize cap) {
     return (i64)pos;
 }
 
-i64 ramfs_write_file(const char *name, const char *data, usize len) {
+i64 ramfs_write_file(u32 caller, const char *name, const char *data, usize len) {
     if (!g_has_ramfs) return -1;
     usize nlen = u_strlen(name);
     if (nlen == 0 || nlen >= RAMFS_MAX_NAME) return -1;
@@ -93,9 +113,10 @@ i64 ramfs_write_file(const char *name, const char *data, usize len) {
     pkt[0] = (u8)nlen;
     g_memcpy(pkt + 1, name, nlen);
     if (first > 0) g_memcpy(pkt + 1 + nlen, data, first);
-    if (ramfs_send_op(RAMFS_OP_WRITE, pkt, 1 + nlen + first) != OLIVE_OK) return -1;
+    if (ramfs_send_op(caller, RAMFS_OP_WRITE, pkt, 1 + nlen + first) != OLIVE_OK) return -1;
     OliveMsg rx;
-    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK || rx.tag != RAMFS_TAG_DONE) return -1;
+    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK) return -1;
+    if (rx.tag != RAMFS_TAG_DONE) return ramfs_err_code(&rx);
 
     usize off = first;
     while (off < len) {
@@ -104,32 +125,77 @@ i64 ramfs_write_file(const char *name, const char *data, usize len) {
         pkt[0] = (u8)nlen;
         g_memcpy(pkt + 1, name, nlen);
         g_memcpy(pkt + 1 + nlen, data + off, chunk);
-        if (ramfs_send_op(RAMFS_OP_APPEND, pkt, 1 + nlen + chunk) != OLIVE_OK) return -1;
-        if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK || rx.tag != RAMFS_TAG_DONE) return -1;
+        if (ramfs_send_op(caller, RAMFS_OP_APPEND, pkt, 1 + nlen + chunk) != OLIVE_OK) return -1;
+        if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK) return -1;
+        if (rx.tag != RAMFS_TAG_DONE) return ramfs_err_code(&rx);
         off += chunk;
     }
     return OLIVE_OK;
 }
 
-i64 ramfs_remove_file(const char *name) {
+i64 ramfs_write_file_mode(u32 caller, const char *name, const char *data, usize len, u16 mode) {
     if (!g_has_ramfs) return -1;
-    if (ramfs_send_op(RAMFS_OP_REMOVE, name, u_strlen(name)) != OLIVE_OK) return -1;
+    usize nlen = u_strlen(name);
+    if (nlen == 0 || nlen >= RAMFS_MAX_NAME || nlen + 3 >= OLIVE_MSG_MAX_DATA) return -1;
+    usize max_first = OLIVE_MSG_MAX_DATA - 3 - nlen;
+    usize first = len < max_first ? len : max_first;
+
+    u8 pkt[OLIVE_MSG_MAX_DATA];
+    pkt[0] = (u8)(mode & 0xFFU);
+    pkt[1] = (u8)((mode >> 8) & 0xFFU);
+    pkt[2] = (u8)nlen;
+    g_memcpy(pkt + 3, name, nlen);
+    if (first > 0) g_memcpy(pkt + 3 + nlen, data, first);
+    if (ramfs_send_op(caller, RAMFS_OP_WRITE_MODE, pkt, 3 + nlen + first) != OLIVE_OK) return -1;
     OliveMsg rx;
-    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK || rx.tag != RAMFS_TAG_DONE) return -1;
+    i64 src = sys_chan_recv(INIT_CAP_RAMFS, &rx);
+    volatile u8 *vp = (volatile u8 *)pkt;
+    for (usize zi = 0; zi < sizeof(pkt); zi++) vp[zi] = 0;
+    if (src != OLIVE_OK) return -1;
+    if (rx.tag != RAMFS_TAG_DONE) return ramfs_err_code(&rx);
+
+    usize max_chunk = OLIVE_MSG_MAX_DATA - 1 - nlen;
+    usize off = first;
+    while (off < len) {
+        usize chunk = len - off;
+        if (chunk > max_chunk) chunk = max_chunk;
+        pkt[0] = (u8)nlen;
+        g_memcpy(pkt + 1, name, nlen);
+        g_memcpy(pkt + 1 + nlen, data + off, chunk);
+        if (ramfs_send_op(caller, RAMFS_OP_APPEND, pkt, 1 + nlen + chunk) != OLIVE_OK) {
+            for (usize zi = 0; zi < sizeof(pkt); zi++) vp[zi] = 0;
+            return -1;
+        }
+        src = sys_chan_recv(INIT_CAP_RAMFS, &rx);
+        for (usize zi = 0; zi < sizeof(pkt); zi++) vp[zi] = 0;
+        if (src != OLIVE_OK) return -1;
+        if (rx.tag != RAMFS_TAG_DONE) return ramfs_err_code(&rx);
+        off += chunk;
+    }
     return OLIVE_OK;
 }
 
-i64 ramfs_mkdir(const char *name) {
+i64 ramfs_remove_file(u32 caller, const char *name) {
+    if (!g_has_ramfs) return -1;
+    if (ramfs_send_op(caller, RAMFS_OP_REMOVE, name, u_strlen(name)) != OLIVE_OK) return -1;
+    OliveMsg rx;
+    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK) return -1;
+    if (rx.tag != RAMFS_TAG_DONE) return ramfs_err_code(&rx);
+    return OLIVE_OK;
+}
+
+i64 ramfs_mkdir(u32 caller, const char *name) {
     if (!g_has_ramfs) return -1;
     usize nlen = u_strlen(name);
     if (nlen == 0 || nlen >= RAMFS_MAX_NAME) return -1;
-    if (ramfs_send_op(RAMFS_OP_MKDIR, name, nlen) != OLIVE_OK) return -1;
+    if (ramfs_send_op(caller, RAMFS_OP_MKDIR, name, nlen) != OLIVE_OK) return -1;
     OliveMsg rx;
-    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK || rx.tag != RAMFS_TAG_DONE) return -1;
+    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK) return -1;
+    if (rx.tag != RAMFS_TAG_DONE) return ramfs_err_code(&rx);
     return OLIVE_OK;
 }
 
-i64 ramfs_chmod(const char *name, u16 mode) {
+i64 ramfs_chmod(u32 caller, const char *name, u16 mode) {
     if (!g_has_ramfs) return -1;
     usize nlen = u_strlen(name);
     if (nlen == 0 || nlen >= RAMFS_MAX_NAME || nlen + 2 > OLIVE_MSG_MAX_DATA) return -1;
@@ -137,9 +203,10 @@ i64 ramfs_chmod(const char *name, u16 mode) {
     pkt[0] = (u8)(mode & 0xFFU);
     pkt[1] = (u8)((mode >> 8) & 0xFFU);
     g_memcpy(pkt + 2, name, nlen);
-    if (ramfs_send_op(RAMFS_OP_CHMOD, pkt, 2 + nlen) != OLIVE_OK) return -1;
+    if (ramfs_send_op(caller, RAMFS_OP_CHMOD, pkt, 2 + nlen) != OLIVE_OK) return -1;
     OliveMsg rx;
-    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK || rx.tag != RAMFS_TAG_DONE) return -1;
+    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK) return -1;
+    if (rx.tag != RAMFS_TAG_DONE) return ramfs_err_code(&rx);
     return OLIVE_OK;
 }
 
@@ -337,15 +404,6 @@ static void host_send_msg_reliable(AppId id, u64 tag, const void *payload, usize
         sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
         sys_sleep_ms(2);
     }
-}
-
-static bool is_wifi_secret_path(const char *path) {
-    if (!path) return false;
-    while (*path == '/') path++;
-    const char *sec = "etc/wifi.conf";
-    usize i = 0;
-    while (sec[i] && path[i] == sec[i]) i++;
-    return sec[i] == 0 && path[i] == 0;
 }
 
 static void host_sync_shm_telemetry(HostedApp *a, AppId id) {
@@ -739,9 +797,10 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
     case RPC_FS_LIST:
         if (!meta->needs_fs || !g_has_ramfs) break;
         {
+            u32 caller = RAMFS_CALLER_APP(id);
             char names[RAMFS_MAX_FILES][24];
             u32 sizes[RAMFS_MAX_FILES];
-            i64 cnt = ramfs_list_names(names, sizes, RAMFS_MAX_FILES);
+            i64 cnt = ramfs_list_names(caller, names, sizes, RAMFS_MAX_FILES);
             if (cnt < 0) { rep.status = (i32)cnt; break; }
             /* Pack into shm->rpc_buf as NUL-separated records? Better: simple struct array */
             usize pos = 0;
@@ -763,16 +822,12 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
 
     case RPC_FS_READ:
         if (!meta->needs_fs || !g_has_ramfs) break;
-        if (is_wifi_secret_path(req.arg) && id != APP_WIFI) {
-            rep.status = OLIVE_ERR_ACCESS;
-            g_strcpy_lim(rep.err, "restricted", sizeof(rep.err));
-            break;
-        }
         {
-            i64 n = ramfs_read_file(req.arg, (char *)a->shm->rpc_buf, OLIVE_RPC_BUF_SZ - 1);
+            u32 caller = RAMFS_CALLER_APP(id);
+            i64 n = ramfs_read_file(caller, req.arg, (char *)a->shm->rpc_buf, OLIVE_RPC_BUF_SZ - 1);
             if (n < 0) {
-                rep.status = OLIVE_ERR_NOTFOUND;
-                g_strcpy_lim(rep.err, "file not found", sizeof(rep.err));
+                rep.status = (i32)n;
+                g_strcpy_lim(rep.err, n == OLIVE_ERR_ACCESS ? "permission denied" : "file not found", sizeof(rep.err));
             } else {
                 a->shm->rpc_buf[n] = 0;
                 a->shm->rpc_len = (u32)n;
@@ -784,43 +839,59 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
 
     case RPC_FS_WRITE:
         if (!meta->needs_fs || !g_has_ramfs) break;
-        if (is_wifi_secret_path(req.arg) && id != APP_WIFI) {
-            rep.status = OLIVE_ERR_ACCESS;
-            g_strcpy_lim(rep.err, "restricted", sizeof(rep.err));
-            break;
-        }
         {
+            u32 caller = RAMFS_CALLER_APP(id);
             usize wlen = req.len;
             if (wlen > OLIVE_RPC_BUF_SZ) wlen = OLIVE_RPC_BUF_SZ;
-            i64 rc = ramfs_write_file(req.arg, (const char *)a->shm->rpc_buf, wlen);
-            if (is_wifi_secret_path(req.arg)) {
+            i64 rc = ramfs_write_file(caller, req.arg, (const char *)a->shm->rpc_buf, wlen);
+            if (id == APP_WIFI) {
                 volatile u8 *vp = (volatile u8 *)a->shm->rpc_buf;
                 for (usize zi = 0; zi < wlen; zi++) vp[zi] = 0;
             }
             rep.status = (i32)rc;
-            if (rc != OLIVE_OK) g_strcpy_lim(rep.err, "write failed", sizeof(rep.err));
+            if (rc != OLIVE_OK) {
+                g_strcpy_lim(rep.err, rc == OLIVE_ERR_ACCESS ? "permission denied" : "write failed", sizeof(rep.err));
+            }
+        }
+        break;
+
+    case RPC_FS_WRITE_MODE:
+        if (!meta->needs_fs || !g_has_ramfs) break;
+        {
+            u32 caller = RAMFS_CALLER_APP(id);
+            u16 mode = (u16)(req.mode & 07777U);
+            usize wlen = req.len;
+            if (wlen > OLIVE_RPC_BUF_SZ) wlen = OLIVE_RPC_BUF_SZ;
+            i64 rc = ramfs_write_file_mode(caller, req.arg, (const char *)a->shm->rpc_buf, wlen, mode);
+            if ((mode & 0077U) == 0 || id == APP_WIFI) {
+                volatile u8 *vp = (volatile u8 *)a->shm->rpc_buf;
+                for (usize zi = 0; zi < wlen; zi++) vp[zi] = 0;
+            }
+            rep.status = (i32)rc;
+            if (rc != OLIVE_OK) {
+                g_strcpy_lim(rep.err, rc == OLIVE_ERR_ACCESS ? "permission denied" : "write failed", sizeof(rep.err));
+            }
         }
         break;
 
     case RPC_FS_REMOVE:
         if (!meta->needs_fs || !g_has_ramfs) break;
-        if (is_wifi_secret_path(req.arg) && id != APP_WIFI) {
-            rep.status = OLIVE_ERR_ACCESS;
-            g_strcpy_lim(rep.err, "restricted", sizeof(rep.err));
-            break;
-        }
         {
-            i64 rc = ramfs_remove_file(req.arg);
+            u32 caller = RAMFS_CALLER_APP(id);
+            i64 rc = ramfs_remove_file(caller, req.arg);
             rep.status = (i32)rc;
-            if (rc != OLIVE_OK) g_strcpy_lim(rep.err, "remove failed", sizeof(rep.err));
+            if (rc != OLIVE_OK) {
+                g_strcpy_lim(rep.err, rc == OLIVE_ERR_ACCESS ? "permission denied" : "remove failed", sizeof(rep.err));
+            }
         }
         break;
 
     case RPC_FS_LIST_EX:
         if (!meta->needs_fs || !g_has_ramfs) break;
         {
+            u32 caller = RAMFS_CALLER_APP(id);
             static RamfsEntry s_ents[RAMFS_MAX_FILES];
-            i64 cnt = ramfs_list_ex(s_ents, RAMFS_MAX_FILES);
+            i64 cnt = ramfs_list_ex(caller, s_ents, RAMFS_MAX_FILES);
             if (cnt < 0) { rep.status = (i32)cnt; break; }
             usize bytes = (usize)cnt * sizeof(RamfsEntry);
             if (bytes > OLIVE_RPC_BUF_SZ) {
@@ -838,7 +909,8 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
     case RPC_FS_MKDIR:
         if (!meta->needs_fs || !g_has_ramfs) break;
         {
-            i64 rc = ramfs_mkdir(req.arg);
+            u32 caller = RAMFS_CALLER_APP(id);
+            i64 rc = ramfs_mkdir(caller, req.arg);
             rep.status = (i32)rc;
             if (rc != OLIVE_OK) g_strcpy_lim(rep.err, "mkdir failed", sizeof(rep.err));
         }
@@ -846,15 +918,13 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
 
     case RPC_FS_CHMOD:
         if (!meta->needs_fs || !g_has_ramfs) break;
-        if (is_wifi_secret_path(req.arg) && id != APP_WIFI) {
-            rep.status = OLIVE_ERR_ACCESS;
-            g_strcpy_lim(rep.err, "restricted", sizeof(rep.err));
-            break;
-        }
         {
-            i64 rc = ramfs_chmod(req.arg, (u16)(req.len & 07777U));
+            u32 caller = RAMFS_CALLER_APP(id);
+            i64 rc = ramfs_chmod(caller, req.arg, (u16)(req.len & 07777U));
             rep.status = (i32)rc;
-            if (rc != OLIVE_OK) g_strcpy_lim(rep.err, "chmod failed", sizeof(rep.err));
+            if (rc != OLIVE_OK) {
+                g_strcpy_lim(rep.err, rc == OLIVE_ERR_ACCESS ? "permission denied" : "chmod failed", sizeof(rep.err));
+            }
         }
         break;
 

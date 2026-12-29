@@ -1,6 +1,7 @@
 #include "olive.h"
 #include <olive/ramfs.h>
 #include <olive/net.h>
+#include <olive/wm_proto.h>
 
 static u8 g_worker_stack[16384] __attribute__((aligned(16)));
 static u8 g_server_stack[16384] __attribute__((aligned(16)));
@@ -32,6 +33,82 @@ static void reap_service(u32 *proc_cap, u32 *thr_cap, const char *name) {
     u_print("[INIT] Reaped ");
     u_print(name);
     u_print("\n");
+}
+
+static bool init_msg_eq(const OliveMsg *rx, const char *s) {
+    usize slen = u_strlen(s);
+    if (rx->data_len != slen) return false;
+    for (usize i = 0; i < slen; i++) {
+        if (rx->data[i] != (u8)s[i]) return false;
+    }
+    return true;
+}
+
+static bool init_ramfs_write_mode(u32 ch, const char *name, const char *content, u16 mode) {
+    usize nlen = u_strlen(name);
+    usize clen = u_strlen(content);
+    if (nlen == 0 || nlen >= RAMFS_MAX_NAME || 3 + nlen + clen > OLIVE_MSG_MAX_DATA) return false;
+    OliveMsg tx, rx;
+    for (usize i = 0; i < sizeof(tx); i++) ((u8 *)&tx)[i] = 0;
+    tx.tag = RAMFS_OP_WRITE_MODE;
+    tx.data[0] = (u8)(mode & 0xFFU);
+    tx.data[1] = (u8)((mode >> 8) & 0xFFU);
+    tx.data[2] = (u8)nlen;
+    for (usize i = 0; i < nlen; i++) tx.data[3 + i] = (u8)name[i];
+    for (usize i = 0; i < clen; i++) tx.data[3 + nlen + i] = (u8)content[i];
+    tx.data_len = (u32)(3 + nlen + clen);
+    if (sys_chan_send(ch, &tx) != OLIVE_OK) return false;
+    return sys_chan_recv(ch, &rx) == OLIVE_OK && rx.tag == RAMFS_TAG_DONE;
+}
+
+static i64 init_ramfs_read(u32 ch, const char *name, char *out, usize cap) {
+    usize nlen = u_strlen(name);
+    if (nlen == 0 || nlen >= RAMFS_MAX_NAME || cap < 2) return -1;
+    OliveMsg tx, rx;
+    for (usize i = 0; i < sizeof(tx); i++) ((u8 *)&tx)[i] = 0;
+    tx.tag = RAMFS_OP_READ;
+    for (usize i = 0; i < nlen; i++) tx.data[i] = (u8)name[i];
+    tx.data_len = (u32)nlen;
+    if (sys_chan_send(ch, &tx) != OLIVE_OK) return -1;
+    usize pos = 0;
+    for (;;) {
+        if (sys_chan_recv(ch, &rx) != OLIVE_OK) return -1;
+        if (rx.tag == RAMFS_TAG_DONE) break;
+        if (rx.tag == RAMFS_TAG_ERR) return init_msg_eq(&rx, "permission denied") ? OLIVE_ERR_ACCESS : -1;
+        if (rx.tag == RAMFS_TAG_RESP) {
+            usize copy = rx.data_len;
+            if (pos + copy >= cap) copy = cap - 1 - pos;
+            for (usize i = 0; i < copy; i++) out[pos + i] = (char)rx.data[i];
+            pos += copy;
+        }
+    }
+    out[pos] = 0;
+    return (i64)pos;
+}
+
+static bool init_ramfs_remove(u32 ch, const char *name) {
+    usize nlen = u_strlen(name);
+    if (nlen == 0 || nlen >= RAMFS_MAX_NAME) return false;
+    OliveMsg tx, rx;
+    for (usize i = 0; i < sizeof(tx); i++) ((u8 *)&tx)[i] = 0;
+    tx.tag = RAMFS_OP_REMOVE;
+    for (usize i = 0; i < nlen; i++) tx.data[i] = (u8)name[i];
+    tx.data_len = (u32)nlen;
+    if (sys_chan_send(ch, &tx) != OLIVE_OK) return false;
+    return sys_chan_recv(ch, &rx) == OLIVE_OK && rx.tag == RAMFS_TAG_DONE;
+}
+
+static bool init_ramfs_set_broker(u32 ch, u32 broker_pid) {
+    OliveMsg tx, rx;
+    for (usize i = 0; i < sizeof(tx); i++) ((u8 *)&tx)[i] = 0;
+    tx.tag = RAMFS_OP_SET_BROKER;
+    tx.data[0] = (u8)(broker_pid & 0xFFU);
+    tx.data[1] = (u8)((broker_pid >> 8) & 0xFFU);
+    tx.data[2] = (u8)((broker_pid >> 16) & 0xFFU);
+    tx.data[3] = (u8)((broker_pid >> 24) & 0xFFU);
+    tx.data_len = 4;
+    if (sys_chan_send(ch, &tx) != OLIVE_OK) return false;
+    return sys_chan_recv(ch, &rx) == OLIVE_OK && rx.tag == RAMFS_TAG_DONE;
 }
 
 static void check(bool cond, const char *label) {
@@ -111,11 +188,13 @@ int main(void) {
     for (u32 i = 0; i < tx.data_len; i++) tx.data[i] = (u8)hello[i];
     tx.cap_count = 1;
     tx.caps[0] = INIT_CAP_SYSINFO;
+    tx.sender_pid = 0xDEADBEEFU;
     check(sys_chan_send(ch_a, &tx) == OLIVE_OK, "chan_send");
 
     OliveMsg rx;
     check(sys_chan_recv(ch_b, &rx) == OLIVE_OK, "chan_recv");
     check(rx.tag == 0x101 && rx.data_len == tx.data_len && rx.cap_count == 1, "chan payload");
+    check(rx.sender_pid == 1U, "kernel stamps unforgeable sender_pid");
     check(rx.caps[0] > 0, "transferred cap received");
     OliveCapStat st;
     check(sys_cap_stat(rx.caps[0], &st) == OLIVE_OK && st.type == CAP_SYSINFO, "transferred cap stat");
@@ -274,6 +353,65 @@ int main(void) {
         u_print("[INIT] Spawned isolated Ring 3 ramfs (pid=");
         u_print_u64((u64)rpid);
         u_print(")\n");
+
+        /* 7a. Automated multi-process RAMFS caller identity & mode 0600 isolation self-test */
+        u64 apps_sz = 0;
+        if (sys_boot_mod_info(INIT_CAP_SYSINFO, OLIVE_MOD_APPS, &apps_sz) == OLIVE_OK && apps_sz > 0) {
+            const char *wifi_secret = "3\t1\tOliveTestNet\tSUPER_SECRET_WIFI_PASS_9482\n";
+            const char *gen_secret  = "PRIVATE_NON_WIFI_SECRET_7711\n";
+            check(init_ramfs_write_mode(fs_cli_ch, "etc/wifi.conf", wifi_secret, 0600),
+                  "ramfs write_mode etc/wifi.conf 0600");
+            check(init_ramfs_write_mode(fs_cli_ch, "tmp/secret0600.txt", gen_secret, 0600),
+                  "ramfs write_mode tmp/secret0600.txt 0600");
+
+            char owner_buf[128];
+            i64 on = init_ramfs_read(fs_cli_ch, "etc/wifi.conf", owner_buf, sizeof(owner_buf));
+            check(on == (i64)u_strlen(wifi_secret) && u_strcmp(owner_buf, wifi_secret) == 0,
+                  "owner can read etc/wifi.conf");
+            for (usize zi = 0; zi < sizeof(owner_buf); zi++) ((volatile char *)owner_buf)[zi] = 0;
+
+            i64 a_vmo = sys_vmo_create((usize)apps_sz);
+            check(a_vmo > 0, "vmo_create apps ramfs test");
+            u64 a_va = 0;
+            check(sys_vmo_map((u32)a_vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &a_va) == OLIVE_OK,
+                  "vmo_map apps ramfs test");
+            check(sys_boot_mod_read(INIT_CAP_SYSINFO, OLIVE_MOD_APPS, (void *)a_va, (usize)apps_sz)
+                      == (i64)apps_sz, "boot_mod_read apps ramfs test");
+
+            u32 cp = 0, ct = 0;
+            u64 centry = 0;
+            check(sys_proc_create("selftest-ramfs", &cp) > 1 && cp > 0, "proc_create selftest-ramfs");
+            check(sys_proc_load_elf(cp, (const void *)a_va, (usize)apps_sz, &centry) == OLIVE_OK,
+                  "proc_load_elf selftest-ramfs");
+            check(sys_proc_grant_cap(cp, INIT_CAP_CONSOLE, INIT_CAP_CONSOLE,
+                                     RIGHT_WRITE) == OLIVE_OK,
+                  "grant write-only console to selftest-ramfs");
+            check(sys_proc_grant_cap(cp, fs_cli_ch, INIT_CAP_RAMFS,
+                                     RIGHT_SEND | RIGHT_RECV) == OLIVE_OK,
+                  "grant ramfs channel to selftest-ramfs");
+            check(sys_proc_start(cp, centry, APP_ARG_SELFTEST_RAMFS, &ct) == OLIVE_OK,
+                  "proc_start selftest-ramfs");
+            i64 code = sys_thread_join(ct);
+            sys_cap_close(ct);
+            sys_cap_close(cp);
+            sys_vmo_unmap(a_va, (usize)apps_sz);
+            sys_cap_close((u32)a_vmo);
+            if (code != 0) {
+                u_print("[INIT] FAIL: selftest-ramfs exited with code ");
+                u_print_u64((u64)(code < 0 ? -code : code));
+                u_print("\n");
+                sys_exit(1);
+            }
+
+            /* Owner confirms etc/wifi.conf is untouched, then cleans up both test files */
+            on = init_ramfs_read(fs_cli_ch, "etc/wifi.conf", owner_buf, sizeof(owner_buf));
+            check(on == (i64)u_strlen(wifi_secret) && u_strcmp(owner_buf, wifi_secret) == 0,
+                  "etc/wifi.conf intact after unrelated process attempts");
+            for (usize zi = 0; zi < sizeof(owner_buf); zi++) ((volatile char *)owner_buf)[zi] = 0;
+            check(init_ramfs_remove(fs_cli_ch, "etc/wifi.conf"), "cleanup etc/wifi.conf");
+            check(init_ramfs_remove(fs_cli_ch, "tmp/secret0600.txt"), "cleanup tmp/secret0600.txt");
+            u_print("[INIT] PASS: RAMFS caller identity & mode 0600 isolation (unrelated process denied)\n");
+        }
     }
 
     /* 7b. Create isolated IPC Channel pair connecting netd (PID 4) <-> desktop/shell */
@@ -339,6 +477,7 @@ int main(void) {
         check(sys_proc_grant_cap(g_proc, fs_cli_ch, INIT_CAP_RAMFS,
                                  RIGHT_SEND | RIGHT_RECV) == OLIVE_OK,
               "grant ramfs channel to desktop");
+        check(init_ramfs_set_broker(fs_cli_ch, (u32)gpid), "register desktop as ramfs broker");
         sys_cap_close(fs_cli_ch);
         if (has_netd) {
             check(sys_proc_grant_cap(g_proc, net_cli_ch, INIT_CAP_NETD,

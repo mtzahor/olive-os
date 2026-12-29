@@ -12,9 +12,19 @@
 #define RAMFS_OP_REMOVE    4
 #define RAMFS_OP_APPEND    5
 #define RAMFS_OP_LIST_EX   6
-#define RAMFS_OP_MKDIR     7
-#define RAMFS_OP_CHMOD     8
-#define RAMFS_OP_TOUCH     9
+#define RAMFS_OP_MKDIR      7
+#define RAMFS_OP_CHMOD      8
+#define RAMFS_OP_TOUCH      9
+#define RAMFS_OP_WRITE_MODE 10
+#define RAMFS_OP_SET_BROKER 11
+
+#define RAMFS_MAKE_TAG(op, caller) (((u64)(u32)(caller) << 32) | (u64)(u32)(op))
+#define RAMFS_TAG_OP(tag)          ((u32)((tag) & 0xFFFFFFFFULL))
+#define RAMFS_TAG_CALLER(tag)      ((u32)((tag) >> 32))
+
+#define RAMFS_CALLER_APP_BASE      0x10000U
+#define RAMFS_CALLER_APP_LIMIT     0x20000U
+#define RAMFS_CALLER_APP(app_id)   (RAMFS_CALLER_APP_BASE + (u32)(app_id))
 
 #define RAMFS_TAG_RESP     0x8000U
 #define RAMFS_TAG_DONE     0x8001U

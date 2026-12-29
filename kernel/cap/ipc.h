@@ -16,6 +16,7 @@ typedef struct {
     u8  data[OLIVE_MSG_MAX_DATA];
     CapObject *caps[OLIVE_MSG_MAX_CAPS];
     u32 cap_rights[OLIVE_MSG_MAX_CAPS];
+    u32 sender_pid;
 } KernelMsg;
 
 typedef struct ChannelObj {

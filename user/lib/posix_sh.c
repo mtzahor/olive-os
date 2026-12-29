@@ -942,11 +942,18 @@ i64 psh_vfs_write(PosixShell *sh, const char *abs_path, const char *data, usize 
     }
     if (!append) {
         i64 rc = sh->ops.fs_write(sh->ops.ctx, key, data ? data : "", len);
-        if (rc != OLIVE_OK && err) { psh_buf_puts(err, abs_path); psh_buf_puts(err, ": write failed\n"); }
+        if (rc != OLIVE_OK && err) {
+            psh_buf_puts(err, abs_path);
+            psh_buf_puts(err, rc == OLIVE_ERR_ACCESS ? ": Permission denied\n" : ": write failed\n");
+        }
         return rc == OLIVE_OK ? (i64)len : -1;
     }
     /* Append via read + concat + write into cmd_tmp_c (bounded to RAMFS_MAX_FILE_SZ) */
     i64 cur = sh->ops.fs_read ? sh->ops.fs_read(sh->ops.ctx, key, sh->cmd_tmp_c.data, PSH_IO_CAP) : -1;
+    if (cur == OLIVE_ERR_ACCESS) {
+        if (err) { psh_buf_puts(err, abs_path); psh_buf_puts(err, ": Permission denied\n"); }
+        return -1;
+    }
     usize base = cur > 0 ? (usize)cur : 0;
     if (base > PSH_IO_CAP - 1) base = PSH_IO_CAP - 1;
     usize copy = len;
@@ -955,7 +962,10 @@ i64 psh_vfs_write(PosixShell *sh, const char *abs_path, const char *data, usize 
     usize total = base + copy;
     if (total > RAMFS_MAX_FILE_SZ) total = RAMFS_MAX_FILE_SZ;
     i64 rc = sh->ops.fs_write(sh->ops.ctx, key, sh->cmd_tmp_c.data, total);
-    if (rc != OLIVE_OK && err) { psh_buf_puts(err, abs_path); psh_buf_puts(err, ": write failed\n"); }
+    if (rc != OLIVE_OK && err) {
+        psh_buf_puts(err, abs_path);
+        psh_buf_puts(err, rc == OLIVE_ERR_ACCESS ? ": Permission denied\n" : ": write failed\n");
+    }
     return rc == OLIVE_OK ? (i64)len : -1;
 }
 
@@ -1094,7 +1104,14 @@ i64 psh_vfs_remove(PosixShell *sh, const char *abs_path, bool recursive, bool fo
         }
         return sh->ops.fs_remove(sh->ops.ctx, key) == OLIVE_OK ? 0 : -1;
     }
-    return sh->ops.fs_remove(sh->ops.ctx, key) == OLIVE_OK ? 0 : -1;
+    i64 rc = sh->ops.fs_remove(sh->ops.ctx, key);
+    if (rc != OLIVE_OK) {
+        if (err && rc == OLIVE_ERR_ACCESS) {
+            psh_buf_puts(err, "rm: "); psh_buf_puts(err, abs_path); psh_buf_puts(err, ": Permission denied\n");
+        }
+        return -1;
+    }
+    return 0;
 }
 
 i64 psh_vfs_chmod(PosixShell *sh, const char *abs_path, u16 mode, PshBuf *err) {
@@ -1104,7 +1121,14 @@ i64 psh_vfs_chmod(PosixShell *sh, const char *abs_path, u16 mode, PshBuf *err) {
         return -1;
     }
     if (!sh->ops.fs_chmod) return -1;
-    return sh->ops.fs_chmod(sh->ops.ctx, ramfs_key(abs_path), (u16)(mode & 07777U)) == OLIVE_OK ? 0 : -1;
+    i64 rc = sh->ops.fs_chmod(sh->ops.ctx, ramfs_key(abs_path), (u16)(mode & 07777U));
+    if (rc != OLIVE_OK) {
+        if (err && rc == OLIVE_ERR_ACCESS) {
+            psh_buf_puts(err, "chmod: "); psh_buf_puts(err, abs_path); psh_buf_puts(err, ": Permission denied\n");
+        }
+        return -1;
+    }
+    return 0;
 }
 
 /* ==================== Glob Matcher ==================== */

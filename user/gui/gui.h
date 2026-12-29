@@ -237,10 +237,11 @@ bool netd_dns_lookup(const char *host, u32 *out_ip);
 bool netd_http_fetch_vmo(const char *url, u32 vmo_cap, OliveHttpResp *resp_va);
 void gui_fmt_ipv4(u32 ip, char *buf, usize cap);
 
-i64 ramfs_list_names(char names[][24], u32 sizes[], i32 max_files);
-i64 ramfs_list_ex(RamfsEntry *out, i32 max_entries);
-i64 ramfs_read_file(const char *name, char *out, usize cap);
-i64 ramfs_write_file(const char *name, const char *data, usize len);
-i64 ramfs_remove_file(const char *name);
-i64 ramfs_mkdir(const char *name);
-i64 ramfs_chmod(const char *name, u16 mode);
+i64 ramfs_list_names(u32 caller, char names[][24], u32 sizes[], i32 max_files);
+i64 ramfs_list_ex(u32 caller, RamfsEntry *out, i32 max_entries);
+i64 ramfs_read_file(u32 caller, const char *name, char *out, usize cap);
+i64 ramfs_write_file(u32 caller, const char *name, const char *data, usize len);
+i64 ramfs_write_file_mode(u32 caller, const char *name, const char *data, usize len, u16 mode);
+i64 ramfs_remove_file(u32 caller, const char *name);
+i64 ramfs_mkdir(u32 caller, const char *name);
+i64 ramfs_chmod(u32 caller, const char *name, u16 mode);

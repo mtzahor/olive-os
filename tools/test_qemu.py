@@ -30,6 +30,7 @@ REQUIRED_MARKERS = [
     "HID Mouse",
     "[INIT] PASS: Capability attenuation & escalation denial",
     "[INIT] PASS: Channel IPC + capability transfer",
+    "[INIT] PASS: RAMFS caller identity & mode 0600 isolation (unrelated process denied)",
     "[INIT] PASS: Notification + preemptive thread + sleep",
     "[INIT] PASS: Synchronous Endpoint rendezvous IPC (1000+337=1337)",
     "[INIT] PASS: VMO zero-copy shared memory + RO protection",
@@ -118,6 +119,9 @@ REQUIRED_MARKERS = [
     "[DESKTOP] MMIO create right absent (OLIVE_ERR_ACCESS verified)",
     "SSE2 worker stack align PASS",
     "[BENCH3D] SDF multi-thread frame OK",
+    "[WIFI] Selftest saved /etc/wifi.conf (mode 0600, owner readback OK)",
+    "-rw-------",
+    "Permission denied",
     "Shutting down...",
 ]
 
@@ -218,7 +222,7 @@ def main() -> int:
         "printf '10 a\\n2 b\\n' | sort -n | head -n 1",
         "printf 'hi\\nfoo\\n' | sed -n 's/foo/sed_ok/p' | tr a-z A-Z",
         "rm -f /tmp/hello /tmp/arr.c /tmp/fix.c /tmp/mvf",
-        "open calc; open monitor; open wifi; sleep 1; kill wifi; open bench3d sdf; sleep 2; kill bench3d; kill calc; shutdown",
+        "open calc; open monitor; open wifi selftest; sleep 1; ls -la /etc; cat /etc/wifi.conf; cat /etc//wifi.conf; chmod 0644 /etc/wifi.conf; rm /etc/wifi.conf; echo hacked > /etc/wifi.conf; kill wifi; open bench3d sdf; sleep 2; kill bench3d; kill calc; shutdown",
     ]
     cmd_idx = 0
     last_send = 0.0
@@ -289,6 +293,14 @@ def main() -> int:
     sym_latest = Path("symbols/latest")
     if not (sym_latest / "apps.elf").is_file() or not (sym_latest / "kernel.elf").is_file() or not (sym_latest / "BUILDID.TXT").is_file():
         missing.append("symbols/latest archived ELF files & BUILDID.TXT")
+    forbidden_secrets = [
+        "QEMU_WIFI_SECRET_9913",
+        "SUPER_SECRET_WIFI_PASS_9482",
+        "PRIVATE_NON_WIFI_SECRET_7711",
+    ]
+    leaked = [s for s in forbidden_secrets if s in full]
+    if leaked:
+        missing.append(f"LEAKED SECRETS IN OUTPUT: {leaked}")
     if missing or "[PANIC]" in full or "[INIT] FAIL:" in full:
         print("\n[TEST FAILED] Missing markers:", missing, file=sys.stderr)
         return 1

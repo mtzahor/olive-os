@@ -35,6 +35,7 @@ typedef enum {
 #define APP_ARG_SELFTEST_DE     0xDEAD0002ULL
 #define APP_ARG_SELFTEST_UD     0xDEAD0003ULL
 #define APP_ARG_SELFTEST_KPROBE 0xDEAD0004ULL
+#define APP_ARG_SELFTEST_RAMFS  0xDEAD0005ULL
 
 /* Well-known capability slots granted to each isolated app process */
 #define APP_CAP_CONSOLE  1   /* write-only debug console */
@@ -159,6 +160,7 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define RPC_STOR_INIT_GPT    23U
 #define RPC_STOR_RESCAN      24U
 #define RPC_STOR_INSTALL_MOD 25U
+#define RPC_FS_WRITE_MODE    26U
 
 typedef struct {
     u32 vol_id;
@@ -240,6 +242,7 @@ typedef struct {
 typedef struct {
     u32 op;
     u32 len;
+    u32 mode;
     char arg[48];
 } AppRpcReqPayload;
 

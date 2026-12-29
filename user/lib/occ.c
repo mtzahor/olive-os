@@ -1736,7 +1736,7 @@ static void emit_runtime_syscalls(void) {
         emit_u8(0x48); emit_u8(0x89); emit_u8(0xE5); /* mov rbp, rsp */
         emit_u8(0x41); emit_u8(0x54);                /* push r12 */
         emit_u8(0x41); emit_u8(0x55);                /* push r13 */
-        emit_u8(0x48); emit_u8(0x81); emit_u8(0xEC); emit_u32(96); /* sub rsp, 96 (OliveMsg) */
+        emit_u8(0x48); emit_u8(0x81); emit_u8(0xEC); emit_u32(112); /* sub rsp, 112 (OliveMsg=104) */
         emit_u8(0x49); emit_u8(0x89); emit_u8(0xFC); /* mov r12, rdi (buf) */
         emit_u8(0x49); emit_u8(0x89); emit_u8(0xF5); /* mov r13, rsi (rem) */
         /* loop: */
@@ -1747,10 +1747,11 @@ static void emit_runtime_syscalls(void) {
         emit_u8(0x48); emit_u8(0x83); emit_u8(0xF9); emit_u8(64); /* cmp rcx, 64 */
         emit_u8(0x76); emit_u8(0x05);                /* jbe +5 */
         emit_u8(0xB9); emit_u32(64);                 /* mov ecx, 64 */
-        /* Fill OliveMsg header: tag=1, data_len=ecx, cap_count=0 */
+        /* Fill OliveMsg header: tag=1, data_len=ecx, cap_count=0, sender_pid/_reserved=0 */
         emit_u8(0x48); emit_u8(0xC7); emit_u8(0x04); emit_u8(0x24); emit_u32(1); /* [rsp]=1 */
         emit_u8(0x89); emit_u8(0x4C); emit_u8(0x24); emit_u8(0x08);             /* [rsp+8]=ecx */
         emit_u8(0xC7); emit_u8(0x44); emit_u8(0x24); emit_u8(0x0C); emit_u32(0); /* [rsp+12]=0 */
+        emit_u8(0x48); emit_u8(0xC7); emit_u8(0x44); emit_u8(0x24); emit_u8(96); emit_u32(0); /* [rsp+96]=0 */
         /* Copy rcx bytes from r12 to rsp+16 */
         emit_u8(0x48); emit_u8(0x8D); emit_u8(0x7C); emit_u8(0x24); emit_u8(0x10); /* lea rdi, [rsp+16] */
         emit_u8(0x4C); emit_u8(0x89); emit_u8(0xE6); /* mov rsi, r12 */
@@ -1773,7 +1774,7 @@ static void emit_runtime_syscalls(void) {
         u32 jback = emit_jmp();
         patch_rel32(jback, loop_top);
         patch_rel32(jdone, g_occ.text_len);
-        emit_u8(0x48); emit_u8(0x81); emit_u8(0xC4); emit_u32(96);
+        emit_u8(0x48); emit_u8(0x81); emit_u8(0xC4); emit_u32(112);
         emit_u8(0x41); emit_u8(0x5D); /* pop r13 */
         emit_u8(0x41); emit_u8(0x5C); /* pop r12 */
         emit_u8(0x5D);                /* pop rbp */

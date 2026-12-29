@@ -235,14 +235,13 @@ static bool save_profiles(void) {
         scrub_buf(epass, sizeof(epass));
     }
     (void)rpc_fs_mkdir("etc");
-    i64 wrc = rpc_fs_write(WIFI_CONF_PATH, buf, p);
+    i64 wrc = rpc_fs_write_mode(WIFI_CONF_PATH, buf, p, 0600);
     scrub_buf(buf, sizeof(buf));
     scrub_buf((char *)g_shm->rpc_buf, p < OLIVE_RPC_BUF_SZ ? p : OLIVE_RPC_BUF_SZ);
     if (wrc != OLIVE_OK) {
         set_msg(3, "Failed to save /etc/wifi.conf");
         return false;
     }
-    (void)rpc_fs_chmod(WIFI_CONF_PATH, 0600);
     return true;
 }
 
@@ -691,6 +690,29 @@ static void wifi_init(void) {
     g_did_auto_scan = false;
 
     load_profiles();
+    if (g_shm && u_strcmp(g_shm->open_arg, "selftest") == 0 && g_shm->has_sysinfo) {
+        OliveSysInfo si;
+        a_memset(&si, 0, sizeof(si));
+        if (sys_sysinfo(APP_CAP_SYSINFO, &si) == OLIVE_OK &&
+            (si.features & OLIVE_FEAT_HYPERVISOR) != 0U) {
+            if (upsert_profile("OliveQemuTestNet", "QEMU_WIFI_SECRET_9913", SEC_WPA2)) {
+                for (int i = 0; i < WIFI_MAX_PROFILES; i++) {
+                    scrub_buf(g_profs[i].pass, sizeof(g_profs[i].pass));
+                }
+                a_memset(g_profs, 0, sizeof(g_profs));
+                g_prof_count = 0;
+                load_profiles();
+                int pi = find_profile("OliveQemuTestNet");
+                if (pi >= 0 && str_eq(g_profs[pi].pass, "QEMU_WIFI_SECRET_9913")) {
+                    u_print("[WIFI] Selftest saved /etc/wifi.conf (mode 0600, owner readback OK)\n");
+                } else {
+                    u_print("[WIFI] Selftest FAIL: owner readback mismatch\n");
+                }
+            } else {
+                u_print("[WIFI] Selftest FAIL: save_profiles failed\n");
+            }
+        }
+    }
     refresh_status();
     load_cached_aps();
 

@@ -176,7 +176,11 @@ typedef struct {
     u32 cap_count;
     u8  data[OLIVE_MSG_MAX_DATA];
     u32 caps[OLIVE_MSG_MAX_CAPS];
+    u32 sender_pid;
+    u32 _reserved;
 } OliveMsg;
+
+_Static_assert(sizeof(OliveMsg) == 104, "OliveMsg must be 104 bytes");
 
 typedef struct {
     u64 tag;

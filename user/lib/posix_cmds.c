@@ -21,7 +21,8 @@ static bool read_file_or_stdin(PosixShell *sh, const char *arg,
     i64 got = psh_vfs_read(sh, abs_p, dst->data, PSH_IO_CAP);
     if (got < 0) {
         psh_buf_puts(err, cmd); psh_buf_puts(err, ": ");
-        psh_buf_puts(err, arg); psh_buf_puts(err, ": No such file or directory\n");
+        psh_buf_puts(err, arg);
+        psh_buf_puts(err, got == OLIVE_ERR_ACCESS ? ": Permission denied\n" : ": No such file or directory\n");
         return false;
     }
     dst->len = (usize)got;
@@ -573,7 +574,8 @@ static i32 cmd_source_or_sh(PosixShell *sh, int argc, char **argv, const PshBuf 
     i64 got = psh_vfs_read(sh, abs_p, sb->data, PSH_IO_CAP);
     if (got < 0) {
         psh_buf_puts(err, argv[0]); psh_buf_puts(err, ": ");
-        psh_buf_puts(err, argv[1]); psh_buf_puts(err, ": No such file\n");
+        psh_buf_puts(err, argv[1]);
+        psh_buf_puts(err, got == OLIVE_ERR_ACCESS ? ": Permission denied\n" : ": No such file\n");
         return 1;
     }
     sb->len = (usize)got;
@@ -866,7 +868,8 @@ static i32 cmd_cp(PosixShell *sh, int argc, char **argv, PshBuf *err) {
     }
     i64 got = psh_vfs_read(sh, src, sh->cmd_tmp_c.data, PSH_IO_CAP);
     if (got < 0) {
-        psh_buf_puts(err, "cp: "); psh_buf_puts(err, argv[i]); psh_buf_puts(err, ": No such file\n");
+        psh_buf_puts(err, "cp: "); psh_buf_puts(err, argv[i]);
+        psh_buf_puts(err, got == OLIVE_ERR_ACCESS ? ": Permission denied\n" : ": No such file\n");
         return 1;
     }
     if (psh_vfs_write(sh, dst, sh->cmd_tmp_c.data, (usize)got, false, err) < 0) return 1;

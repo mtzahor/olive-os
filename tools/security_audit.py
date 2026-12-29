@@ -39,6 +39,7 @@ ANALYZER_TARGETS = [
     ("user/lib/man_pages.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/vi_editor.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/occ.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/ramfs.c", ["-Iinclude", "-Iuser"]),
 ]
 
 PT_LOAD = 1
@@ -206,6 +207,33 @@ def check_storage_safety_guards(findings: list[dict]) -> None:
                 })
 
 
+def check_ramfs_mode_enforcement(findings: list[dict]) -> None:
+    """Verify ramfs enforces owner_uid, sender_pid, and mode checks generically."""
+    ramfs_p = ROOT / "user/ramfs.c"
+    host_p = ROOT / "user/gui/app_host.c"
+    if ramfs_p.is_file():
+        rt = ramfs_p.read_text(encoding="utf-8")
+        for token in ("sender_pid", "owner_uid", "can_read(", "can_write("):
+            if token not in rt:
+                findings.append({
+                    "ruleId": "OLIVE-SEC-RAMFS-MODES",
+                    "level": "error",
+                    "message": f"user/ramfs.c missing required caller/mode enforcement token: {token}",
+                    "file": "user/ramfs.c",
+                    "line": 1,
+                })
+    if host_p.is_file():
+        ht = host_p.read_text(encoding="utf-8")
+        if "is_wifi_secret_path" in ht:
+            findings.append({
+                "ruleId": "OLIVE-SEC-RAMFS-PATH-HACK",
+                "level": "error",
+                "message": "user/gui/app_host.c must not rely on brittle is_wifi_secret_path() workaround",
+                "file": "user/gui/app_host.c",
+                "line": 1,
+            })
+
+
 def check_unsafe_c_apis(findings: list[dict]) -> None:
     bad_re = re.compile(r"\b(gets|strcpy|strcat|sprintf)\s*\(")
     for sub in ("boot", "kernel", "user"):
@@ -345,6 +373,7 @@ def main() -> int:
     elfs_checked = check_elf_wx_nx(findings)
     fpu_checked = check_ring0_no_fpu_sse(findings)
     check_storage_safety_guards(findings)
+    check_ramfs_mode_enforcement(findings)
     check_unsafe_c_apis(findings)
     check_firmware_not_tracked(findings)
     check_rolling_release_policy(findings)

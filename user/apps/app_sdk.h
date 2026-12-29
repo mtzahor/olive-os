@@ -101,6 +101,7 @@ i32  rpc_fs_list(char names[][24], u32 sizes[], i32 max_files);
 i32  rpc_fs_list_ex(RamfsEntry *out, i32 max_entries);
 i64  rpc_fs_read(const char *name, char *out, usize cap);
 i64  rpc_fs_write(const char *name, const char *data, usize len);
+i64  rpc_fs_write_mode(const char *name, const char *data, usize len, u16 mode);
 i64  rpc_fs_remove(const char *name);
 i64  rpc_fs_mkdir(const char *name);
 i64  rpc_fs_chmod(const char *name, u16 mode);

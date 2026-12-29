@@ -146,11 +146,12 @@ void app_send_action(u32 action, i32 val, const char *text) {
     send_wm_msg(APP_MSG_ACTION, &ap, sizeof(ap), 0);
 }
 
-static bool rpc_call(u32 op, const char *arg, u32 len, u32 cap0, WmRpcRepPayload *rep) {
+static bool rpc_call_mode(u32 op, const char *arg, u32 len, u32 mode, u32 cap0, WmRpcRepPayload *rep) {
     AppRpcReqPayload req;
     a_memset(&req, 0, sizeof(req));
     req.op = op;
     req.len = len;
+    req.mode = mode;
     if (arg) a_strcpy(req.arg, arg, sizeof(req.arg));
     send_wm_msg(APP_MSG_RPC_REQ, &req, sizeof(req), cap0);
 
@@ -164,6 +165,10 @@ static bool rpc_call(u32 op, const char *arg, u32 len, u32 cap0, WmRpcRepPayload
         if (m.tag == WM_EV_CLOSE) app_clean_exit(0);
         ev_push(&m);
     }
+}
+
+static bool rpc_call(u32 op, const char *arg, u32 len, u32 cap0, WmRpcRepPayload *rep) {
+    return rpc_call_mode(op, arg, len, 0, cap0, rep);
 }
 
 i32 rpc_fs_list(char names[][24], u32 sizes[], i32 max_files) {
@@ -200,7 +205,8 @@ i32 rpc_fs_list_ex(RamfsEntry *out, i32 max_entries) {
 
 i64 rpc_fs_read(const char *name, char *out, usize cap) {
     WmRpcRepPayload rep;
-    if (!rpc_call(RPC_FS_READ, name, 0, 0, &rep) || rep.status != OLIVE_OK) return -1;
+    if (!rpc_call(RPC_FS_READ, name, 0, 0, &rep)) return -1;
+    if (rep.status != OLIVE_OK) return rep.status < 0 ? rep.status : -1;
     usize n = rep.len;
     if (n >= cap) n = cap - 1;
     a_memcpy(out, g_shm->rpc_buf, n);
@@ -214,6 +220,20 @@ i64 rpc_fs_write(const char *name, const char *data, usize len) {
     g_shm->rpc_len = (u32)len;
     WmRpcRepPayload rep;
     if (!rpc_call(RPC_FS_WRITE, name, (u32)len, 0, &rep)) return -1;
+    return rep.status;
+}
+
+i64 rpc_fs_write_mode(const char *name, const char *data, usize len, u16 mode) {
+    if (len > OLIVE_RPC_BUF_SZ) len = OLIVE_RPC_BUF_SZ;
+    if (len > 0) a_memcpy(g_shm->rpc_buf, data, len);
+    g_shm->rpc_len = (u32)len;
+    WmRpcRepPayload rep;
+    bool ok = rpc_call_mode(RPC_FS_WRITE_MODE, name, (u32)len, (u32)(mode & 07777U), 0, &rep);
+    if ((mode & 0077U) == 0) {
+        volatile u8 *vp = (volatile u8 *)g_shm->rpc_buf;
+        for (usize zi = 0; zi < len; zi++) vp[zi] = 0;
+    }
+    if (!ok) return -1;
     return rep.status;
 }
 
@@ -533,6 +553,168 @@ static void render_if_dirty(void) {
     (void)g_dirty_r;
 }
 
+static bool rt_msg_eq(const OliveMsg *rx, const char *s) {
+    usize slen = u_strlen(s);
+    if (rx->data_len != slen) return false;
+    for (usize i = 0; i < slen; i++) {
+        if (rx->data[i] != (u8)s[i]) return false;
+    }
+    return true;
+}
+
+static bool rt_expect_denied(u64 tag, const void *data, usize len) {
+    OliveMsg tx, rx;
+    a_memset(&tx, 0, sizeof(tx));
+    tx.tag = tag;
+    if (len > OLIVE_MSG_MAX_DATA) return false;
+    tx.data_len = (u32)len;
+    if (len > 0 && data) a_memcpy(tx.data, data, len);
+    if (sys_chan_send(INIT_CAP_RAMFS, &tx) != OLIVE_OK) return false;
+    bool saw_err = false;
+    bool denied = false;
+    for (;;) {
+        if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK) return false;
+        if (rx.tag == RAMFS_TAG_RESP) return false; /* must NEVER leak file data */
+        if (rx.tag == RAMFS_TAG_ERR) {
+            saw_err = true;
+            denied = rt_msg_eq(&rx, "permission denied") || rt_msg_eq(&rx, "bad name");
+            break;
+        }
+        if (rx.tag == RAMFS_TAG_DONE) return false;
+    }
+    return saw_err && denied;
+}
+
+static bool rt_expect_perm_denied(u64 tag, const void *data, usize len) {
+    OliveMsg tx, rx;
+    a_memset(&tx, 0, sizeof(tx));
+    tx.tag = tag;
+    if (len > OLIVE_MSG_MAX_DATA) return false;
+    tx.data_len = (u32)len;
+    if (len > 0 && data) a_memcpy(tx.data, data, len);
+    if (sys_chan_send(INIT_CAP_RAMFS, &tx) != OLIVE_OK) return false;
+    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK) return false;
+    return rx.tag == RAMFS_TAG_ERR && rt_msg_eq(&rx, "permission denied");
+}
+
+static i64 rt_read_ok(const char *path, char *out, usize cap) {
+    OliveMsg tx, rx;
+    a_memset(&tx, 0, sizeof(tx));
+    tx.tag = RAMFS_OP_READ;
+    usize plen = u_strlen(path);
+    tx.data_len = (u32)plen;
+    a_memcpy(tx.data, path, plen);
+    if (sys_chan_send(INIT_CAP_RAMFS, &tx) != OLIVE_OK) return -1;
+    usize pos = 0;
+    for (;;) {
+        if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK) return -1;
+        if (rx.tag == RAMFS_TAG_DONE) break;
+        if (rx.tag == RAMFS_TAG_ERR) return -1;
+        if (rx.tag == RAMFS_TAG_RESP) {
+            usize copy = rx.data_len;
+            if (pos + copy >= cap) copy = cap - 1 - pos;
+            if (copy > 0) { a_memcpy(out + pos, rx.data, copy); pos += copy; }
+        }
+    }
+    out[pos] = 0;
+    return (i64)pos;
+}
+
+static void ramfs_selftest_child(void) {
+    const char *wf = "etc/wifi.conf";
+    usize wfl = u_strlen(wf);
+
+    /* 1. Direct read of etc/wifi.conf must return permission denied */
+    if (!rt_expect_perm_denied(RAMFS_OP_READ, wf, wfl)) sys_exit(10);
+
+    /* 2. Path-alias reads must ALL fail with permission denied or bad name */
+    const char *aliases[] = {
+        "/etc/wifi.conf", "etc//wifi.conf", "./etc/wifi.conf",
+        "etc/./wifi.conf", "etc/wifi.conf/", "../etc/wifi.conf",
+    };
+    for (usize i = 0; i < sizeof(aliases) / sizeof(aliases[0]); i++) {
+        if (!rt_expect_denied(RAMFS_OP_READ, aliases[i], u_strlen(aliases[i]))) {
+            sys_exit(20 + (i32)i);
+        }
+    }
+
+    /* 3. Spoofed caller tags (init=1, APP_WIFI) must still be denied */
+    if (!rt_expect_perm_denied(RAMFS_MAKE_TAG(RAMFS_OP_READ, 1U), wf, wfl)) sys_exit(30);
+    if (!rt_expect_perm_denied(RAMFS_MAKE_TAG(RAMFS_OP_READ, RAMFS_CALLER_APP(APP_WIFI)), wf, wfl)) {
+        sys_exit(31);
+    }
+
+    /* 4. Broker hijack attempt must be denied */
+    u8 bpid[4] = { 99, 0, 0, 0 };
+    if (!rt_expect_perm_denied(RAMFS_OP_SET_BROKER, bpid, sizeof(bpid))) sys_exit(40);
+
+    /* 5. Generic non-Wi-Fi mode 0600 file must also be denied */
+    const char *gf = "tmp/secret0600.txt";
+    if (!rt_expect_perm_denied(RAMFS_OP_READ, gf, u_strlen(gf))) sys_exit(50);
+
+    /* 6. Tampering: WRITE, WRITE_MODE, APPEND, CHMOD, TOUCH, REMOVE must all fail */
+    u8 pkt[OLIVE_MSG_MAX_DATA];
+    a_memset(pkt, 0, sizeof(pkt));
+    pkt[0] = (u8)wfl;
+    a_memcpy(pkt + 1, wf, wfl);
+    a_memcpy(pkt + 1 + wfl, "hack", 4);
+    if (!rt_expect_perm_denied(RAMFS_OP_WRITE, pkt, 1 + wfl + 4)) sys_exit(60);
+    if (!rt_expect_perm_denied(RAMFS_OP_APPEND, pkt, 1 + wfl + 4)) sys_exit(61);
+
+    a_memset(pkt, 0, sizeof(pkt));
+    pkt[0] = (u8)(0644U & 0xFFU);
+    pkt[1] = (u8)((0644U >> 8) & 0xFFU);
+    pkt[2] = (u8)wfl;
+    a_memcpy(pkt + 3, wf, wfl);
+    a_memcpy(pkt + 3 + wfl, "hack", 4);
+    if (!rt_expect_perm_denied(RAMFS_OP_WRITE_MODE, pkt, 3 + wfl + 4)) sys_exit(62);
+
+    a_memset(pkt, 0, sizeof(pkt));
+    pkt[0] = (u8)(0644U & 0xFFU);
+    pkt[1] = (u8)((0644U >> 8) & 0xFFU);
+    a_memcpy(pkt + 2, wf, wfl);
+    if (!rt_expect_perm_denied(RAMFS_OP_CHMOD, pkt, 2 + wfl)) sys_exit(63);
+
+    if (!rt_expect_perm_denied(RAMFS_OP_TOUCH, wf, wfl)) sys_exit(64);
+    if (!rt_expect_perm_denied(RAMFS_OP_REMOVE, wf, wfl)) sys_exit(65);
+
+    /* 7. Positive control: world-readable README.TXT is still readable */
+    char buf[128];
+    if (rt_read_ok("README.TXT", buf, sizeof(buf)) <= 0) sys_exit(70);
+
+    /* 8. Own-file control: create tmp/unrel.txt mode 0600, read back, remove */
+    const char *uf = "tmp/unrel.txt";
+    const char *uc = "own-ok";
+    usize ufl = u_strlen(uf), ucl = u_strlen(uc);
+    a_memset(pkt, 0, sizeof(pkt));
+    pkt[0] = (u8)(0600U & 0xFFU);
+    pkt[1] = (u8)((0600U >> 8) & 0xFFU);
+    pkt[2] = (u8)ufl;
+    a_memcpy(pkt + 3, uf, ufl);
+    a_memcpy(pkt + 3 + ufl, uc, ucl);
+    OliveMsg tx, rx;
+    a_memset(&tx, 0, sizeof(tx));
+    tx.tag = RAMFS_OP_WRITE_MODE;
+    tx.data_len = (u32)(3 + ufl + ucl);
+    a_memcpy(tx.data, pkt, tx.data_len);
+    if (sys_chan_send(INIT_CAP_RAMFS, &tx) != OLIVE_OK) sys_exit(80);
+    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK || rx.tag != RAMFS_TAG_DONE) sys_exit(81);
+
+    if (rt_read_ok(uf, buf, sizeof(buf)) != (i64)ucl) sys_exit(82);
+    for (usize i = 0; i < ucl; i++) {
+        if (buf[i] != uc[i]) sys_exit(83);
+    }
+
+    a_memset(&tx, 0, sizeof(tx));
+    tx.tag = RAMFS_OP_REMOVE;
+    tx.data_len = (u32)ufl;
+    a_memcpy(tx.data, uf, ufl);
+    if (sys_chan_send(INIT_CAP_RAMFS, &tx) != OLIVE_OK) sys_exit(84);
+    if (sys_chan_recv(INIT_CAP_RAMFS, &rx) != OLIVE_OK || rx.tag != RAMFS_TAG_DONE) sys_exit(85);
+
+    sys_exit(0);
+}
+
 int main(u64 app_id) {
     /* Automated Ring 3 crash-isolation self-test entrypoints */
     if (app_id == APP_ARG_SELFTEST_PF) {
@@ -549,6 +731,9 @@ int main(u64 app_id) {
     if (app_id == APP_ARG_SELFTEST_UD) {
         __asm__ volatile("ud2");
         sys_exit(1);
+    }
+    if (app_id == APP_ARG_SELFTEST_RAMFS) {
+        ramfs_selftest_child();
     }
     if (app_id == APP_ARG_SELFTEST_KPROBE) {
         volatile const u64 *kptr = (volatile const u64 *)0xFFFFFFFF80000000ULL;

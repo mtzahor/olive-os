@@ -303,6 +303,7 @@ static void files_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type,
             a_append(name, &np, sizeof(name), ".TXT");
             const char *body = "New Olive OS document.\nEdit me in Notes!\n";
             if (rpc_fs_write(name, body, u_strlen(body)) == OLIVE_OK) {
+                (void)rpc_fs_chmod(name, 0666);
                 files_refresh();
                 app_toast("Created file in ramfs");
             }
@@ -405,6 +406,7 @@ static void files_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type,
             a_append(fp, &pp, sizeof(fp), g_dents[g_dsel].name);
             app_open_app(APP_NOTES, fp);
         } else if (rpc_fs_write(g_dents[g_dsel].name, (const char *)g_dprev, (usize)g_dprev_len) == OLIVE_OK) {
+            (void)rpc_fs_chmod(g_dents[g_dsel].name, 0666);
             app_open_app(APP_NOTES, g_dents[g_dsel].name);
             app_toast("Opened copy in RAMFS");
         }

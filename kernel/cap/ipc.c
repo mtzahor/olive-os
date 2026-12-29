@@ -164,6 +164,7 @@ i64 channel_send(ChannelObj *src, Process *sender, const OliveMsg *msg) {
     slot->tag = msg->tag;
     slot->data_len = msg->data_len;
     slot->cap_count = msg->cap_count;
+    slot->sender_pid = sender ? sender->pid : 0U;
     if (msg->data_len > 0) memcpy(slot->data, msg->data, msg->data_len);
     for (u32 i = 0; i < msg->cap_count; i++) {
         /* Transfer the ref acquired by cap_table_lookup_any_ref directly into slot */
@@ -192,6 +193,7 @@ static i64 channel_pop_locked(ChannelObj *dst, Process *receiver, OliveMsg *out,
     out->tag = local.tag;
     out->data_len = local.data_len;
     out->cap_count = local.cap_count;
+    out->sender_pid = local.sender_pid;
     if (local.data_len > 0) memcpy(out->data, local.data, local.data_len);
     for (u32 i = 0; i < local.cap_count; i++) {
         u32 h = cap_table_insert(&receiver->caps, local.caps[i], local.cap_rights[i]);
