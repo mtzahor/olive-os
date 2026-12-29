@@ -338,6 +338,7 @@ typedef struct {
 
     /* Last observed hardware frame counter */
     u32   last_hw_frmcnt;
+    bool  flip_in_progress;
 } IntelXeState;
 
 static IntelXeState g_xe = {
@@ -1152,32 +1153,47 @@ bool intel_xe_flip_buf_pages(const u64 **out_pages, usize *out_page_count) {
 }
 
 i64 intel_xe_page_flip(u32 buf_idx) {
-    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_HW_FLIP)) return OLIVE_ERR_NOTFOUND;
     if (buf_idx > 1U) return OLIVE_ERR_INVAL;
 
     u64 flags = spin_lock_irqsave(&g_xe.lock);
+    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_HW_FLIP)) {
+        spin_unlock_irqrestore(&g_xe.lock, flags);
+        return OLIVE_ERR_NOTFOUND;
+    }
+    if (g_xe.flip_in_progress) {
+        spin_unlock_irqrestore(&g_xe.lock, flags);
+        return OLIVE_ERR_AGAIN;
+    }
+    g_xe.flip_in_progress = true;
+    u32 pipe = g_xe.pipe;
+    u32 surf0 = g_xe.surf0_ggtt;
     u32 target = (buf_idx == 0U) ? g_xe.surf0_ggtt : g_xe.surf1_ggtt;
     u32 low_bits = g_xe.orig_surf_reg & ~XE_PLANE_SURF_ADDR_MASK;
     xe_sfence();
-    xe_w32(XE_REG_PLANE_SURF_1(g_xe.pipe), target | low_bits);
-    (void)xe_r32(XE_REG_PLANE_SURF_1(g_xe.pipe));
+    xe_w32(XE_REG_PLANE_SURF_1(pipe), target | low_bits);
+    (void)xe_r32(XE_REG_PLANE_SURF_1(pipe));
+    spin_unlock_irqrestore(&g_xe.lock, flags);
 
     u64 t0 = timer_now_ns();
     bool flipped = false;
     for (;;) {
-        u32 live = xe_r32(XE_REG_PLANE_SURFLIVE_1(g_xe.pipe)) & XE_PLANE_SURF_ADDR_MASK;
+        u32 live = xe_r32(XE_REG_PLANE_SURFLIVE_1(pipe)) & XE_PLANE_SURF_ADDR_MASK;
         if (live == target) {
             flipped = true;
             break;
         }
-        if (timer_now_ns() - t0 >= 25000000ULL) break;
-        cpu_pause();
+        u64 elapsed = timer_now_ns() - t0;
+        if (elapsed >= 25000000ULL) break;
+        if (elapsed < 10000000ULL) sched_sleep_ms(1);
+        else cpu_pause();
     }
 
+    flags = spin_lock_irqsave(&g_xe.lock);
+    g_xe.flip_in_progress = false;
     if (!flipped) {
         /* Fail-safe: revert immediately to GOP front buffer and disable HW flip */
-        xe_w32(XE_REG_PLANE_SURF_1(g_xe.pipe), g_xe.surf0_ggtt | low_bits);
-        (void)xe_r32(XE_REG_PLANE_SURF_1(g_xe.pipe));
+        xe_w32(XE_REG_PLANE_SURF_1(pipe), surf0 | low_bits);
+        (void)xe_r32(XE_REG_PLANE_SURF_1(pipe));
         g_xe.info.flags &= ~OLIVE_GPU_FLAG_HW_FLIP;
         g_xe.info.active_buf = 0;
         spin_unlock_irqrestore(&g_xe.lock, flags);

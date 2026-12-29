@@ -93,6 +93,8 @@ void gfx_blend_wallpapers(u32 *dst, const u32 *a, const u32 *b, u32 t256, usize 
 void gfx_blit_rgb565_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, const u16 *src, i32 sw, i32 sh);
 void gfx_blit_premul_surface(i32 dx, i32 dy, i32 w, i32 h, const u32 *src, i32 src_stride);
 void gfx_present(Rect dirty);
+void gfx_present_vsync(Rect dirty);
+void gfx_hw_clear_back_fb(u32 argb);
 void gfx_enable_hw_flip(volatile u32 *fb1_hw);
 bool gfx_hw_flip_active(void);
 void gfx_present_frame(Rect dirty);
@@ -223,6 +225,7 @@ extern OliveSysInfo g_sysinfo;
 extern OliveGpuInfo g_gpu_info;
 extern bool g_has_ramfs;
 extern bool g_has_netd;
+extern bool g_desktop_wd_armed;
 extern OliveNetStatus g_net_status;
 extern u64  g_boot_ns;
 

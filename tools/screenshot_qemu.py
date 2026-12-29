@@ -87,6 +87,17 @@ def main() -> int:
         mon_cmd(f"screendump {path} -f png", wait=1.3)
         print(f"[SHOT] {path}", flush=True)
 
+    def shot_fast(filename: str) -> None:
+        path = os.path.join(out_abs, filename)
+        assert p.stdin is not None
+        p.stdin.write(b"\x01c")
+        pump(0.12)
+        p.stdin.write(f"screendump {path} -f png\n".encode("ascii"))
+        pump(0.9)
+        p.stdin.write(b"\x01c")
+        pump(0.12)
+        print(f"[SHOT] {path}", flush=True)
+
     def sendkey(key: str, wait: float = 0.9) -> None:
         mon_cmd(f"sendkey {key}", wait=wait)
 
@@ -105,6 +116,11 @@ def main() -> int:
         return marker in full
 
     try:
+        if wait_marker("[DESKTOP] Boot splash bloom", 60.0):
+            shot_fast("00_bootsplash_bloom.png")
+        else:
+            print("[SHOT WARN] Missed Boot splash bloom marker", file=sys.stderr)
+
         if not wait_marker("[DESKTOP] Olive GUI online", 60.0):
             print("[SHOT ERROR] Timed out waiting for desktop:\n" + full[-1200:], file=sys.stderr)
             return 1

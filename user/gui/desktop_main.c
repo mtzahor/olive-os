@@ -6,6 +6,7 @@ OliveSysInfo g_sysinfo;
 OliveGpuInfo g_gpu_info;
 bool g_has_ramfs = false;
 bool g_has_netd = false;
+bool g_desktop_wd_armed = false;
 OliveNetStatus g_net_status;
 u64  g_boot_ns = 0;
 
@@ -124,6 +125,7 @@ int main(void) {
 
     OliveInputEvent evs[32];
     sys_watchdog_pet(INIT_CAP_SYSINFO, 20000ULL);
+    g_desktop_wd_armed = true;
     u64 last_wd_pet = sys_get_time_ns();
     for (;;) {
         u64 wait_ms = wm_is_animating() ? 8 : 16;

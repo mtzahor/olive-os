@@ -388,7 +388,51 @@ void gfx_blend_wallpapers(u32 *dst, const u32 *a, const u32 *b, u32 t256, usize 
     if (t256 >= 256) { g_memcpy(dst, b, count * 4); return; }
     if (t256 == 0) { g_memcpy(dst, a, count * 4); return; }
     u32 it = 256U - t256;
-    for (usize i = 0; i < count; i++) {
+    if (count >= 4) {
+        u64 it_vec = (u64)(u16)it * 0x0001000100010001ULL;
+        u64 t_vec  = (u64)(u16)t256 * 0x0001000100010001ULL;
+        u32 alpha_mask = 0xFF000000U;
+        usize blocks = count >> 2;
+        __asm__ volatile(
+            "movq %4, %%xmm4\n\t"
+            "punpcklqdq %%xmm4, %%xmm4\n\t"
+            "movq %5, %%xmm5\n\t"
+            "punpcklqdq %%xmm5, %%xmm5\n\t"
+            "pxor %%xmm6, %%xmm6\n\t"
+            "movd %6, %%xmm7\n\t"
+            "pshufd $0x00, %%xmm7, %%xmm7\n\t"
+            "1:\n\t"
+            "movdqu (%1), %%xmm0\n\t"
+            "movdqu (%2), %%xmm1\n\t"
+            "movdqa %%xmm0, %%xmm2\n\t"
+            "movdqa %%xmm1, %%xmm3\n\t"
+            "punpcklbw %%xmm6, %%xmm0\n\t"
+            "punpcklbw %%xmm6, %%xmm1\n\t"
+            "pmullw %%xmm4, %%xmm0\n\t"
+            "pmullw %%xmm5, %%xmm1\n\t"
+            "paddw %%xmm1, %%xmm0\n\t"
+            "psrlw $8, %%xmm0\n\t"
+            "punpckhbw %%xmm6, %%xmm2\n\t"
+            "punpckhbw %%xmm6, %%xmm3\n\t"
+            "pmullw %%xmm4, %%xmm2\n\t"
+            "pmullw %%xmm5, %%xmm3\n\t"
+            "paddw %%xmm3, %%xmm2\n\t"
+            "psrlw $8, %%xmm2\n\t"
+            "packuswb %%xmm2, %%xmm0\n\t"
+            "por %%xmm7, %%xmm0\n\t"
+            "movdqu %%xmm0, (%0)\n\t"
+            "add $16, %0\n\t"
+            "add $16, %1\n\t"
+            "add $16, %2\n\t"
+            "dec %3\n\t"
+            "jnz 1b\n\t"
+            : "+r"(dst), "+r"(a), "+r"(b), "+r"(blocks)
+            : "r"(it_vec), "r"(t_vec), "r"(alpha_mask)
+            : "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "cc", "memory"
+        );
+    }
+    usize rem = count & 3U;
+    for (usize i = 0; i < rem; i++) {
         u32 pa = a[i];
         u32 pb = b[i];
         u32 rb = (((pa & 0x00FF00FFU) * it) + ((pb & 0x00FF00FFU) * t256)) >> 8;
@@ -517,11 +561,35 @@ static void blit_rect_to_hw(volatile u32 *dst_fb, Rect dirty) {
     Rect c = rect_intersect(dirty, (Rect){ 0, 0, (i32)g_fb_w, (i32)g_fb_h });
     if (c.w <= 0 || c.h <= 0) return;
     if (g_fb_format == OLIVE_FB_BGRX) {
+        bool used_nt = false;
         for (i32 y = c.y; y < c.y + c.h; y++) {
             volatile u32 *dst = dst_fb + (usize)y * g_fb_stride + c.x;
             const u32 *src = g_backbuf + (usize)y * g_fb_w + c.x;
             i32 n = c.w;
-            /* 128-bit SSE2 streaming copy into WC GOP framebuffer */
+            if (n >= 16) {
+                while (n > 0 && (((u64)(usize)dst) & 15ULL) != 0ULL) {
+                    *dst++ = *src++;
+                    n--;
+                }
+                while (n >= 16) {
+                    __asm__ volatile(
+                        "movdqu   (%1), %%xmm0\n\t"
+                        "movdqu 16(%1), %%xmm1\n\t"
+                        "movdqu 32(%1), %%xmm2\n\t"
+                        "movdqu 48(%1), %%xmm3\n\t"
+                        "movntdq %%xmm0,   (%0)\n\t"
+                        "movntdq %%xmm1, 16(%0)\n\t"
+                        "movntdq %%xmm2, 32(%0)\n\t"
+                        "movntdq %%xmm3, 48(%0)\n\t"
+                        :: "r"(dst), "r"(src)
+                        : "xmm0", "xmm1", "xmm2", "xmm3", "memory"
+                    );
+                    dst += 16;
+                    src += 16;
+                    n -= 16;
+                    used_nt = true;
+                }
+            }
             while (n >= 4) {
                 __asm__ volatile(
                     "movdqu (%1), %%xmm0\n\t"
@@ -533,6 +601,9 @@ static void blit_rect_to_hw(volatile u32 *dst_fb, Rect dirty) {
                 n -= 4;
             }
             while (n--) *dst++ = *src++;
+        }
+        if (used_nt) {
+            __asm__ volatile("sfence" ::: "memory");
         }
     } else {
         for (i32 y = c.y; y < c.y + c.h; y++) {
@@ -548,6 +619,28 @@ static void blit_rect_to_hw(volatile u32 *dst_fb, Rect dirty) {
 
 void gfx_present(Rect dirty) {
     blit_rect_to_hw(g_fb_hw_buf[g_front_buf], dirty);
+}
+
+void gfx_hw_clear_back_fb(u32 argb) {
+    if (!(g_gpu_info.flags & OLIVE_GPU_FLAG_HW_BLIT) || !g_hw_flip_active) return;
+    OliveGpuBlitReq req;
+    g_memset(&req, 0, sizeof(req));
+    req.dst_surf = (1U - g_front_buf) ? OLIVE_GPU_SURF_FB1 : OLIVE_GPU_SURF_FB0;
+    req.width = g_fb_w;
+    req.height = g_fb_h;
+    req.color_argb = argb;
+    (void)sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_BLIT_FILL, (u64)&req, 0);
+}
+
+void gfx_present_vsync(Rect dirty) {
+    if (g_hw_flip_active) {
+        gfx_present_frame(dirty);
+        return;
+    }
+    if (g_gpu_info.flags & OLIVE_GPU_FLAG_VBLANK) {
+        (void)sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_WAIT_VBLANK, 0, 0);
+    }
+    gfx_present(dirty);
 }
 
 void gfx_enable_hw_flip(volatile u32 *fb1_hw) {
