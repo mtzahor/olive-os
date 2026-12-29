@@ -1440,7 +1440,8 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         u32 req_rights = RIGHT_WRITE;
         if (op == OLIVE_ACPI_OP_READ_TABLE ||
             op == OLIVE_ACPI_OP_TELEMETRY ||
-            op == OLIVE_ACPI_OP_EC_READ) {
+            op == OLIVE_ACPI_OP_EC_READ ||
+            op == OLIVE_ACPI_OP_EC_MEM_READ) {
             req_rights = RIGHT_READ;
         } else if (op != OLIVE_ACPI_OP_CLEAR_PM1_STS &&
                    op != OLIVE_ACPI_OP_POWER_ACTION) {
@@ -1489,6 +1490,13 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         case OLIVE_ACPI_OP_EC_READ: {
             u8 val = 0;
             i64 r = acpi_ec_read_byte((u8)(a2 & 0xFFU), &val);
+            if (r != OLIVE_OK) return r;
+            if (!copy_to_user(proc, a3, &val, sizeof(val))) return OLIVE_ERR_FAULT;
+            return OLIVE_OK;
+        }
+        case OLIVE_ACPI_OP_EC_MEM_READ: {
+            u8 val = 0;
+            i64 r = acpi_ec_mem_read_byte((u32)a2, &val);
             if (r != OLIVE_OK) return r;
             if (!copy_to_user(proc, a3, &val, sizeof(val))) return OLIVE_ERR_FAULT;
             return OLIVE_OK;

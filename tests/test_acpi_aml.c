@@ -5,8 +5,9 @@
 #include "acpi_user.h"
 #include "olive.h"
 
-/* Host mock EC register bank (256 bytes) */
+/* Host mock EC register banks (256 bytes each: legacy I/O EC and MMIO EC) */
 static u8 g_ec[256];
+static u8 g_ec_mmio[256];
 static int g_pass = 0;
 static int g_fail = 0;
 
@@ -25,6 +26,11 @@ i64 sys_acpi_ctl(u32 cap, u32 op, u64 a1, u64 a2) {
     if (op == OLIVE_ACPI_OP_EC_READ) {
         if (a1 >= 256 || !a2) return OLIVE_ERR_INVAL;
         *(u8 *)(uintptr_t)a2 = g_ec[a1];
+        return OLIVE_OK;
+    }
+    if (op == OLIVE_ACPI_OP_EC_MEM_READ) {
+        if (a1 >= 256 || !a2) return OLIVE_ERR_INVAL;
+        *(u8 *)(uintptr_t)a2 = g_ec_mmio[a1];
         return OLIVE_OK;
     }
     return OLIVE_ERR_NOTFOUND;
@@ -645,6 +651,142 @@ static void test_batdebug_aml(void) {
     check(strstr(cap.buf, "hex: 70 42 30 52 43") != NULL, "batdebug emits _BST bytecode hex");
 }
 
+static void ab_mmio_put16(u32 off, u16 val) {
+    g_ec_mmio[off] = (u8)(val & 0xFFU);
+    g_ec_mmio[off + 1] = (u8)((val >> 8) & 0xFFU);
+}
+
+static void test_asus_ecw1_mmio_and_sbs(void) {
+    /* Build synthetic ASUS ECW1 SystemMemory region + fields matching N150 DSDT */
+    AmlBuf aml, ec, items, bat;
+    memset(&aml, 0, sizeof(aml));
+    memset(&ec, 0, sizeof(ec));
+    memset(&items, 0, sizeof(items));
+    memset(&bat, 0, sizeof(bat));
+
+    /* OperationRegion(ECW1, SystemMemory, 0xFE000000, 0x0100) */
+    ab_u8(&ec, 0x5B); ab_u8(&ec, 0x80); ab_seg(&ec, "ECW1"); ab_u8(&ec, 0x00);
+    ab_u8(&ec, 0x0C); ab_u8(&ec, 0x00); ab_u8(&ec, 0x00); ab_u8(&ec, 0x00); ab_u8(&ec, 0xFE);
+    ab_u8(&ec, 0x0B); ab_u8(&ec, 0x00); ab_u8(&ec, 0x01);
+
+    /* Field(ECW1) { Offset(0x01), EPWS, 8, Offset(0x12), B0VL, 16, B0RC, 16, B0FC, 16, B0ST, 16, B0CC, 16, Offset(0x50), B0DC, 16 } */
+    ab_u8(&items, 0x00); ab_u8(&items, 0x08); /* Offset(0x01) */
+    ab_fname(&items, "EPWS", 8);
+    /* currently at 0x02 (16 bits), skip to 0x12 (144 bits) -> 128 bits = 0x80 */
+    ab_u8(&items, 0x00); ab_u8(&items, 0x40); ab_u8(&items, 0x08);
+    ab_fname(&items, "B0VL", 16);
+    ab_fname(&items, "B0RC", 16);
+    ab_fname(&items, "B0FC", 16);
+    ab_fname(&items, "B0ST", 16);
+    ab_fname(&items, "B0CC", 16);
+    /* currently at 0x1C (224 bits), skip to 0x50 (640 bits) -> 416 bits = 0x1A0 */
+    ab_u8(&items, 0x00); ab_u8(&items, 0x40); ab_u8(&items, 0x1A);
+    ab_fname(&items, "B0DC", 16);
+    ab_field_begin(&ec, "ECW1", items.buf, items.len);
+    ab_device(&aml, "EC0_", ec.buf, ec.len);
+
+    /* BAT0 with PNP0C0A */
+    ab_name_hid_eisa(&bat, 0x0A0CD041U);
+    ab_device(&aml, "BAT0", bat.buf, bat.len);
+
+    UAcpiState st;
+    memset(&st, 0, sizeof(st));
+    st.info.valid = 1;
+    st.info.preferred_pm_profile = 2; /* Mobile */
+    st.info.ec_present = 0;           /* Legacy I/O EC absent / zero */
+    st.info.ec_mmio_present = 1;
+    st.info.ec_mmio_len = 256;
+    st.info.ec_mmio_phys = 0xFE000000ULL;
+    memcpy(st.info.ec_mmio_region, "ECW1", 5);
+
+    uacpi_aml_register_mmio_region(&st.aml, "ECW1");
+    uacpi_aml_parse(aml.buf, aml.len, &st.aml);
+    uacpi_resolve_bat_map(&st.aml);
+
+    check(st.aml.ec_field_count >= 7, "asus ecw1 parsed >= 7 MMIO fields");
+    check(st.aml.bat_map.rate_lo >= 0, "asus ecw1 mapped B0CC rate_lo");
+    check(st.aml.bat_map.ac_bit >= 0, "asus ecw1 mapped EPWS ac_bit");
+
+    UAcpiBattery b;
+    memset(g_ec_mmio, 0, sizeof(g_ec_mmio));
+
+    /* State 1: Unplugged discharging */
+    g_ec_mmio[0x01] = 0x02;
+    ab_mmio_put16(0x12, 11400);
+    ab_mmio_put16(0x14, 2800);
+    ab_mmio_put16(0x16, 4000);
+    ab_mmio_put16(0x18, 0x00C0);
+    ab_mmio_put16(0x1A, (u16)(i16)-850);
+    uacpi_read_battery(1, &st, &b);
+    check(b.ac_online == 0 && b.has_battery == 1, "sbs1 unplugged & present");
+    check(b.discharging == 1 && b.charging == 0, "sbs1 discharging");
+    check(b.pct_valid == 1 && b.pct == 70, "sbs1 pct==70");
+    check(b.volt_valid == 1 && b.voltage_mv == 11400, "sbs1 volt==11400");
+    check(strcmp(b.source, "BAT0 (EC MMIO)") == 0, "sbs1 source==BAT0 (EC MMIO)");
+
+    char fbuf[512];
+    uacpi_fmt_battery(&st, &b, fbuf, sizeof(fbuf));
+    check(strstr(fbuf, "MMIO=0xfe000000 (ECW1)") != NULL, "fmt_battery shows MMIO phys and region");
+
+    /* State 2: Plugged charging */
+    g_ec_mmio[0x01] = 0x03;
+    ab_mmio_put16(0x14, 3200);
+    ab_mmio_put16(0x16, 4000);
+    ab_mmio_put16(0x18, 0x0080);
+    ab_mmio_put16(0x1A, 1200);
+    uacpi_read_battery(1, &st, &b);
+    check(b.ac_online == 1 && b.charging == 1 && b.discharging == 0, "sbs2 plugged charging");
+    check(b.pct_valid == 1 && b.pct == 80, "sbs2 pct==80");
+
+    /* State 3: Plugged full */
+    g_ec_mmio[0x01] = 0x03;
+    ab_mmio_put16(0x14, 4000);
+    ab_mmio_put16(0x16, 4000);
+    ab_mmio_put16(0x18, 0x00A0);
+    ab_mmio_put16(0x1A, 0);
+    uacpi_read_battery(1, &st, &b);
+    check(b.ac_online == 1 && b.full == 1 && b.charging == 0 && b.discharging == 0, "sbs3 plugged full");
+    check(b.pct_valid == 1 && b.pct == 100, "sbs3 pct==100");
+
+    /* State 4: Unplugged at 100% */
+    g_ec_mmio[0x01] = 0x02;
+    ab_mmio_put16(0x14, 4000);
+    ab_mmio_put16(0x16, 4000);
+    ab_mmio_put16(0x18, 0x00C0);
+    ab_mmio_put16(0x1A, (u16)(i16)-200);
+    uacpi_read_battery(1, &st, &b);
+    check(b.ac_online == 0 && b.discharging == 1 && b.charging == 0, "sbs4 unplugged 100% discharging");
+    check(b.pct_valid == 1 && b.pct == 100, "sbs4 pct==100");
+}
+
+static void test_batdebug_excludes_vsec_keeps_ecw1_pecm(void) {
+    AmlBuf aml;
+    memset(&aml, 0, sizeof(aml));
+
+    /* VSEC (MUST NOT be emitted - used to match bare "EC") */
+    ab_u8(&aml, 0x5B); ab_u8(&aml, 0x80); ab_seg(&aml, "VSEC"); ab_u8(&aml, 0x00);
+    ab_u8(&aml, 0x0C); ab_u8(&aml, 0x00); ab_u8(&aml, 0x00); ab_u8(&aml, 0x00); ab_u8(&aml, 0xFD);
+    ab_u8(&aml, 0x0A); ab_u8(&aml, 0x10);
+
+    /* PECM (MUST be emitted) */
+    ab_u8(&aml, 0x5B); ab_u8(&aml, 0x80); ab_seg(&aml, "PECM"); ab_u8(&aml, 0x01);
+    ab_u8(&aml, 0x0B); ab_u8(&aml, 0x50); ab_u8(&aml, 0x02);
+    ab_u8(&aml, 0x0A); ab_u8(&aml, 0x02);
+
+    /* ECW1 (MUST be emitted) */
+    ab_u8(&aml, 0x5B); ab_u8(&aml, 0x80); ab_seg(&aml, "ECW1"); ab_u8(&aml, 0x00);
+    ab_u8(&aml, 0x0C); ab_u8(&aml, 0x00); ab_u8(&aml, 0x00); ab_u8(&aml, 0x00); ab_u8(&aml, 0xFE);
+    ab_u8(&aml, 0x0B); ab_u8(&aml, 0x00); ab_u8(&aml, 0x01);
+
+    static BdCap cap;
+    memset(&cap, 0, sizeof(cap));
+    uacpi_batdebug_aml(aml.buf, aml.len, 0, "DSDT", bd_capture, &cap);
+
+    check(strstr(cap.buf, "OpReg VSEC") == NULL, "batdebug excludes VSEC noise");
+    check(strstr(cap.buf, "OpReg PECM") != NULL, "batdebug includes PECM");
+    check(strstr(cap.buf, "OpReg ECW1") != NULL, "batdebug includes ECW1");
+}
+
 int main(void) {
     test_many_devs_and_scope();
     test_named_ec_fields_cap();
@@ -657,6 +799,8 @@ int main(void) {
     test_mobile_unknown_vs_desktop_ac();
     test_stray_5b_before_opreg();
     test_batdebug_aml();
+    test_asus_ecw1_mmio_and_sbs();
+    test_batdebug_excludes_vsec_keeps_ecw1_pecm();
     printf("[ACPI-TEST] %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

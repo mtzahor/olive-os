@@ -11,6 +11,7 @@
 #define OLIVE_ACPI_OP_CLEAR_PM1_STS 3U /* arg1 = mask (safe W1C bits), arg2 = 0 */
 #define OLIVE_ACPI_OP_EC_READ       4U /* arg1 = ec_reg (0..255), arg2 = u8 *val_out */
 #define OLIVE_ACPI_OP_POWER_ACTION  5U /* arg1 = OLIVE_ACPI_ACT_*, arg2 = 0 */
+#define OLIVE_ACPI_OP_EC_MEM_READ   6U /* arg1 = byte_off (0..ec_mmio_len-1), arg2 = u8 *val_out */
 
 /* Power actions for OLIVE_ACPI_OP_POWER_ACTION */
 #define OLIVE_ACPI_ACT_POWEROFF   1U
@@ -78,6 +79,14 @@ typedef struct {
     u8   pad2;
     u16  ec_cmd_port;
     u16  ec_data_port;
+    u8   ec_mmio_present;
+    u8   pecm_space;        /* 0 = SysMem, 1 = SysIO, 0xFF = none */
+    u16  ec_mmio_len;       /* mapped length in bytes (0..4096) */
+    u64  ec_mmio_phys;      /* resolved physical base address of ECW1/MMIO EC */
+    u64  pecm_addr;         /* physical or I/O base address of PECM (if found) */
+    u32  ramb_val;          /* 32-bit RAMB value read from PECM (if found) */
+    char ec_mmio_region[5]; /* 4-char AML region name (e.g. "ECW1") */
+    u8   pad_ec[3];
     OliveAcpiTableDesc tables[OLIVE_ACPI_MAX_TABLES];
 } OliveAcpiInfo;
 

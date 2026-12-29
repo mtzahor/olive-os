@@ -29,9 +29,11 @@ typedef struct {
 
 typedef struct {
     char name[5];
-    u8   byte_off;
+    u8   is_mmio;
+    u16  byte_off;
     u8   bit_off;
     u8   bit_len;
+    u8   pad[2];
 } UAcpiEcField;
 
 typedef struct {
@@ -72,6 +74,7 @@ typedef struct {
     u8              has_lid;
     char            ec_regions[UACPI_MAX_EC_REGIONS][5];
     u8              ec_region_base[UACPI_MAX_EC_REGIONS];
+    u8              ec_region_is_mmio[UACPI_MAX_EC_REGIONS];
     u32             ec_region_count;
     UAcpiEcField    ec_fields[UACPI_MAX_EC_FIELDS];
     u32             ec_field_count;
@@ -116,6 +119,7 @@ typedef void (*UAcpiEmitFn)(void *ctx, const char *line);
 
 void        uacpi_decode_eisa_id(u32 eisa, char out[8]);
 void        uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out);
+void        uacpi_aml_register_mmio_region(UAcpiAmlSummary *out, const char reg_name[5]);
 void        uacpi_aml_scan_methods(const u8 *aml, usize len, UAcpiAmlSummary *out);
 void        uacpi_resolve_bat_map(UAcpiAmlSummary *aml);
 bool        uacpi_query(u32 sysinfo_cap, UAcpiState *out);

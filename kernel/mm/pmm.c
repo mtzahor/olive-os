@@ -20,6 +20,10 @@ typedef struct {
 static RamRange g_ram_regions[PMM_MAX_RAM_REGIONS];
 static u32 g_ram_region_count = 0;
 
+#define PMM_MAX_USABLE_REGIONS 256
+static RamRange g_usable_ram_ranges[PMM_MAX_USABLE_REGIONS];
+static u32 g_usable_ram_count = 0;
+
 static void record_ram_range(u64 start, u64 size) {
     if (size == 0) return;
     u64 end = (size > (~0ULL) - start) ? (~0ULL) : (start + size);
@@ -27,6 +31,16 @@ static void record_ram_range(u64 start, u64 size) {
         g_ram_regions[g_ram_region_count].start = start;
         g_ram_regions[g_ram_region_count].end = end;
         g_ram_region_count++;
+    }
+}
+
+static void record_usable_ram_range(u64 start, u64 size) {
+    if (size == 0) return;
+    u64 end = (size > (~0ULL) - start) ? (~0ULL) : (start + size);
+    if (g_usable_ram_count < PMM_MAX_USABLE_REGIONS) {
+        g_usable_ram_ranges[g_usable_ram_count].start = start;
+        g_usable_ram_ranges[g_usable_ram_count].end = end;
+        g_usable_ram_count++;
     }
 }
 
@@ -79,6 +93,7 @@ static void mark_range_free(u64 start, u64 num_pages) {
 void pmm_init(const OliveBootInfo *bi) {
     const OliveMemRegion *mmap = (const OliveMemRegion *)phys_to_virt(bi->mmap_phys);
     g_ram_region_count = 0;
+    g_usable_ram_count = 0;
     u64 max_addr = 0;
     for (u32 i = 0; i < bi->mmap_count; i++) {
         u32 t = mmap[i].type;
@@ -90,6 +105,15 @@ void pmm_init(const OliveBootInfo *bi) {
             t == OLIVE_MEM_KERNEL) {
             u64 rsz = mmap[i].num_pages * PAGE_SIZE;
             record_ram_range(mmap[i].phys_start, rsz);
+        }
+        /* Strictly exclude ACPI_RECLAIM and ACPI_NVS here; only usable OS RAM
+         * and firmware-loaded boot images are recorded. */
+        if (t == OLIVE_MEM_USABLE ||
+            t == OLIVE_MEM_BOOT_RECLAIM ||
+            t == OLIVE_MEM_LOADER_DATA ||
+            t == OLIVE_MEM_KERNEL) {
+            u64 rsz = mmap[i].num_pages * PAGE_SIZE;
+            record_usable_ram_range(mmap[i].phys_start, rsz);
         }
         if (t == OLIVE_MEM_USABLE ||
             t == OLIVE_MEM_BOOT_RECLAIM ||
@@ -104,28 +128,44 @@ void pmm_init(const OliveBootInfo *bi) {
     record_ram_range(bi->ramfs_phys_base, bi->ramfs_size);
     record_ram_range(bi->desktop_phys_base, bi->desktop_size);
     record_ram_range(bi->netd_phys_base, bi->netd_size);
+    record_usable_ram_range(bi->kernel_phys_base, bi->kernel_size);
+    record_usable_ram_range(bi->init_phys_base, bi->init_size);
+    record_usable_ram_range(bi->shell_phys_base, bi->shell_size);
+    record_usable_ram_range(bi->ramfs_phys_base, bi->ramfs_size);
+    record_usable_ram_range(bi->desktop_phys_base, bi->desktop_size);
+    record_usable_ram_range(bi->netd_phys_base, bi->netd_size);
     if (bi->rtw_fw_phys_base != 0 && bi->rtw_fw_size != 0) {
         record_ram_range(bi->rtw_fw_phys_base, bi->rtw_fw_size);
+        record_usable_ram_range(bi->rtw_fw_phys_base, bi->rtw_fw_size);
     }
     if (bi->wallpaper_phys_base != 0 && bi->wallpaper_size != 0) {
         record_ram_range(bi->wallpaper_phys_base, bi->wallpaper_size);
+        record_usable_ram_range(bi->wallpaper_phys_base, bi->wallpaper_size);
     }
     if (bi->apps_phys_base != 0 && bi->apps_size != 0) {
         record_ram_range(bi->apps_phys_base, bi->apps_size);
+        record_usable_ram_range(bi->apps_phys_base, bi->apps_size);
     }
     if (bi->kernel_elf_phys != 0 && bi->kernel_elf_size != 0) {
         record_ram_range(bi->kernel_elf_phys, bi->kernel_elf_size);
+        record_usable_ram_range(bi->kernel_elf_phys, bi->kernel_elf_size);
     }
     if (bi->bootx64_phys_base != 0 && bi->bootx64_size != 0) {
         record_ram_range(bi->bootx64_phys_base, bi->bootx64_size);
+        record_usable_ram_range(bi->bootx64_phys_base, bi->bootx64_size);
     }
     if (bi->buildid_phys_base != 0 && bi->buildid_size != 0) {
         record_ram_range(bi->buildid_phys_base, bi->buildid_size);
+        record_usable_ram_range(bi->buildid_phys_base, bi->buildid_size);
     }
-    record_ram_range(bi->mmap_phys, ALIGN_UP((u64)bi->mmap_count * (u64)sizeof(OliveMemRegion), PAGE_SIZE));
+    u64 mmap_sz = ALIGN_UP((u64)bi->mmap_count * (u64)sizeof(OliveMemRegion), PAGE_SIZE);
+    record_ram_range(bi->mmap_phys, mmap_sz);
     record_ram_range((u64)bi - HHDM_BASE, PAGE_SIZE);
+    record_usable_ram_range(bi->mmap_phys, mmap_sz);
+    record_usable_ram_range((u64)bi - HHDM_BASE, PAGE_SIZE);
     if (bi->bootlog.reserved_ok) {
         record_ram_range(bi->bootlog.phys_addr, bi->bootlog.size_bytes);
+        record_usable_ram_range(bi->bootlog.phys_addr, bi->bootlog.size_bytes);
     }
     g_max_phys = ALIGN_UP(max_addr, PAGE_SIZE);
     g_total_frames = g_max_phys / PAGE_SIZE;
@@ -312,6 +352,18 @@ bool pmm_overlaps_ram(u64 phys, usize size) {
     u64 end = phys + size;
     for (u32 i = 0; i < g_ram_region_count; i++) {
         if (phys < g_ram_regions[i].end && end > g_ram_regions[i].start) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool pmm_overlaps_usable_ram(u64 phys, usize size) {
+    if (size == 0 || size > (~0ULL) - phys) return true;
+    if (phys < 0x100000ULL) return true; /* low 1 MiB (real-mode IVT/BDA/BIOS) */
+    u64 end = phys + size;
+    for (u32 i = 0; i < g_usable_ram_count; i++) {
+        if (phys < g_usable_ram_ranges[i].end && end > g_usable_ram_ranges[i].start) {
             return true;
         }
     }

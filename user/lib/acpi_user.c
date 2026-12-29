@@ -597,6 +597,22 @@ static void scan_battery_method(const char last_seg[5], const u8 *aml, usize m_s
     }
 }
 
+void uacpi_aml_register_mmio_region(UAcpiAmlSummary *out, const char reg_name[5]) {
+    if (!out || !reg_name || !reg_name[0]) return;
+    i32 idx = find_ec_region(out, reg_name);
+    if (idx >= 0) {
+        out->ec_region_is_mmio[idx] = 1;
+        return;
+    }
+    if (out->ec_region_count < UACPI_MAX_EC_REGIONS) {
+        u32 ri = out->ec_region_count++;
+        ua_memcpy(out->ec_regions[ri], reg_name, 5);
+        out->ec_regions[ri][4] = 0;
+        out->ec_region_base[ri] = 0;
+        out->ec_region_is_mmio[ri] = 1;
+    }
+}
+
 static bool parse_ec_field_list(const u8 *aml, usize field_start, usize field_end,
                                 u32 base_byte_off, UAcpiAmlSummary *out) {
     usize p = field_start;
@@ -608,6 +624,8 @@ static bool parse_ec_field_list(const u8 *aml, usize field_start, usize field_en
     if (p >= field_end) return false;
     p++; /* FieldFlags byte */
 
+    u8 is_mmio = out->ec_region_is_mmio[ridx];
+    u32 max_bits = is_mmio ? 32768U : 2048U;
     u32 bit_pos = ((u32)out->ec_region_base[ridx] + base_byte_off) * 8U;
     u32 guard = 0;
     u32 parsed_items = 0;
@@ -618,7 +636,7 @@ static bool parse_ec_field_list(const u8 *aml, usize field_start, usize field_en
             p++;
             usize skip_bits = 0;
             if (!read_pkg_length(aml, field_end, &p, &skip_bits)) break;
-            if (skip_bits > 4096U || bit_pos > 2048U) break;
+            if (skip_bits > max_bits || bit_pos > max_bits) break;
             bit_pos += (u32)skip_bits;
             parsed_items++;
         } else if (b == 0x01) { /* AccessField */
@@ -637,18 +655,21 @@ static bool parse_ec_field_list(const u8 *aml, usize field_start, usize field_en
             usize bit_len = 0;
             if (!read_pkg_length(aml, field_end, &p, &bit_len)) break;
             if (bit_len == 0 || bit_len > 4096U) break;
-            if (bit_len <= 32U && bit_pos < 2048U && out->ec_field_count < UACPI_MAX_EC_FIELDS) {
+            if (bit_len <= 32U && bit_pos < max_bits && out->ec_field_count < UACPI_MAX_EC_FIELDS) {
                 /* Avoid exact duplicate field names with identical offset */
                 if (find_ec_field(out, seg) < 0) {
                     UAcpiEcField *f = &out->ec_fields[out->ec_field_count++];
                     ua_memcpy(f->name, seg, 5);
-                    f->byte_off = (u8)(bit_pos / 8U);
+                    f->is_mmio = is_mmio;
+                    f->byte_off = (u16)(bit_pos / 8U);
                     f->bit_off = (u8)(bit_pos % 8U);
                     f->bit_len = (u8)bit_len;
+                    f->pad[0] = 0;
+                    f->pad[1] = 0;
                 }
             }
             parsed_items++;
-            if (bit_pos > 2048U - (u32)bit_len) break;
+            if (bit_pos > max_bits - (u32)bit_len) break;
             bit_pos += (u32)bit_len;
         } else {
             break;
@@ -760,6 +781,7 @@ void uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out) {
                             u32 ri = out->ec_region_count++;
                             ua_memcpy(out->ec_regions[ri], last_seg, 5);
                             out->ec_region_base[ri] = (got_off && roff < 256ULL) ? (u8)roff : 0;
+                            out->ec_region_is_mmio[ri] = 0;
                         }
                     }
                     if (got_len) {
@@ -919,7 +941,7 @@ void uacpi_resolve_bat_map(UAcpiAmlSummary *aml) {
         "B0RC", "B1RC", "B0C3", "B1C3", "B0RM", "B1RM", "BRC0", "BRC1",
         "BRCM", "BREM", "BARC", "RMCP", "RMC0", "BRCP", "CAPR", "BRCA",
         "B0CA", "B1CA", "MB0R", "MBRC", "R0RC", "LBRC",
-        "B0CR", "B0PR", "B0RP", "B0CC"
+        "B0CR", "B0PR", "B0RP"
     };
     static const char *const k_rem_pairs[][2] = {
         { "B0RL", "B0RH" }, { "B1RL", "B1RH" }, { "BRCL", "BRCH" },
@@ -961,7 +983,11 @@ void uacpi_resolve_bat_map(UAcpiAmlSummary *aml) {
     static const char *const k_ac[] = {
         "ACST", "ADPT", "AC0P", "ACIN", "ADPR", "APWR", "ACPS", "ACON",
         "RACP", "EACP", "PWRS", "RPWR", "EXAC", "ACEX", "ADP0", "ACOK",
-        "B0AC", "BACS", "CHGA", "ACFL", "ADPN", "AC0S", "ADP1", "AC0_", "PWR0"
+        "B0AC", "BACS", "CHGA", "ACFL", "ADPN", "AC0S", "ADP1", "AC0_", "PWR0",
+        "EPWS"
+    };
+    static const char *const k_rate[] = {
+        "B0CC", "B1CC", "B0PR", "B0CR"
     };
 
     if (bm->rsoc < 0) bm->rsoc = pick_first_field(aml, k_rsoc, sizeof(k_rsoc) / sizeof(k_rsoc[0]));
@@ -987,6 +1013,7 @@ void uacpi_resolve_bat_map(UAcpiAmlSummary *aml) {
         }
     }
     if (bm->ac_bit < 0) bm->ac_bit = pick_first_field(aml, k_ac, sizeof(k_ac) / sizeof(k_ac[0]));
+    if (bm->rate_lo < 0) bm->rate_lo = pick_first_field(aml, k_rate, sizeof(k_rate) / sizeof(k_rate[0]));
 }
 
 bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
@@ -997,6 +1024,11 @@ bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
         return false;
     }
     (void)sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_TELEMETRY, (u64)&out->tel, 0);
+
+    /* Pre-register kernel-discovered memory-mapped EC region (e.g. ASUS ECW1) */
+    if (out->info.ec_mmio_present && out->info.ec_mmio_region[0] != 0) {
+        uacpi_aml_register_mmio_region(&out->aml, out->info.ec_mmio_region);
+    }
 
     /* Pass 1: Parse DSDT and all SSDT tables in userspace via temporary VMO */
     for (u32 t = 0; t < out->info.table_count; t++) {
@@ -1066,6 +1098,10 @@ static bool ec_read_u8(u32 sysinfo_cap, u8 reg, u8 *out_val) {
     return sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_READ, (u64)reg, (u64)out_val) == OLIVE_OK;
 }
 
+static bool ec_mem_read_u8(u32 sysinfo_cap, u32 offset, u8 *out_val) {
+    return sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_MEM_READ, (u64)offset, (u64)out_val) == OLIVE_OK;
+}
+
 static bool read_ec_field_u32(u32 sysinfo_cap, const UAcpiAmlSummary *aml, i16 idx, u32 *out_val) {
     if (idx < 0 || (u32)idx >= aml->ec_field_count) return false;
     const UAcpiEcField *f = &aml->ec_fields[idx];
@@ -1075,9 +1111,14 @@ static bool read_ec_field_u32(u32 sysinfo_cap, const UAcpiAmlSummary *aml, i16 i
     if (nbytes == 0 || nbytes > 3U) return false;
     u32 raw = 0;
     for (u32 b = 0; b < nbytes; b++) {
-        if ((u32)f->byte_off + b > 255U) return false;
         u8 v = 0;
-        if (!ec_read_u8(sysinfo_cap, (u8)(f->byte_off + b), &v)) return false;
+        if (f->is_mmio) {
+            if ((u32)f->byte_off + b >= 4096U) return false;
+            if (!ec_mem_read_u8(sysinfo_cap, (u32)f->byte_off + b, &v)) return false;
+        } else {
+            if ((u32)f->byte_off + b > 255U) return false;
+            if (!ec_read_u8(sysinfo_cap, (u8)(f->byte_off + b), &v)) return false;
+        }
         raw |= (u32)v << (b * 8U);
     }
     raw >>= f->bit_off;
@@ -1130,7 +1171,7 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
         else if (k == UACPI_DEV_EC) found_ec = true;
         else if (k == UACPI_DEV_LID) out->has_lid = 1;
     }
-    out->has_ec = (st->info.ec_present || found_ec) ? 1 : 0;
+    out->has_ec = (st->info.ec_present || st->info.ec_mmio_present || found_ec) ? 1 : 0;
     out->ec_status = st->tel.ec_status;
 
     bool is_mobile = (st->info.preferred_pm_profile == 2U || st->info.preferred_pm_profile == 8U);
@@ -1156,7 +1197,7 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
         ua_strcpy(out->status_text, "Power Unknown", sizeof(out->status_text));
     }
 
-    if (!st->info.ec_present || sysinfo_cap == 0) {
+    if ((!st->info.ec_present && !st->info.ec_mmio_present) || sysinfo_cap == 0) {
         ua_strcpy(out->diag_reg, "EC none", sizeof(out->diag_reg));
         return;
     }
@@ -1164,6 +1205,7 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
     const UAcpiAmlSummary *aml = &st->aml;
     const UAcpiBatMap *bm = &aml->bat_map;
     usize dp = 0;
+    bool used_mmio = false;
 
     if (aml->bat_map_init && aml->ec_field_count > 0) {
         /* Priority 1: remaining capacity / full (or design) capacity */
@@ -1183,7 +1225,8 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
                 out->rem_cap = (u16)(rem > 65535U ? 65535U : rem);
                 out->full_cap = (u16)full;
                 out->has_battery = 1;
-                ua_strcpy(out->source, "BAT0 (DSDT EC)", sizeof(out->source));
+                if (aml->ec_fields[bm->rem_lo].is_mmio) used_mmio = true;
+                ua_strcpy(out->source, used_mmio ? "BAT0 (EC MMIO)" : "BAT0 (DSDT EC)", sizeof(out->source));
                 fmt_diag_field(out->diag_reg, &dp, sizeof(out->diag_reg), aml, bm->rem_lo);
                 ua_append_ch(out->diag_reg, &dp, sizeof(out->diag_reg), '/');
                 fmt_diag_field(out->diag_reg, &dp, sizeof(out->diag_reg), aml, ref_full_lo);
@@ -1197,7 +1240,8 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
                 out->pct_valid = 1;
                 out->pct = (u8)rsoc;
                 out->has_battery = 1;
-                ua_strcpy(out->source, "BAT0 (DSDT EC)", sizeof(out->source));
+                if (aml->ec_fields[bm->rsoc].is_mmio) used_mmio = true;
+                ua_strcpy(out->source, used_mmio ? "BAT0 (EC MMIO)" : "BAT0 (DSDT EC)", sizeof(out->source));
                 dp = 0;
                 fmt_diag_field(out->diag_reg, &dp, sizeof(out->diag_reg), aml, bm->rsoc);
             }
@@ -1218,7 +1262,36 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
         bool has_acv = read_ec_field_u32(sysinfo_cap, aml, bm->ac_bit, &acv);
         bool has_stv = read_ec_field_u32(sysinfo_cap, aml, bm->state, &stv);
         if (has_acv && (acv & 1U)) out->ac_online = 1;
-        if (has_stv) {
+
+        if (bm->state >= 0 && (u32)bm->state < aml->ec_field_count &&
+            aml->ec_fields[bm->state].bit_len == 16U) {
+            /* Smart Battery Specification (SBS v1.1) 16-bit BatteryStatus:
+             *   bit 5 (0x0020) = FULLY_CHARGED
+             *   bit 6 (0x0040) = DISCHARGING
+             * Refined with signed 16-bit current (e.g. B0CC mA) when present. */
+            if (aml->ec_fields[bm->state].is_mmio) {
+                used_mmio = true;
+                if (out->has_battery) ua_strcpy(out->source, "BAT0 (EC MMIO)", sizeof(out->source));
+            }
+            u32 rate_raw = 0;
+            bool has_rate = (bm->rate_lo >= 0 && (u32)bm->rate_lo < aml->ec_field_count &&
+                             aml->ec_fields[bm->rate_lo].bit_len == 16U &&
+                             read_ec_field_u32(sysinfo_cap, aml, bm->rate_lo, &rate_raw));
+            i16 curr_ma = (i16)(rate_raw & 0xFFFFU);
+            if (has_rate && curr_ma < -5) {
+                out->discharging = 1;
+                out->charging = 0;
+            } else if (has_rate && curr_ma > 5) {
+                out->charging = 1;
+                out->discharging = 0;
+            } else if (has_stv && (stv & 0x0020U)) {
+                out->full = 1;
+            } else if (has_stv && (stv & 0x0040U)) {
+                out->discharging = 1;
+            } else if (has_acv && out->ac_online) {
+                out->charging = 1;
+            }
+        } else if (has_stv) {
             if (stv & 0x02U) out->charging = 1;
             else if (stv & 0x01U) out->discharging = 1;
         } else {
@@ -1237,7 +1310,7 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
             ua_strcpy(out->status_text, "Discharging", sizeof(out->status_text));
         } else if (out->full || (out->pct_valid && out->pct >= 99 && (!has_acv || out->ac_online))) {
             out->full = 1;
-            out->ac_online = 1;
+            if (!has_acv || out->ac_online) out->ac_online = 1;
             ua_strcpy(out->status_text, "Fully Charged", sizeof(out->status_text));
         } else if (out->pct_valid) {
             ua_strcpy(out->status_text, out->ac_online ? "On AC Power" : "On Battery", sizeof(out->status_text));
@@ -1263,6 +1336,11 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
                 }
             }
         }
+        return;
+    }
+
+    if (!st->info.ec_present) {
+        ua_strcpy(out->diag_reg, st->info.ec_mmio_present ? "MMIO no fields" : "EC none", sizeof(out->diag_reg));
         return;
     }
 
@@ -1341,6 +1419,13 @@ usize uacpi_fmt_battery(const UAcpiState *st, const UAcpiBattery *bat, char *buf
         ua_append(buf, &p, cap, " (cmd=0x"); ua_append_hex(buf, &p, cap, st->info.ec_cmd_port, 2);
         ua_append(buf, &p, cap, " data=0x"); ua_append_hex(buf, &p, cap, st->info.ec_data_port, 2);
         ua_append(buf, &p, cap, ")");
+    }
+    if (st && st->info.ec_mmio_present) {
+        ua_append(buf, &p, cap, "  MMIO=0x"); ua_append_hex(buf, &p, cap, st->info.ec_mmio_phys, 8);
+        ua_append(buf, &p, cap, " ("); ua_append(buf, &p, cap, st->info.ec_mmio_region);
+        ua_append(buf, &p, cap, ")");
+    } else if (st && st->info.ramb_val != 0) {
+        ua_append(buf, &p, cap, "  RAMB=0x"); ua_append_hex(buf, &p, cap, st->info.ramb_val, 8);
     }
     if (bat->diag_reg[0]) {
         ua_append(buf, &p, cap, "  Map="); ua_append(buf, &p, cap, bat->diag_reg);
@@ -1674,7 +1759,8 @@ static const char *bd_rspace_name(u8 sp) {
 
 static bool bd_is_interesting_name(const char *s) {
     static const char *const k_kw[] = {
-        "EC", "ERAM", "RAM", "BAT", "ADP", "AC0", "AC_", "PWR", "CHG",
+        "EC0", "H_EC", "ECW", "ERAM", "PECM", "RAMW", "ECOR",
+        "RAM", "BAT", "ADP", "AC0", "AC_", "PWR", "CHG",
         "SMB", "I2C", "GSB", "ASUS", "ATKD", "LID", "ESPI", "LPCB",
         "SIO", "WM", "NVS"
     };
@@ -1700,6 +1786,17 @@ static bool bd_is_interesting_dev(const char *name, const char *hid, const char 
     };
     for (usize i = 0; i < sizeof(k_dkw) / sizeof(k_dkw[0]); i++) {
         if (bd_contains_ci(name, k_dkw[i])) return true;
+    }
+    return false;
+}
+
+static bool bd_is_primary_method(const char seg[5]) {
+    static const char *const k_pri[] = {
+        "_BST", "_BIF", "_BIX", "_PSR",
+        "FBST", "FBIF", "UPBS", "UPBI", "GBST", "GBIF", "BT_P"
+    };
+    for (usize i = 0; i < sizeof(k_pri) / sizeof(k_pri[0]); i++) {
+        if (ua_eq4(seg, k_pri[i])) return true;
     }
     return false;
 }
@@ -2334,64 +2431,68 @@ void uacpi_batdebug_aml(const u8 *aml, usize len, u32 table_idx,
         }
     }
 
-    /* ---- Pass C: Battery / AC / EC Methods (refs + bytecode hex dump) ---- */
-    sp = 0;
+    /* ---- Pass C: Battery / AC / EC Methods (primary first, then secondary) ---- */
     u32 meth_emitted = 0;
-    for (usize i = 0; i < len && meth_emitted < BD_MAX_METH_EMIT; i++) {
-        while (sp > 0 && i >= stk[sp - 1].end_off) sp--;
-        u8 op = aml[i];
-        if (op == 0x10 || (op == 0x5B && i + 1 < len && aml[i + 1] == 0x82)) {
-            usize p = (op == 0x10) ? (i + 1) : (i + 2);
-            usize ps = p, pl = 0;
-            if (read_pkg_length(aml, len, &p, &pl) && pl <= len - ps) {
-                usize se = ps + pl;
-                char nm[16], seg[5];
-                if (read_name_string(aml, se, &p, nm, seg) && sp < BD_SCOPE_MAX && se > p) {
-                    stk[sp].end_off = se;
-                    ua_strcpy(stk[sp].name, nm, sizeof(stk[sp].name));
-                    stk[sp].is_dev = (op == 0x5B) ? 1 : 0;
-                    sp++;
+    for (int pri_pass = 0; pri_pass < 2 && meth_emitted < BD_MAX_METH_EMIT; pri_pass++) {
+        sp = 0;
+        for (usize i = 0; i < len && meth_emitted < BD_MAX_METH_EMIT; i++) {
+            while (sp > 0 && i >= stk[sp - 1].end_off) sp--;
+            u8 op = aml[i];
+            if (op == 0x10 || (op == 0x5B && i + 1 < len && aml[i + 1] == 0x82)) {
+                usize p = (op == 0x10) ? (i + 1) : (i + 2);
+                usize ps = p, pl = 0;
+                if (read_pkg_length(aml, len, &p, &pl) && pl <= len - ps) {
+                    usize se = ps + pl;
+                    char nm[16], seg[5];
+                    if (read_name_string(aml, se, &p, nm, seg) && sp < BD_SCOPE_MAX && se > p) {
+                        stk[sp].end_off = se;
+                        ua_strcpy(stk[sp].name, nm, sizeof(stk[sp].name));
+                        stk[sp].is_dev = (op == 0x5B) ? 1 : 0;
+                        sp++;
+                    }
                 }
+                continue;
             }
-            continue;
-        }
-        if (op != 0x14) continue;
-        usize p = i + 1, ps = p, pl = 0;
-        if (!read_pkg_length(aml, len, &p, &pl) || pl > len - ps) continue;
-        usize me = ps + pl;
-        char nm[16], seg[5];
-        if (!read_name_string(aml, me, &p, nm, seg) || p >= me) continue;
-        u8 mflags = aml[p++];
-        bd_scope_fmt(stk, sp, scope_path, sizeof(scope_path));
-        if (!bd_is_interesting_method(seg, scope_path)) continue;
-        usize body_len = me - p;
-        if (body_len == 0 || body_len > 8192U) continue;
+            if (op != 0x14) continue;
+            usize p = i + 1, ps = p, pl = 0;
+            if (!read_pkg_length(aml, len, &p, &pl) || pl > len - ps) continue;
+            usize me = ps + pl;
+            char nm[16], seg[5];
+            if (!read_name_string(aml, me, &p, nm, seg) || p >= me) continue;
+            u8 mflags = aml[p++];
+            bd_scope_fmt(stk, sp, scope_path, sizeof(scope_path));
+            if (!bd_is_interesting_method(seg, scope_path)) continue;
+            bool is_pri = bd_is_primary_method(seg);
+            if ((pri_pass == 0) != is_pri) continue;
+            usize body_len = me - p;
+            if (body_len == 0 || body_len > 8192U) continue;
 
-        usize lp = 0;
-        g_bd_line[0] = 0;
-        ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  t");
-        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), table_idx);
-        ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
-        ua_append(g_bd_line, &lp, sizeof(g_bd_line), scope_path);
-        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " Method ");
-        ua_append(g_bd_line, &lp, sizeof(g_bd_line), nm);
-        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " len=");
-        ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), body_len);
-        ua_append(g_bd_line, &lp, sizeof(g_bd_line), " flags=0x");
-        ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), mflags, 2);
-        emit(ctx, g_bd_line);
-
-        bd_emit_method_refs(aml, p, me, emit, ctx);
-
-        usize hlen = body_len < BD_MAX_METH_HEX ? body_len : BD_MAX_METH_HEX;
-        for (usize off = 0; off < hlen; off += 32) {
-            lp = 0;
+            usize lp = 0;
             g_bd_line[0] = 0;
-            ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  hex: ");
-            bd_append_raw_hex(g_bd_line, &lp, sizeof(g_bd_line), aml + p + off, hlen - off, 32);
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  t");
+            ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), table_idx);
+            ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), scope_path);
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), " Method ");
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), nm);
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), " len=");
+            ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), body_len);
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), " flags=0x");
+            ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), mflags, 2);
             emit(ctx, g_bd_line);
+
+            bd_emit_method_refs(aml, p, me, emit, ctx);
+
+            usize hlen = body_len < BD_MAX_METH_HEX ? body_len : BD_MAX_METH_HEX;
+            for (usize off = 0; off < hlen; off += 32) {
+                lp = 0;
+                g_bd_line[0] = 0;
+                ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  hex: ");
+                bd_append_raw_hex(g_bd_line, &lp, sizeof(g_bd_line), aml + p + off, hlen - off, 32);
+                emit(ctx, g_bd_line);
+            }
+            meth_emitted++;
         }
-        meth_emitted++;
     }
 }
 
@@ -2494,6 +2595,52 @@ void uacpi_batdebug(u32 sysinfo_cap, const UAcpiState *st, UAcpiEmitFn emit, voi
 
     /* Section 2: Live EC Probe (before AML dumps so it is always visible near top) */
     emit(ctx, "[BATDEBUG] 2. Live EC Probe");
+    lp = 0;
+    g_bd_line[0] = 0;
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  EC MMIO: present=");
+    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_mmio_present);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " reg=");
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_mmio_region[0] ? st->info.ec_mmio_region : "-");
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " phys=0x");
+    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_mmio_phys, 8);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " len=0x");
+    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_mmio_len, 4);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " pecm_sp=");
+    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), st->info.pecm_space);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " pecm_addr=0x");
+    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->info.pecm_addr, 8);
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), " ramb=0x");
+    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->info.ramb_val, 8);
+    emit(ctx, g_bd_line);
+
+    if (st->info.ec_mmio_present && st->info.ec_mmio_len > 0) {
+        u32 dlen = st->info.ec_mmio_len < 128U ? st->info.ec_mmio_len : 128U;
+        u8 mbuf[128];
+        u8 mok[128];
+        ua_memset(mbuf, 0, sizeof(mbuf));
+        ua_memset(mok, 0, sizeof(mok));
+        for (u32 r = 0; r < dlen; r++) {
+            u8 val = 0;
+            if (ec_mem_read_u8(sysinfo_cap, r, &val)) {
+                mbuf[r] = val;
+                mok[r] = 1;
+            }
+        }
+        for (u32 row = 0; row < dlen; row += 16) {
+            lp = 0;
+            g_bd_line[0] = 0;
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  MMIO ");
+            ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), row, 2);
+            ua_append(g_bd_line, &lp, sizeof(g_bd_line), ":");
+            for (u32 c = 0; c < 16 && row + c < dlen; c++) {
+                ua_append_ch(g_bd_line, &lp, sizeof(g_bd_line), ' ');
+                if (mok[row + c]) ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), mbuf[row + c], 2);
+                else ua_append(g_bd_line, &lp, sizeof(g_bd_line), "--");
+            }
+            emit(ctx, g_bd_line);
+        }
+    }
+
     if (!st->info.ec_present || st->info.ec_cmd_port == 0) {
         emit(ctx, "  EC not present on this platform");
     } else {
