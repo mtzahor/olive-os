@@ -128,3 +128,4 @@ const AppCallbacks *app_2048_cb(void);
 const AppCallbacks *app_mines_cb(void);
 const AppCallbacks *app_snake_cb(void);
 const AppCallbacks *app_crashlab_cb(void);
+const AppCallbacks *app_bench3d_cb(void);

@@ -1612,6 +1612,29 @@ void gfx_draw_app_icon(AppId id, i32 x, i32 y, i32 size) {
         gfx_draw_shield_icon(x + size / 2, y + size / 2, (i32)(size * 0.66f), RGB(255, 244, 230));
         break;
     }
+    case APP_BENCH3D: {
+        draw_icon_base(x, y, size, r, RGB(28, 42, 54), RGB(14, 20, 28));
+        float cx = (float)x + (float)size * 0.50f;
+        float cy = (float)y + (float)size * 0.52f;
+        float rx = 13.5f * s, ry = 7.6f * s, hh = 13.0f * s;
+        /* Isometric cube top face (emerald-gold glow) */
+        float tx[4] = { 0.0f, rx, 0.0f, -rx };
+        float ty[4] = { -hh - ry, -hh, -hh + ry, -hh };
+        gfx_fill_polygon_aa(tx, ty, 4, (i32)cx, (i32)cy, RGB(154, 224, 108));
+        /* Left face (deep teal-olive) */
+        float lx[4] = { -rx, 0.0f, 0.0f, -rx };
+        float ly[4] = { -hh, -hh + ry, ry, 0.0f };
+        gfx_fill_polygon_aa(lx, ly, 4, (i32)cx, (i32)cy, RGB(54, 138, 128));
+        /* Right face (warm amber-emerald) */
+        float rfx[4] = { 0.0f, rx, rx, 0.0f };
+        float rfy[4] = { -hh + ry, -hh, 0.0f, ry };
+        gfx_fill_polygon_aa(rfx, rfy, 4, (i32)cx, (i32)cy, RGB(224, 174, 68));
+        /* Subtle wireframe highlight edges */
+        gfx_draw_line_aa((i32)cx, (i32)(cy - hh - ry), (i32)(cx + rx), (i32)(cy - hh), RGB(236, 255, 220));
+        gfx_draw_line_aa((i32)cx, (i32)(cy - hh - ry), (i32)(cx - rx), (i32)(cy - hh), RGB(236, 255, 220));
+        gfx_draw_line_aa((i32)cx, (i32)(cy - hh + ry), (i32)cx, (i32)(cy + ry), RGB(255, 248, 214));
+        break;
+    }
     default:
         draw_icon_base(x, y, size, r, g_th->accent_hover, g_th->accent);
         break;

@@ -110,7 +110,7 @@ int main(void) {
     u_print((g_gpu_info.flags & OLIVE_GPU_FLAG_HW_CURSOR) ? "+hwcur" : "");
     u_print(", ramfs=");
     u_print(g_has_ramfs ? "yes" : "no");
-    u_print(", multi-proc=15)\n");
+    u_print(", multi-proc=16)\n");
 
     OliveInputEvent evs[32];
     for (;;) {

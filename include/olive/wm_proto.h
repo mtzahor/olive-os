@@ -24,7 +24,8 @@ typedef enum {
     APP_MINES      = 12,
     APP_SNAKE      = 13,
     APP_CRASHLAB   = 14,
-    APP_COUNT      = 15,
+    APP_BENCH3D    = 15,
+    APP_COUNT      = 16,
 } AppId;
 
 /* Special startup arguments used by init.c / terminal crash-isolation self-tests */

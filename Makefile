@@ -192,7 +192,8 @@ APPS_SRCS := \
 	user/apps/app_calendar.c \
 	user/apps/app_converter.c \
 	user/apps/app_games.c \
-	user/apps/app_crashlab.c
+	user/apps/app_crashlab.c \
+	user/apps/app_bench3d.c
 
 APPS_OBJS := \
 	$(BUILD)/user/crt0.o \

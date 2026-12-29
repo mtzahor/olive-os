@@ -981,7 +981,7 @@ static void cmd_faultstorm(void) {
 static int find_app_id(const char *s) {
     static const char *names[APP_COUNT] = {
         "terminal","monitor","files","notes","calc","browser","appearance",
-        "clock","paint","calendar","converter","2048","mines","snake","crashlab"
+        "clock","paint","calendar","converter","2048","mines","snake","crashlab","bench3d"
     };
     for (int i = 0; i < APP_COUNT; i++) if (u_strcmp(s, names[i]) == 0) return i;
     return -1;
@@ -1246,7 +1246,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
         } else {
             term_println_c("Core:     help [posix]  man <topic>  vi [file]  cc <file.c>  uname  ps  caps", 0);
             term_println_c("POSIX:    sh  ls  cd  pwd  mkdir  cp  mv  rm  cat  grep  sed  awk  sort  wc  find  base64", 1);
-            term_println_c("Hardware: lspci  lsusb  gpu  gpubench  brightness  audio  volume  beep  chime  acpi", 0);
+            term_println_c("Hardware: lspci  lsusb  gpu  gpubench  bench3d  brightness  audio  volume  beep  chime  acpi", 0);
             term_println_c("Storage:  lsblk  diskls [vol] [path]  diskcat <vol> <path>  (/mnt/vol0 in POSIX)", 0);
             term_println_c("Diag:     input  klog  bootlog  savelog  ipcbench  fputest  sectest  faultstorm", 0);
             term_println_c("Apps:     open <name>  kill <name>  crash [pf|div0|ud]", 0);
@@ -1255,9 +1255,9 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
             term_println_c("Power:    reboot  shutdown  poweroff", 0);
         }
     } else if (u_strcmp(c, "apps") == 0) {
-        term_println_c("15 Isolated Ring 3 Apps:", 1);
+        term_println_c("16 Isolated Ring 3 Apps:", 1);
         term_println_c("  terminal monitor files notes calc browser appearance", 0);
-        term_println_c("  clock paint calendar converter 2048 mines snake crashlab", 0);
+        term_println_c("  clock paint calendar converter 2048 mines snake crashlab bench3d", 0);
     } else if (u_strcmp(c, "sysinfo") == 0) {
         OliveSysInfo si; a_memset(&si, 0, sizeof(si));
         sys_sysinfo(APP_CAP_SYSINFO, &si);
@@ -1282,6 +1282,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
     else if (u_strcmp(c, "lspci") == 0) print_diag(OLIVE_DIAG_PCI, "PCIe Devices:");
     else if (u_strcmp(c, "gpu") == 0) print_diag(OLIVE_DIAG_GPU, "Graphics & Display Engine:");
     else if (u_strcmp(c, "gpubench") == 0) cmd_gpubench();
+    else if (u_strcmp(c, "bench3d") == 0) app_open_app(APP_BENCH3D, NULL);
     else if (u_strcmp(c, "brightness") == 0 || u_strcmp(c, "volume") == 0 ||
              u_strcmp(c, "beep") == 0 || u_strcmp(c, "acpi") == 0 ||
              u_strcmp(c, "diskls") == 0 || u_strcmp(c, "diskcat") == 0 ||

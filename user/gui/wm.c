@@ -34,6 +34,7 @@ static const OliveAppMeta g_app_meta[APP_COUNT] = {
     [APP_MINES]      = { "mines",      "Minesweeper",       "classic",      "Games",    396, 476, 330, 400, 0, 0, 0, 0 },
     [APP_SNAKE]      = { "snake",      "Snake",             "arcade",       "Games",    476, 462, 380, 360, 0, 0, 0, 0 },
     [APP_CRASHLAB]   = { "crashlab",   "Crash Lab",         "sandbox",      "System",   560, 450, 420, 360, 1, 0, 0, 0 },
+    [APP_BENCH3D]    = { "bench3d",    "Xe 3D Bench",       "3D + Xe HW",   "System",   920, 560, 660, 460, 1, 0, 0, 1 },
 };
 
 const OliveAppMeta *wm_app_meta(AppId id) {
@@ -622,6 +623,7 @@ static void layout_default_windows(void) {
         g_wins[APP_APPEARANCE].rect = (Rect){ (sw - 960) / 2, work_top + 60, 960, 640 };
         g_wins[APP_PAINT].rect = (Rect){ sw - 880, work_top + 46, 840, 580 };
         g_wins[APP_CRASHLAB].rect = (Rect){ 72, work_top + 60, 620, 490 };
+        g_wins[APP_BENCH3D].rect = (Rect){ (sw - 1060) / 2, work_top + 38, 1060, 660 };
     } else {
         g_wins[APP_MONITOR].rect = (Rect){ sw - 540, work_top + 12, 512, work_h - 24 };
         g_wins[APP_CLOCK].rect = (Rect){ 48, work_top + 38, 430, 458 };
@@ -633,6 +635,7 @@ static void layout_default_windows(void) {
         g_wins[APP_MINES].rect = (Rect){ 432, work_top + 28, 396, 480 };
         g_wins[APP_SNAKE].rect = (Rect){ 848, work_top + 28, 396, 480 };
         g_wins[APP_CRASHLAB].rect = (Rect){ 54, work_top + 40, 560, 450 };
+        g_wins[APP_BENCH3D].rect = (Rect){ (sw - 920) / 2, work_top + 24, 920, 560 };
     }
 }
 
