@@ -10,6 +10,7 @@ import select
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -93,7 +94,6 @@ REQUIRED_MARKERS = [
     "posix-if-ok",
     "[DESKTOP] Reaped ",
     "[PWR] Reaped ",
-    "[PWR] Flushed ",
     "posix-arith=42",
     "b2xpdmU=",
     "VI(1)",
@@ -134,6 +134,9 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=75.0)
     args = parser.parse_args()
 
+    dbg_fd, dbg_path = tempfile.mkstemp(prefix="olive_qemu_dbg_", suffix=".log")
+    os.close(dbg_fd)
+
     cmd = [
         "qemu-system-x86_64",
         "-machine", "q35,accel=tcg",
@@ -160,6 +163,8 @@ def main() -> int:
         "-display", "none",
         "-serial", "stdio",
         "-no-reboot",
+        "-d", "cpu_reset,guest_errors",
+        "-D", dbg_path,
     ]
 
     proc = subprocess.Popen(
@@ -228,6 +233,9 @@ def main() -> int:
     cmd_idx = 0
     last_send = 0.0
     exited_cleanly = False
+    unexpected_rc: int | None = None
+    unexpected_at: float | None = None
+    dbg_tail = ""
 
     try:
         assert proc.stdout is not None and proc.stdin is not None
@@ -247,6 +255,9 @@ def main() -> int:
                     break
 
             if proc.poll() is not None:
+                if shutdown_sent_at is None:
+                    unexpected_rc = proc.returncode
+                    unexpected_at = time.monotonic() - start
                 break
 
             if not sent_cmds and "[DESKTOP] Olive GUI online" in full:
@@ -283,8 +294,19 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+        try:
+            dbg_text = Path(dbg_path).read_text(encoding="utf-8", errors="replace")
+            dbg_tail = "\n".join(dbg_text.splitlines()[-60:])
+        except OSError:
+            dbg_tail = ""
+        try:
+            os.unlink(dbg_path)
+        except OSError:
+            pass
 
     missing = [m for m in REQUIRED_MARKERS if m not in full]
+    if not re.search(r"\[PWR\] Flushed \d+ writable volume\(s\) \(\d+ dirty\) and \d+ drive cache\(s\) before poweroff", full):
+        missing.append("[PWR] Flushed <v> writable volume(s) (<d> dirty) and <c> drive cache(s) before poweroff")
     m_wc = re.search(r"\[TIME\] Wall clock:\s*(\d+)\s*UTC\s*\(source=(\w+)\)", full)
     if not m_wc or int(m_wc.group(1)) < 1704067200 or m_wc.group(2) == "UNAVAILABLE":
         missing.append("valid [TIME] Wall clock (epoch >= 1704067200, source != UNAVAILABLE)")
@@ -302,10 +324,15 @@ def main() -> int:
     leaked = [s for s in forbidden_secrets if s in full]
     if leaked:
         missing.append(f"LEAKED SECRETS IN OUTPUT: {leaked}")
-    if missing or "[PANIC]" in full or "[INIT] FAIL:" in full:
-        print("\n[TEST FAILED] Missing markers:", missing, file=sys.stderr)
-        return 1
-    if not exited_cleanly:
+    if missing or "[PANIC]" in full or "[INIT] FAIL:" in full or not exited_cleanly:
+        if unexpected_rc is not None and unexpected_at is not None:
+            print(f"\n[TEST FAILED] QEMU exited unexpectedly with returncode={unexpected_rc} at {unexpected_at:.2f}s", file=sys.stderr)
+        if dbg_tail:
+            print("\n--- QEMU debug log (cpu_reset,guest_errors) tail ---", file=sys.stderr)
+            print(dbg_tail, file=sys.stderr)
+        if missing or "[PANIC]" in full or "[INIT] FAIL:" in full:
+            print("\n[TEST FAILED] Missing markers:", missing, file=sys.stderr)
+            return 1
         print("\n[TEST FAILED] QEMU did not exit cleanly with code 0 after 'shutdown'!", file=sys.stderr)
         return 1
     print("\n[TEST OK] All SMP, PCIe, e1000e, netd (TLS 1.3), PS/2 AUX, USB xHCI, Ring-3 IPC, GUI Desktop, and clean ACPI shutdown checks passed!")

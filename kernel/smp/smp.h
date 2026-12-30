@@ -38,6 +38,7 @@ static inline CpuLocal *smp_current(void) {
 
 void smp_init_bsp(void);
 void smp_start_aps(void);
+void smp_mark_ap_online(CpuLocal *cpu);
 u32  smp_cpu_count(void);
 u32  smp_online_count(void);
 u32  smp_bsp_apic_id(void);

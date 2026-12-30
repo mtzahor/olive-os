@@ -96,9 +96,14 @@ NORETURN void ap_main(CpuLocal *cpu) {
     sched_init_ap(cpu);
     timer_init_ap();
 
-    __atomic_store_n(&cpu->online, true, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&g_online_count, 1, __ATOMIC_ACQ_REL);
     sched_start_ap(cpu);
+}
+
+void smp_mark_ap_online(CpuLocal *cpu) {
+    if (!cpu || cpu->is_bsp) return;
+    if (!__atomic_exchange_n(&cpu->online, true, __ATOMIC_ACQ_REL)) {
+        __atomic_fetch_add(&g_online_count, 1, __ATOMIC_ACQ_REL);
+    }
 }
 
 static u64 build_ap_pml4(void) {

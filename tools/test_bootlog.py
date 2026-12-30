@@ -263,7 +263,7 @@ def main() -> int:
         )
         if not ok1:
             return fail("normal_save", "QEMU did not exit cleanly with code 0", out1)
-        if "[PWR] Flushed " not in out1:
+        if not re.search(r"\[PWR\] Flushed \d+ writable volume\(s\) \(\d+ dirty\) and \d+ drive cache\(s\) before reboot", out1):
             return fail("normal_save", "missing [PWR] Flushed summary before reboot", out1)
         if sha256_file(other_img) != other_sha_orig:
             return fail("normal_save", "second disk image was MODIFIED!", out1)

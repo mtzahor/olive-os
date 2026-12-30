@@ -27,6 +27,10 @@ static bool is_running_on_any_cpu_locked(Thread *t) {
 
 static void idle_thread_fn(void *arg) {
     (void)arg;
+    CpuLocal *cpu = smp_current();
+    if (cpu && !cpu->is_bsp) {
+        smp_mark_ap_online(cpu);
+    }
     for (;;) {
         sti();
         hlt();
