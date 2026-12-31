@@ -32,8 +32,9 @@ def main() -> int:
 
     cmd = [
         "qemu-system-x86_64",
-        "-machine", "q35,accel=tcg",
-        "-cpu", "qemu64,+apic,+x2apic",
+        "-machine", "q35",
+        "-accel", "tcg,thread=single",
+        "-cpu", "qemu64,+apic",
         "-smp", "4",
         "-m", "512M",
         "-device", "qemu-xhci,id=xhci",

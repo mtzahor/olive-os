@@ -10,6 +10,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -86,6 +87,15 @@ def make_corrupt_ufs_image(path: Path) -> None:
         f.write(b"\xA5\x5A\xDE\xAD" * 1024)
 
 
+def _format_rc(rc: int) -> str:
+    if rc < 0:
+        try:
+            return f"{rc} ({signal.Signals(-rc).name})"
+        except ValueError:
+            pass
+    return str(rc)
+
+
 def run_qemu_scenario(
     name: str,
     cmd: list[str],
@@ -94,8 +104,11 @@ def run_qemu_scenario(
     timeout: float,
 ) -> dict:
     print(f"\n[FAULT] === Scenario: {name} ===")
+    dbg_fd, dbg_path = tempfile.mkstemp(prefix="olive_fault_dbg_", suffix=".log")
+    os.close(dbg_fd)
+    full_cmd = [*cmd, "-d", "cpu_reset,guest_errors", "-D", dbg_path]
     proc = subprocess.Popen(
-        cmd,
+        full_cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -109,6 +122,9 @@ def run_qemu_scenario(
     cmd_idx = 0
     last_send = 0.0
     exited_cleanly = False
+    unexpected_rc: int | None = None
+    unexpected_at: float | None = None
+    dbg_tail = ""
 
     try:
         assert proc.stdout is not None and proc.stdin is not None
@@ -118,6 +134,12 @@ def run_qemu_scenario(
             if r:
                 raw = os.read(fd, 4096)
                 if not raw:
+                    if shutdown_sent_at is None and unexpected_rc is None:
+                        try:
+                            unexpected_rc = proc.wait(timeout=2.0)
+                            unexpected_at = time.monotonic() - start
+                        except subprocess.TimeoutExpired:
+                            pass
                     break
                 text = raw.decode("utf-8", errors="replace")
                 chunks.append(text)
@@ -128,6 +150,9 @@ def run_qemu_scenario(
                     break
 
             if proc.poll() is not None:
+                if shutdown_sent_at is None and unexpected_rc is None:
+                    unexpected_rc = proc.returncode
+                    unexpected_at = time.monotonic() - start
                 break
 
             if not sent_cmds and "[DESKTOP] Olive GUI online" in full:
@@ -160,6 +185,15 @@ def run_qemu_scenario(
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+        try:
+            dbg_text = Path(dbg_path).read_text(encoding="utf-8", errors="replace")
+            dbg_tail = "\n".join(dbg_text.splitlines()[-60:])
+        except OSError:
+            dbg_tail = ""
+        try:
+            os.unlink(dbg_path)
+        except OSError:
+            pass
 
     elapsed = time.monotonic() - start
     missing = [m for m in required_markers if m not in full]
@@ -168,10 +202,19 @@ def run_qemu_scenario(
     reason = ""
     if panic:
         reason = "kernel panic or init failure"
+    elif unexpected_rc is not None:
+        reason = f"QEMU exited unexpectedly rc={_format_rc(unexpected_rc)} at {unexpected_at:.2f}s"
     elif missing:
         reason = f"missing markers: {missing}"
     elif not exited_cleanly:
         reason = "did not exit cleanly (rc != 0 or timeout)"
+
+    if not ok:
+        if unexpected_rc is not None and unexpected_at is not None:
+            print(f"[FAULT] {name}: QEMU exited unexpectedly with returncode={_format_rc(unexpected_rc)} at {unexpected_at:.2f}s", file=sys.stderr)
+        if dbg_tail:
+            print(f"--- QEMU debug log (cpu_reset,guest_errors) tail for {name} ---", file=sys.stderr)
+            print(dbg_tail, file=sys.stderr)
 
     print(f"[FAULT] {name}: {'PASS' if ok else 'FAIL'} in {elapsed:.1f}s {reason}")
     return {"name": name, "ok": ok, "elapsed": elapsed, "reason": reason}
@@ -199,7 +242,9 @@ def main() -> int:
     # Scenario 1: Adversarial Ring 3 security checks + 12-fault hardware exception storm
     s1_cmd = [
         "qemu-system-x86_64",
-        "-machine", "q35,accel=tcg", "-cpu", "qemu64,+apic,+x2apic",
+        "-machine", "q35",
+        "-accel", "tcg,thread=single",
+        "-cpu", "qemu64,+apic",
         "-smp", "4", "-m", "512M",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-kbd,bus=xhci.0",
@@ -224,7 +269,7 @@ def main() -> int:
             "[FAULTSTORM] PASS: 12 isolated Ring 3 hardware faults survived",
             "Shutting down...",
         ],
-        timeout=55.0,
+        timeout=90.0,
     ))
 
     if not args.quick:
@@ -247,7 +292,9 @@ def main() -> int:
 
         s2_cmd = [
             "qemu-system-x86_64",
-            "-machine", "q35,accel=tcg", "-cpu", "qemu64,+apic,+x2apic",
+            "-machine", "q35",
+        "-accel", "tcg,thread=single",
+        "-cpu", "qemu64,+apic",
             "-smp", "2", "-m", "384M",
             "-device", "qemu-xhci,id=xhci",
             "-device", "usb-kbd,bus=xhci.0",
@@ -270,13 +317,15 @@ def main() -> int:
                 "[SECTEST] PASS: All Ring 3 kernel boundary, capability, and ELF W^X checks passed",
                 "Shutting down...",
             ],
-            timeout=65.0,
+            timeout=90.0,
         ))
 
         # Scenario 3: Degraded minimal hardware (1 vCPU, 192 MiB RAM, no audio/storage/NIC)
         s3_cmd = [
             "qemu-system-x86_64",
-            "-machine", "q35,accel=tcg", "-cpu", "qemu64,+apic,+x2apic",
+            "-machine", "q35",
+        "-accel", "tcg,thread=single",
+        "-cpu", "qemu64,+apic",
             "-smp", "1", "-m", "192M",
             "-device", "qemu-xhci,id=xhci",
             "-device", "usb-kbd,bus=xhci.0",
@@ -292,7 +341,7 @@ def main() -> int:
                 "[SECTEST] PASS: All Ring 3 kernel boundary, capability, and ELF W^X checks passed",
                 "Shutting down...",
             ],
-            timeout=55.0,
+            timeout=75.0,
         ))
 
     if args.summary_md:

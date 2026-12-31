@@ -349,7 +349,6 @@ NORETURN void kmain(const OliveBootInfo *bi) {
                                bi->bootx64_phys_base, bi->bootx64_size,
                                bi->buildid_phys_base, bi->buildid_size);
     sched_init_bsp();
-    smp_start_aps();
     bootsplash_stage(3);
 
     pci_set_fb_range(bi->fb.phys_base, bi->fb.size_bytes);
@@ -365,6 +364,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     ps2_init();
     xhci_init();
     i2c_hid_init();
+    smp_start_aps();
     bootsplash_stage(4);
 
     /* Load Ring 3 bootstrap root server from boot RAM buffer */

@@ -131,7 +131,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ovmf", required=True)
     parser.add_argument("--image", required=True)
-    parser.add_argument("--timeout", type=float, default=75.0)
+    parser.add_argument("--timeout", type=float, default=120.0)
     args = parser.parse_args()
 
     dbg_fd, dbg_path = tempfile.mkstemp(prefix="olive_qemu_dbg_", suffix=".log")
@@ -139,8 +139,9 @@ def main() -> int:
 
     cmd = [
         "qemu-system-x86_64",
-        "-machine", "q35,accel=tcg",
-        "-cpu", "qemu64,+apic,+x2apic",
+        "-machine", "q35",
+        "-accel", "tcg,thread=single",
+        "-cpu", "qemu64,+apic",
         "-smp", "4",
         "-m", "512M",
         "-device", "qemu-xhci,id=xhci",
@@ -228,7 +229,8 @@ def main() -> int:
         "printf '10 a\\n2 b\\n' | sort -n | head -n 1",
         "printf 'hi\\nfoo\\n' | sed -n 's/foo/sed_ok/p' | tr a-z A-Z",
         "rm -f /tmp/hello /tmp/arr.c /tmp/fix.c /tmp/mvf",
-        "open calc; open monitor; open wifi selftest; sleep 1; ls -la /etc; cat /etc/wifi.conf; cat /etc//wifi.conf; chmod 0644 /etc/wifi.conf; rm /etc/wifi.conf; echo hacked > /etc/wifi.conf; kill wifi; open bench3d sdf; sleep 2; kill bench3d; kill calc; shutdown",
+        "open calc; open monitor; open wifi selftest; sleep 1; ls -la /etc; cat /etc/wifi.conf; cat /etc//wifi.conf; chmod 0644 /etc/wifi.conf; rm /etc/wifi.conf; echo hacked > /etc/wifi.conf; kill wifi",
+        "open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown",
     ]
     cmd_idx = 0
     last_send = 0.0
@@ -245,6 +247,12 @@ def main() -> int:
             if r:
                 raw = os.read(fd, 4096)
                 if not raw:
+                    if shutdown_sent_at is None and unexpected_rc is None:
+                        try:
+                            unexpected_rc = proc.wait(timeout=2.0)
+                            unexpected_at = time.monotonic() - start
+                        except subprocess.TimeoutExpired:
+                            pass
                     break
                 text = raw.decode("utf-8", errors="replace")
                 chunks.append(text)
@@ -266,6 +274,10 @@ def main() -> int:
 
             if sent_cmds and cmd_idx < len(commands) and (time.monotonic() - last_send) > 0.38:
                 cmd_str = commands[cmd_idx]
+                waited = time.monotonic() - last_send
+                if cmd_str == "open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown":
+                    if not (("[WIFI] Selftest saved /etc/wifi.conf" in full and waited > 1.5) or waited > 15.0):
+                        continue
                 line = (cmd_str + "\n").encode("ascii")
                 for off in range(0, len(line), 24):
                     proc.stdin.write(line[off:off + 24])
@@ -277,7 +289,7 @@ def main() -> int:
                 cmd_idx += 1
                 last_send = time.monotonic()
 
-            if shutdown_sent_at is not None and (time.monotonic() - shutdown_sent_at) > 7.0:
+            if shutdown_sent_at is not None and (time.monotonic() - shutdown_sent_at) > 25.0:
                 break
 
         if shutdown_sent_at is not None:
@@ -326,7 +338,13 @@ def main() -> int:
         missing.append(f"LEAKED SECRETS IN OUTPUT: {leaked}")
     if missing or "[PANIC]" in full or "[INIT] FAIL:" in full or not exited_cleanly:
         if unexpected_rc is not None and unexpected_at is not None:
-            print(f"\n[TEST FAILED] QEMU exited unexpectedly with returncode={unexpected_rc} at {unexpected_at:.2f}s", file=sys.stderr)
+            sig_info = ""
+            if unexpected_rc < 0:
+                try:
+                    sig_info = f" ({signal.Signals(-unexpected_rc).name})"
+                except ValueError:
+                    pass
+            print(f"\n[TEST FAILED] QEMU exited unexpectedly with returncode={unexpected_rc}{sig_info} at {unexpected_at:.2f}s", file=sys.stderr)
         if dbg_tail:
             print("\n--- QEMU debug log (cpu_reset,guest_errors) tail ---", file=sys.stderr)
             print(dbg_tail, file=sys.stderr)

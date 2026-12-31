@@ -29,18 +29,18 @@ void vmm_invlpg(u64 virt) {
 }
 
 static u64 ensure_table(u64 *parent, u64 idx, bool user) {
-    u64 entry = parent[idx];
+    u64 entry = __atomic_load_n(&parent[idx], __ATOMIC_ACQUIRE);
     if (entry & PTE_P) {
         if (entry & PTE_PS) return 0; /* cannot descend into huge page */
         if (user && !(entry & PTE_USER)) {
-            parent[idx] |= PTE_USER;
+            __atomic_or_fetch(&parent[idx], PTE_USER, __ATOMIC_ACQ_REL);
         }
         return entry & PTE_ADDR_MASK;
     }
     u64 next = pmm_alloc_zero();
     if (next == 0) return 0;
     u64 flags = PTE_P | PTE_RW | (user ? PTE_USER : 0);
-    parent[idx] = next | flags;
+    __atomic_store_n(&parent[idx], next | flags, __ATOMIC_RELEASE);
     return next;
 }
 
@@ -128,7 +128,7 @@ bool vmm_map_page(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
     if (!pt_phys) return false;
 
     u64 *pt = get_table(pt_phys);
-    pt[(virt >> 12) & 0x1FF] = (phys & PTE_ADDR_MASK) | flags | PTE_P;
+    __atomic_store_n(&pt[(virt >> 12) & 0x1FF], (phys & PTE_ADDR_MASK) | flags | PTE_P, __ATOMIC_RELEASE);
     if ((read_cr3() & PTE_ADDR_MASK) == pml4_phys) {
         vmm_invlpg(virt);
     }
@@ -146,7 +146,7 @@ void vmm_unmap_page(u64 pml4_phys, u64 virt) {
     e = pd[(virt >> 21) & 0x1FF];
     if (!(e & PTE_P) || (e & PTE_PS)) return;
     u64 *pt = get_table(e & PTE_ADDR_MASK);
-    pt[(virt >> 12) & 0x1FF] = 0;
+    __atomic_store_n(&pt[(virt >> 12) & 0x1FF], 0ULL, __ATOMIC_RELEASE);
     if ((read_cr3() & PTE_ADDR_MASK) == pml4_phys) {
         vmm_invlpg(virt);
     }

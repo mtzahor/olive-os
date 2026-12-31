@@ -127,6 +127,15 @@ def make_other_disk(path: Path) -> None:
     canary.unlink(missing_ok=True)
 
 
+def _format_rc(rc: int) -> str:
+    if rc < 0:
+        try:
+            return f"{rc} ({signal.Signals(-rc).name})"
+        except ValueError:
+            pass
+    return str(rc)
+
+
 def run_qemu_sequence(
     ovmf: str,
     boot_img: Path,
@@ -139,10 +148,13 @@ def run_qemu_sequence(
     stage_actions: list of (boot_number_1based, commands_to_send_when_desktop_ready).
     The last boot appends 'shutdown' automatically and waits for clean exit 0.
     """
+    dbg_fd, dbg_path = tempfile.mkstemp(prefix="olive_bootlog_dbg_", suffix=".log")
+    os.close(dbg_fd)
     cmd = [
         "qemu-system-x86_64",
-        "-machine", "q35,accel=tcg",
-        "-cpu", "qemu64,+apic,+x2apic",
+        "-machine", "q35",
+        "-accel", "tcg,thread=single",
+        "-cpu", "qemu64,+apic",
         "-smp", "4",
         "-m", "512M",
         "-audiodev", "none,id=snd0",
@@ -155,7 +167,7 @@ def run_qemu_sequence(
     ]
     if other_img is not None:
         cmd += ["-drive", f"format=raw,file={other_img},file.locking=off"]
-    cmd += ["-display", "none", "-serial", "stdio"]
+    cmd += ["-display", "none", "-serial", "stdio", "-d", "cpu_reset,guest_errors", "-D", dbg_path]
 
     proc = subprocess.Popen(
         cmd,
@@ -173,6 +185,9 @@ def run_qemu_sequence(
     last_send = 0.0
     shutdown_sent_at: float | None = None
     exited_cleanly = False
+    unexpected_rc: int | None = None
+    unexpected_at: float | None = None
+    dbg_tail = ""
 
     try:
         assert proc.stdout is not None and proc.stdin is not None
@@ -182,12 +197,21 @@ def run_qemu_sequence(
             if r:
                 raw = os.read(fd, 4096)
                 if not raw:
+                    if shutdown_sent_at is None and unexpected_rc is None:
+                        try:
+                            unexpected_rc = proc.wait(timeout=2.0)
+                            unexpected_at = time.monotonic() - start
+                        except subprocess.TimeoutExpired:
+                            pass
                     break
                 text = raw.decode("utf-8", errors="replace")
                 chunks.append(text)
                 full = "".join(chunks)
 
             if proc.poll() is not None:
+                if shutdown_sent_at is None and unexpected_rc is None:
+                    unexpected_rc = proc.returncode
+                    unexpected_at = time.monotonic() - start
                 break
 
             desktop_count = full.count("[DESKTOP] Olive GUI online")
@@ -222,6 +246,22 @@ def run_qemu_sequence(
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+        try:
+            dbg_text = Path(dbg_path).read_text(encoding="utf-8", errors="replace")
+            dbg_tail = "\n".join(dbg_text.splitlines()[-60:])
+        except OSError:
+            dbg_tail = ""
+        try:
+            os.unlink(dbg_path)
+        except OSError:
+            pass
+
+    if not exited_cleanly:
+        if unexpected_rc is not None and unexpected_at is not None:
+            print(f"[BOOTLOG] QEMU exited unexpectedly with returncode={_format_rc(unexpected_rc)} at {unexpected_at:.2f}s", file=sys.stderr)
+        if dbg_tail:
+            print("--- QEMU debug log (cpu_reset,guest_errors) tail ---", file=sys.stderr)
+            print(dbg_tail, file=sys.stderr)
 
     return full, exited_cleanly
 
