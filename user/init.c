@@ -221,6 +221,29 @@ int main(void) {
         check(sys_cap_close((u32)no_mmio) == OLIVE_OK, "close no_mmio");
         check(sys_mmio_create(INIT_CAP_SYSINFO, 0x200000ULL, 4096) == OLIVE_ERR_INVAL,
               "full sysinfo still denied mapping physical RAM");
+        /* Verify kernel rejects invalid EC MMIO/IO ranges (no valid range mapped here) */
+        OliveAcpiEcMapReq bad_maps[] = {
+            { 0x200000ULL, 4096U, 0U },  /* usable RAM */
+            { 0x1000ULL, 256U, 0U },     /* < 1 MiB */
+            { 0xFE000000ULL, 0U, 0U },   /* zero length */
+            { 0xFE000000ULL, 8192U, 0U },/* > 4096 */
+        };
+        for (usize i = 0; i < sizeof(bad_maps) / sizeof(bad_maps[0]); i++) {
+            check(sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP,
+                               (u64)(uintptr_t)&bad_maps[i], 0) == OLIVE_ERR_INVAL,
+                  "EC_MEM_MAP rejects invalid range");
+        }
+        OliveAcpiEcIndexReq bad_idx[] = {
+            { 1, 0, 1, 0xE0, 4, 0x0060ULL },   /* IO < 0x100 */
+            { 1, 0, 1, 0xE0, 4, 0x0CF8ULL },   /* PCI CFG/reset */
+            { 0, 0, 1, 0xE0, 4, 0x200000ULL }, /* usable RAM */
+        };
+        for (usize i = 0; i < sizeof(bad_idx) / sizeof(bad_idx[0]); i++) {
+            u32 dummy = 0;
+            check(sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_READ,
+                               (u64)(uintptr_t)&bad_idx[i], (u64)(uintptr_t)&dummy) == OLIVE_ERR_INVAL,
+                  "EC_INDEX_READ rejects invalid range");
+        }
         u_print("[INIT] PASS: SYSINFO rights enforcement & physical RAM exclusion\n");
     }
 

@@ -82,6 +82,13 @@ void isr_dispatch(InterruptFrame *frame) {
     u8 vec = (u8)frame->vector;
     if (g_handlers[vec]) {
         g_handlers[vec](frame);
+        if ((frame->cs & 3) == 3) {
+            Thread *cur = sched_current();
+            if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
+                i64 code = cur->kill_pending ? cur->exit_code : cur->proc->exit_code;
+                thread_exit_current(code);
+            }
+        }
         return;
     }
 

@@ -861,6 +861,13 @@ static void cmd_sectest(void) {
                        "RO sysinfo rejects acpi_ctl power action", &fails);
             sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_CLEAR_PM1_STS, 0, 0) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects acpi_ctl clear_pm1_sts", &fails);
+            OliveAcpiEcIndexReq ec_idx_dummy; a_memset(&ec_idx_dummy, 0, sizeof(ec_idx_dummy));
+            u32 ec_idx_val = 0;
+            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)(uintptr_t)&ec_idx_dummy, (u64)(uintptr_t)&ec_idx_val) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects acpi_ctl ec_index_read", &fails);
+            OliveAcpiEcMapReq ec_map_dummy; a_memset(&ec_map_dummy, 0, sizeof(ec_map_dummy));
+            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&ec_map_dummy, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects acpi_ctl ec_mem_map", &fails);
             OliveFbMapInfo fb_dummy; a_memset(&fb_dummy, 0, sizeof(fb_dummy));
             sec_expect(sys_fb_map((u32)ro_sys, &fb_dummy) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects fb_map", &fails);
@@ -1477,6 +1484,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
         if (argc >= 3 && u_strcmp(argv[2], "repair") == 0) mode = 0x100;
         else if (argc >= 3 && u_strcmp(argv[2], "upgrade") == 0) mode = 0x200;
         else if (argc >= 3 && u_strcmp(argv[2], "flush") == 0) mode = 0x300;
+        else if (argc >= 3 && u_strcmp(argv[2], "killio") == 0) mode = 0x400;
         term_println_c("Running brokered dual-boot storage verification...", 1);
         app_send_action(ACT_STOR_TEST, dev_id | mode, NULL);
     } else if (u_strcmp(c, "storguardtest") == 0) {

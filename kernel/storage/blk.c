@@ -7,6 +7,7 @@
 #include "console/kprintf.h"
 #include "lib/string.h"
 #include "sync/mutex.h"
+#include "sched/thread.h"
 
 typedef struct {
     bool active;
@@ -363,13 +364,18 @@ static void dev_quiesce_end(BlkDevice *d) {
 static i32 rescan_quiesced(BlkDevice *d, u32 dev_id) {
     /* Caller holds exclusive d->rescanning = true with zero in_flight ops on dev_id */
     void *to_free[OLIVE_BLK_MAX_VOLS];
+    bool to_sync[OLIVE_BLK_MAX_VOLS];
     u32 fc = 0;
     kmutex_lock(&g_vol_lock);
     MountedVol kept[OLIVE_BLK_MAX_VOLS];
     u32 kc = 0;
     for (u32 i = 0; i < g_vol_count; i++) {
         if (g_vols[i].dev_id == dev_id) {
-            if (g_vols[i].fs_ctx) to_free[fc++] = g_vols[i].fs_ctx;
+            if (g_vols[i].fs_ctx) {
+                to_free[fc] = g_vols[i].fs_ctx;
+                to_sync[fc] = (!g_vols[i].read_only && g_vols[i].fs_type == OLIVE_FS_FAT32);
+                fc++;
+            }
             continue;
         }
         kept[kc] = g_vols[i];
@@ -381,7 +387,10 @@ static i32 rescan_quiesced(BlkDevice *d, u32 dev_id) {
     g_vol_count = kc;
     kmutex_unlock(&g_vol_lock);
 
-    for (u32 i = 0; i < fc; i++) kfree(to_free[i]);
+    for (u32 i = 0; i < fc; i++) {
+        if (to_sync[i]) (void)fat32_sync((Fat32Vol *)to_free[i]);
+        kfree(to_free[i]);
+    }
     scan_partitions(d);
 
     kmutex_lock(&g_vol_lock);
@@ -584,6 +593,10 @@ static i64 vol_acquire(u32 vol_id, bool need_write, MountedVol *snap, Fat32Vol *
         }
         if (g_devs[v->dev_id].rescanning) {
             kmutex_unlock(&g_vol_lock);
+            Thread *cur = sched_current();
+            if (cur && (cur->kill_pending || (cur->proc && cur->proc->killed))) {
+                return OLIVE_ERR_CLOSED;
+            }
             if (sched_is_running()) sched_yield();
             else cpu_pause();
             continue;

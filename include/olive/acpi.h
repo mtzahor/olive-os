@@ -2,8 +2,9 @@
 
 #include <olive/types.h>
 
-#define OLIVE_ACPI_MAX_TABLES     96U
-#define OLIVE_ACPI_MAX_TABLE_READ (2U * 1024U * 1024U)
+#define OLIVE_ACPI_MAX_TABLES      96U
+#define OLIVE_ACPI_MAX_TABLE_READ  (2U * 1024U * 1024U)
+#define OLIVE_ACPI_MAX_EC_MMIO_LEN 4096U
 
 /* SYS_ACPI_CTL operations */
 #define OLIVE_ACPI_OP_READ_TABLE    1U /* arg1 = table_index, arg2 = OliveAcpiReadReq * */
@@ -12,6 +13,8 @@
 #define OLIVE_ACPI_OP_EC_READ       4U /* arg1 = ec_reg (0..255), arg2 = u8 *val_out */
 #define OLIVE_ACPI_OP_POWER_ACTION  5U /* arg1 = OLIVE_ACPI_ACT_*, arg2 = 0 */
 #define OLIVE_ACPI_OP_EC_MEM_READ   6U /* arg1 = byte_off (0..ec_mmio_len-1), arg2 = u8 *val_out */
+#define OLIVE_ACPI_OP_EC_INDEX_READ 7U /* arg1 = OliveAcpiEcIndexReq *, arg2 = u32 *val_out */
+#define OLIVE_ACPI_OP_EC_MEM_MAP    8U /* arg1 = OliveAcpiEcMapReq *, arg2 = 0 */
 
 /* Power actions for OLIVE_ACPI_OP_POWER_ACTION */
 #define OLIVE_ACPI_ACT_POWEROFF   1U
@@ -80,15 +83,26 @@ typedef struct {
     u16  ec_cmd_port;
     u16  ec_data_port;
     u8   ec_mmio_present;
-    u8   pecm_space;        /* 0 = SysMem, 1 = SysIO, 0xFF = none */
+    u8   pad_ec;
     u16  ec_mmio_len;       /* mapped length in bytes (0..4096) */
-    u64  ec_mmio_phys;      /* resolved physical base address of ECW1/MMIO EC */
-    u64  pecm_addr;         /* physical or I/O base address of PECM (if found) */
-    u32  ramb_val;          /* 32-bit RAMB value read from PECM (if found) */
-    char ec_mmio_region[5]; /* 4-char AML region name (e.g. "ECW1") */
-    u8   pad_ec[3];
+    u64  ec_mmio_phys;      /* kernel-validated/mapped EC MMIO physical base */
     OliveAcpiTableDesc tables[OLIVE_ACPI_MAX_TABLES];
 } OliveAcpiInfo;
+
+typedef struct {
+    u8  space;     /* 0 = SystemMemory, 1 = SystemIO */
+    u8  eind_off;  /* index register byte offset (0..255) */
+    u8  edat_off;  /* data register byte offset (0..255) */
+    u8  reg_off;   /* starting index byte to read */
+    u32 count;     /* bytes to read (1..4) */
+    u64 base_addr; /* physical MMIO or SystemIO base address */
+} OliveAcpiEcIndexReq;
+
+typedef struct {
+    u64 phys_addr;
+    u32 length;
+    u32 pad;
+} OliveAcpiEcMapReq;
 
 typedef struct {
     u32 offset;

@@ -715,6 +715,107 @@ static void ramfs_selftest_child(void) {
     sys_exit(0);
 }
 
+static void iokill_selftest_child(void) {
+    u64 va = 0;
+    if (sys_vmo_map(APP_CAP_SURFACE, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK) {
+        sys_exit(90);
+    }
+    OliveIoKillShm *shm = (OliveIoKillShm *)(uintptr_t)va;
+    u32 vol = shm->vol_id;
+    u32 wid = shm->worker_id;
+    u32 rnd = shm->round;
+    __atomic_store_n(&shm->started, 1U, __ATOMIC_RELEASE);
+
+    static u8 wbuf[7168];
+    static u8 rbuf[512];
+    static OliveDirEntry dents[12];
+    for (u32 iter = 0; ; iter++) {
+        u32 wlen = 4096U + (iter & 3U) * 1024U;
+        for (u32 k = 0; k < wlen; k++) {
+            wbuf[k] = (u8)((rnd * 31U + wid * 17U + iter * 7U + k) & 0xFFU);
+        }
+        char path[64];
+        usize p = 0;
+        a_append(path, &p, sizeof(path), "/KillIo/R");
+        p += a_fmt_u64(path + p, sizeof(path) - p, rnd);
+        a_append(path, &p, sizeof(path), "_W");
+        p += a_fmt_u64(path + p, sizeof(path) - p, wid);
+        a_append(path, &p, sizeof(path), "_");
+        p += a_fmt_u64(path + p, sizeof(path) - p, iter & 3U);
+        a_append(path, &p, sizeof(path), ".bin");
+
+        OliveStorWriteReq wr;
+        a_memset(&wr, 0, sizeof(wr));
+        wr.vol_id = vol;
+        wr.offset = 0;
+        wr.len = wlen;
+        wr.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC;
+        wr.buf_ptr = (u64)(uintptr_t)wbuf;
+        a_strcpy(wr.path, path, sizeof(wr.path));
+        i64 wrc = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)(uintptr_t)&wr);
+        if (wrc == OLIVE_ERR_CLOSED) sys_exit(0);
+        if (wrc != (i64)wlen) __atomic_fetch_add(&shm->write_errs, 1U, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&shm->ops_done, 1U, __ATOMIC_RELAXED);
+
+        OliveStorReadReq rr;
+        a_memset(&rr, 0, sizeof(rr));
+        rr.vol_id = vol;
+        rr.offset = 0;
+        rr.max_len = sizeof(rbuf);
+        rr.buf_ptr = (u64)(uintptr_t)rbuf;
+        a_strcpy(rr.path, path, sizeof(rr.path));
+        i64 rrc = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)(uintptr_t)&rr);
+        if (rrc == OLIVE_ERR_CLOSED) sys_exit(0);
+        __atomic_fetch_add(&shm->ops_done, 1U, __ATOMIC_RELAXED);
+
+        OliveDirEntry st_e;
+        OliveStorStatReq sr;
+        a_memset(&sr, 0, sizeof(sr));
+        sr.vol_id = vol;
+        sr.entry_ptr = (u64)(uintptr_t)&st_e;
+        a_strcpy(sr.path, path, sizeof(sr.path));
+        i64 src = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_STAT, (u64)(uintptr_t)&sr);
+        if (src == OLIVE_ERR_CLOSED) sys_exit(0);
+
+        OliveStorListReq lr;
+        a_memset(&lr, 0, sizeof(lr));
+        lr.vol_id = vol;
+        lr.max_entries = 12;
+        lr.entries_ptr = (u64)(uintptr_t)dents;
+        a_strcpy(lr.path, "/KillIo", sizeof(lr.path));
+        i64 lrc = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_LIST, (u64)(uintptr_t)&lr);
+        if (lrc == OLIVE_ERR_CLOSED) sys_exit(0);
+        __atomic_fetch_add(&shm->ops_done, 1U, __ATOMIC_RELAXED);
+
+        if ((iter & 3U) == 3U) {
+            char tpath[64];
+            usize tp = 0;
+            a_append(tpath, &tp, sizeof(tpath), "/KillIo/R");
+            tp += a_fmt_u64(tpath + tp, sizeof(tpath) - tp, rnd);
+            a_append(tpath, &tp, sizeof(tpath), "_W");
+            tp += a_fmt_u64(tpath + tp, sizeof(tpath) - tp, wid);
+            a_append(tpath, &tp, sizeof(tpath), "_tmp.txt");
+            static const char k_tmp[] = "tmp";
+            OliveStorWriteReq tw;
+            a_memset(&tw, 0, sizeof(tw));
+            tw.vol_id = vol;
+            tw.len = 3;
+            tw.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC;
+            tw.buf_ptr = (u64)(uintptr_t)k_tmp;
+            a_strcpy(tw.path, tpath, sizeof(tw.path));
+            i64 trc = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)(uintptr_t)&tw);
+            if (trc == OLIVE_ERR_CLOSED) sys_exit(0);
+            OliveStorPathReq ul;
+            a_memset(&ul, 0, sizeof(ul));
+            ul.vol_id = vol;
+            a_strcpy(ul.path, tpath, sizeof(ul.path));
+            i64 urc = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_UNLINK, (u64)(uintptr_t)&ul);
+            if (urc == OLIVE_ERR_CLOSED) sys_exit(0);
+            __atomic_fetch_add(&shm->ops_done, 1U, __ATOMIC_RELAXED);
+        }
+    }
+}
+
 int main(u64 app_id) {
     /* Automated Ring 3 crash-isolation self-test entrypoints */
     if (app_id == APP_ARG_SELFTEST_PF) {
@@ -734,6 +835,9 @@ int main(u64 app_id) {
     }
     if (app_id == APP_ARG_SELFTEST_RAMFS) {
         ramfs_selftest_child();
+    }
+    if (app_id == APP_ARG_SELFTEST_IOKILL) {
+        iokill_selftest_child();
     }
     if (app_id == APP_ARG_SELFTEST_KPROBE) {
         volatile const u64 *kptr = (volatile const u64 *)0xFFFFFFFF80000000ULL;

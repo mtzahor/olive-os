@@ -8,6 +8,12 @@
 /* Host mock EC register banks (256 bytes each: legacy I/O EC and MMIO EC) */
 static u8 g_ec[256];
 static u8 g_ec_mmio[256];
+static u32 g_mock_ramb = 0;
+static u32 g_idx_calls = 0;
+static OliveAcpiEcIndexReq g_last_idx_req;
+static u32 g_map_calls = 0;
+static OliveAcpiEcMapReq g_last_map_req;
+static i64 g_mock_map_rc = OLIVE_OK;
 static int g_pass = 0;
 static int g_fail = 0;
 
@@ -32,6 +38,19 @@ i64 sys_acpi_ctl(u32 cap, u32 op, u64 a1, u64 a2) {
         if (a1 >= 256 || !a2) return OLIVE_ERR_INVAL;
         *(u8 *)(uintptr_t)a2 = g_ec_mmio[a1];
         return OLIVE_OK;
+    }
+    if (op == OLIVE_ACPI_OP_EC_INDEX_READ) {
+        if (!a1 || !a2) return OLIVE_ERR_INVAL;
+        g_idx_calls++;
+        memcpy(&g_last_idx_req, (const void *)(uintptr_t)a1, sizeof(g_last_idx_req));
+        *(u32 *)(uintptr_t)a2 = g_mock_ramb;
+        return OLIVE_OK;
+    }
+    if (op == OLIVE_ACPI_OP_EC_MEM_MAP) {
+        if (!a1) return OLIVE_ERR_INVAL;
+        g_map_calls++;
+        memcpy(&g_last_map_req, (const void *)(uintptr_t)a1, sizeof(g_last_map_req));
+        return g_mock_map_rc;
     }
     return OLIVE_ERR_NOTFOUND;
 }
@@ -697,7 +716,10 @@ static void test_asus_ecw1_mmio_and_sbs(void) {
     st.info.ec_mmio_present = 1;
     st.info.ec_mmio_len = 256;
     st.info.ec_mmio_phys = 0xFE000000ULL;
-    memcpy(st.info.ec_mmio_region, "ECW1", 5);
+    st.ec_mmio.present = 1;
+    st.ec_mmio.len = 256;
+    st.ec_mmio.phys = 0xFE000000ULL;
+    memcpy(st.ec_mmio.region, "ECW1", 5);
 
     uacpi_aml_register_mmio_region(&st.aml, "ECW1");
     uacpi_aml_parse(aml.buf, aml.len, &st.aml);
@@ -787,6 +809,77 @@ static void test_batdebug_excludes_vsec_keeps_ecw1_pecm(void) {
     check(strstr(cap.buf, "OpReg ECW1") != NULL, "batdebug includes ECW1");
 }
 
+static void test_userspace_pecm_discovery(void) {
+    /* 1. SystemIO PECM (0x0250) -> RAMB -> ECW1 at Add(RAMB, 0x00, Zero) */
+    static const u8 k_io_pecm_aml[] = {
+        /* OperationRegion(PECM, SystemIO, 0x0250, 2) */
+        0x5B, 0x80, 'P', 'E', 'C', 'M', 0x01, 0x0B, 0x50, 0x02, 0x0A, 0x02,
+        /* Field(PECM, ByteAcc) { EIND, 8, EDAT, 8 } */
+        0x5B, 0x81, 0x10, 'P', 'E', 'C', 'M', 0x11,
+        'E', 'I', 'N', 'D', 0x08, 'E', 'D', 'A', 'T', 0x08,
+        /* IndexField(EIND, EDAT, ByteAcc) { Offset(0xE0), RAMB, 32 } */
+        0x5B, 0x86, 0x12, 'E', 'I', 'N', 'D', 'E', 'D', 'A', 'T', 0x01,
+        0x00, 0x40, 0x70, 'R', 'A', 'M', 'B', 0x20,
+        /* OperationRegion(ECW1, SystemMemory, Add(RAMB, 0x00, Zero), 0x0100) */
+        0x5B, 0x80, 'E', 'C', 'W', '1', 0x00, 0x72, 'R', 'A', 'M', 'B', 0x00, 0x00,
+        0x0B, 0x00, 0x01,
+        /* Field(ECW1, ByteAcc) { Offset(0x01), EPWS, 8, Offset(0x12), B0VL, 16, B0RC, 16, B0FC, 16, B0ST, 16, B0CC, 16 } */
+        0x5B, 0x81, 0x29, 'E', 'C', 'W', '1', 0x11,
+        0x00, 0x08, 'E', 'P', 'W', 'S', 0x08,
+        0x00, 0x40, 0x08,
+        'B', '0', 'V', 'L', 0x10, 'B', '0', 'R', 'C', 0x10,
+        'B', '0', 'F', 'C', 0x10, 'B', '0', 'S', 'T', 0x10,
+        'B', '0', 'C', 'C', 0x10
+    };
+    g_mock_ramb = 0xFE000000U;
+    g_idx_calls = 0;
+    g_map_calls = 0;
+    g_mock_map_rc = OLIVE_OK;
+    UAcpiEcMmio res;
+    uacpi_discover_ec_mmio_aml(k_io_pecm_aml, sizeof(k_io_pecm_aml), 1, &res);
+    check(g_idx_calls == 1, "pecm io invoked EC_INDEX_READ once");
+    check(g_last_idx_req.space == 1 && g_last_idx_req.base_addr == 0x0250ULL &&
+          g_last_idx_req.eind_off == 0 && g_last_idx_req.edat_off == 1 &&
+          g_last_idx_req.reg_off == 0xE0 && g_last_idx_req.count == 4,
+          "pecm io index request matches AML");
+    check(g_map_calls == 1 && g_last_map_req.phys_addr == 0xFE000000ULL &&
+          g_last_map_req.length == 0x0100U, "pecm io invoked EC_MEM_MAP with resolved range");
+    check(res.present == 1 && strcmp(res.region, "ECW1") == 0 &&
+          res.phys == 0xFE000000ULL && res.len == 0x0100U, "pecm io discovered ECW1");
+
+    /* 2. SystemMemory PECM (0xFE010000) -> Add(RAMB, 0x40, Zero) */
+    static const u8 k_mem_pecm_aml[] = {
+        /* OperationRegion(PECM, SystemMemory, 0xFE010000, 2) */
+        0x5B, 0x80, 'P', 'E', 'C', 'M', 0x00, 0x0C, 0x00, 0x00, 0x01, 0xFE, 0x0A, 0x02,
+        /* Field(PECM, ByteAcc) { EIND, 8, EDAT, 8 } */
+        0x5B, 0x81, 0x10, 'P', 'E', 'C', 'M', 0x11,
+        'E', 'I', 'N', 'D', 0x08, 'E', 'D', 'A', 'T', 0x08,
+        /* IndexField(EIND, EDAT, ByteAcc) { Offset(0xE0), RAMB, 32 } */
+        0x5B, 0x86, 0x12, 'E', 'I', 'N', 'D', 'E', 'D', 'A', 'T', 0x01,
+        0x00, 0x40, 0x70, 'R', 'A', 'M', 'B', 0x20,
+        /* OperationRegion(ECW1, SystemMemory, Add(RAMB, 0x40, Zero), 0x0100) */
+        0x5B, 0x80, 'E', 'C', 'W', '1', 0x00, 0x72, 'R', 'A', 'M', 'B', 0x0A, 0x40, 0x00,
+        0x0B, 0x00, 0x01,
+        /* Field(ECW1, ByteAcc) { B0RC, 16, B0FC, 16 } */
+        0x5B, 0x81, 0x10, 'E', 'C', 'W', '1', 0x11,
+        'B', '0', 'R', 'C', 0x10, 'B', '0', 'F', 'C', 0x10
+    };
+    g_idx_calls = 0;
+    g_map_calls = 0;
+    uacpi_discover_ec_mmio_aml(k_mem_pecm_aml, sizeof(k_mem_pecm_aml), 1, &res);
+    check(g_idx_calls == 1 && g_last_idx_req.space == 0 &&
+          g_last_idx_req.base_addr == 0xFE010000ULL, "pecm mem invoked EC_INDEX_READ");
+    check(g_map_calls == 1 && g_last_map_req.phys_addr == 0xFE000040ULL,
+          "pecm mem Add(RAMB, 0x40) resolved");
+    check(res.present == 1 && res.phys == 0xFE000040ULL, "pecm mem discovered ECW1");
+
+    /* 3. Kernel map rejection -> present stays 0 */
+    g_mock_map_rc = OLIVE_ERR_INVAL;
+    uacpi_discover_ec_mmio_aml(k_io_pecm_aml, sizeof(k_io_pecm_aml), 1, &res);
+    check(res.present == 0, "pecm map rejection leaves present=0");
+    g_mock_map_rc = OLIVE_OK;
+}
+
 int main(void) {
     test_many_devs_and_scope();
     test_named_ec_fields_cap();
@@ -801,6 +894,7 @@ int main(void) {
     test_batdebug_aml();
     test_asus_ecw1_mmio_and_sbs();
     test_batdebug_excludes_vsec_keeps_ecw1_pecm();
+    test_userspace_pecm_discovery();
     printf("[ACPI-TEST] %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

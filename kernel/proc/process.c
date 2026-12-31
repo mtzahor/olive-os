@@ -1,6 +1,7 @@
 #include "process.h"
 #include "elf_load.h"
 #include "sched/sched.h"
+#include "sched/thread.h"
 #include "mm/heap.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
@@ -200,5 +201,5 @@ NORETURN void process_fault_current(Process *p, u32 vec, u64 rip, u64 cr2) {
         cap_table_destroy(&p->caps);
         process_kill_descendants(p->pid, code);
     }
-    sched_set_zombie_and_exit(code);
+    thread_exit_current(code);
 }

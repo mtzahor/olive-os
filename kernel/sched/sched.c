@@ -225,23 +225,6 @@ void sched_on_tick(void) {
             }
         }
     }
-    Thread *cur = cpu->current;
-    if (cur->kill_pending && cur->state == THREAD_RUNNING) {
-        cur->state = THREAD_ZOMBIE;
-        Thread *w = cur->join_waiters;
-        cur->join_waiters = NULL;
-        while (w) {
-            Thread *next = w->wait_next;
-            w->wait_next = NULL;
-            if (w->state == THREAD_BLOCKED || w->state == THREAD_SLEEPING) {
-                enqueue_ready_locked(w);
-            }
-            w = next;
-        }
-        reschedule_locked(false);
-        irq_restore(flags);
-        return;
-    }
     reschedule_locked(true);
     irq_restore(flags);
 }

@@ -38,6 +38,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
     uacpi_resolve_bat_map(&sum);
 
+    UAcpiEcMmio ec_mmio;
+    uacpi_discover_ec_mmio_aml(data, size, 0, &ec_mmio);
+    if (ec_mmio.region[4] != 0) abort();
+
     char out[2048];
     (void)uacpi_fmt_devices(&sum, out, sizeof(out));
     return 0;

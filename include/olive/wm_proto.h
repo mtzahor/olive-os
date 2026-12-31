@@ -36,6 +36,18 @@ typedef enum {
 #define APP_ARG_SELFTEST_UD     0xDEAD0003ULL
 #define APP_ARG_SELFTEST_KPROBE 0xDEAD0004ULL
 #define APP_ARG_SELFTEST_RAMFS  0xDEAD0005ULL
+#define APP_ARG_SELFTEST_IOKILL 0xDEAD0006ULL
+
+/* Shared status block for APP_ARG_SELFTEST_IOKILL child processes */
+typedef struct {
+    u32 vol_id;
+    u32 dev_id;
+    u32 worker_id;
+    u32 round;
+    volatile u32 started;
+    volatile u32 ops_done;
+    volatile u32 write_errs;
+} OliveIoKillShm;
 
 /* Well-known capability slots granted to each isolated app process */
 #define APP_CAP_CONSOLE  1   /* write-only debug console */

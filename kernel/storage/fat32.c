@@ -619,6 +619,9 @@ static bool fat32_insert_dir_entries(Fat32Vol *vol, u32 dir_cluster,
                 if (run == 0) run_start = idx;
                 run++;
                 if (run == need) {
+                    for (u32 j = 0; j < run_start; j++) {
+                        if (cbuf[j * 32U] == 0x00U) cbuf[j * 32U] = 0xE5U;
+                    }
                     memcpy(cbuf + run_start * 32U, entries, need * 32U);
                     bool ok = blk_write_bytes(vol->dev, cluster_byte_off(vol, cur),
                                               cbuf, vol->cluster_bytes);
@@ -634,28 +637,65 @@ static bool fat32_insert_dir_entries(Fat32Vol *vol, u32 dir_cluster,
         prev = cur;
         u32 nxt = fat32_next_cluster(vol, cur);
         if (nxt >= 0x0FFFFFF8U || nxt < 2U) break;
+        bool patched = false;
+        for (u32 j = 0; j < per_clus; j++) {
+            if (cbuf[j * 32U] == 0x00U) {
+                cbuf[j * 32U] = 0xE5U;
+                patched = true;
+            }
+        }
+        if (patched && !blk_write_bytes(vol->dev, cluster_byte_off(vol, cur),
+                                        cbuf, vol->cluster_bytes)) {
+            kfree(cbuf);
+            return false;
+        }
         cur = nxt;
     }
 
     /* Directory full — allocate and link a new zeroed cluster */
-    u32 new_c = fat32_alloc_cluster(vol, true);
-    if (new_c == 0 || need > per_clus) {
-        if (new_c != 0) fat32_free_chain(vol, new_c);
+    if (need > per_clus) {
         kfree(cbuf);
         return false;
     }
-    if (!fat32_set_entry(vol, prev, new_c)) {
+    u32 new_c = fat32_alloc_cluster(vol, true);
+    if (new_c == 0) {
+        kfree(cbuf);
+        return false;
+    }
+    bool patched_prev = false;
+    for (u32 j = 0; j < per_clus; j++) {
+        if (cbuf[j * 32U] == 0x00U) {
+            cbuf[j * 32U] = 0xE5U;
+            patched_prev = true;
+        }
+    }
+    if (patched_prev && !blk_write_bytes(vol->dev, cluster_byte_off(vol, prev),
+                                         cbuf, vol->cluster_bytes)) {
         fat32_free_chain(vol, new_c);
+        (void)fat32_fat_flush(vol);
         kfree(cbuf);
         return false;
     }
     memset(cbuf, 0, vol->cluster_bytes);
     memcpy(cbuf, entries, need * 32U);
-    bool ok = blk_write_bytes(vol->dev, cluster_byte_off(vol, new_c), cbuf, vol->cluster_bytes);
+    if (!blk_write_bytes(vol->dev, cluster_byte_off(vol, new_c), cbuf, vol->cluster_bytes)) {
+        fat32_free_chain(vol, new_c);
+        (void)fat32_fat_flush(vol);
+        kfree(cbuf);
+        return false;
+    }
     kfree(cbuf);
-    if (ok && out_short_cluster) *out_short_cluster = new_c;
-    if (ok && out_short_off) *out_short_off = (need - 1U) * 32U;
-    return ok;
+    if (!fat32_set_entry(vol, prev, new_c)) {
+        fat32_free_chain(vol, new_c);
+        (void)fat32_fat_flush(vol);
+        return false;
+    }
+    if (!fat32_fat_flush(vol)) {
+        return false;
+    }
+    if (out_short_cluster) *out_short_cluster = new_c;
+    if (out_short_off) *out_short_off = (need - 1U) * 32U;
+    return true;
 }
 
 static bool fat32_create_entry(Fat32Vol *vol, u32 dir_cluster, const char *name,

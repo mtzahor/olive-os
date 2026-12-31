@@ -128,13 +128,13 @@ typedef struct {
     u16  dsdt_ec_data_port;
 
     bool ec_mmio_present;
-    u8   pecm_space;
     u16  ec_mmio_len;
     u64  ec_mmio_phys;
-    u64  pecm_addr;
-    u32  ramb_val;
-    char ec_mmio_region[5];
     volatile u8 *ec_mmio_virt;
+
+    u64  pecm_mmio_phys;
+    u32  pecm_mmio_len;
+    volatile u8 *pecm_mmio_virt;
 } AcpiInfo;
 
 void acpi_init(u64 rsdp_phys);
@@ -145,6 +145,10 @@ void acpi_get_telemetry(OliveAcpiTelemetry *out);
 i64  acpi_clear_pm1_sts(u16 mask);
 i64  acpi_ec_read_byte(u8 reg, u8 *out_val);
 i64  acpi_ec_mem_read_byte(u32 offset, u8 *out_val);
+bool acpi_validate_ec_mmio_range(u64 phys, usize len);
+bool acpi_validate_ec_io_range(u64 base, u32 max_off);
+i64  acpi_ec_index_read(const OliveAcpiEcIndexReq *req, u32 *out_val);
+i64  acpi_ec_mem_map(u64 phys, u32 length);
 i64  acpi_enable_sci(void);
 u32  acpi_status_text(char *buf, usize max_len);
 bool acpi_selftest(void);

@@ -1016,18 +1016,650 @@ void uacpi_resolve_bat_map(UAcpiAmlSummary *aml) {
     if (bm->rate_lo < 0) bm->rate_lo = pick_first_field(aml, k_rate, sizeof(k_rate) / sizeof(k_rate[0]));
 }
 
+/* ==================== User-Space PECM / RAMB / ECW1 AML Discovery ==================== */
+
+#define UACPI_MAX_NAME_CONSTS 64U
+#define UACPI_MAX_BAT_CANDS   16U
+
+typedef struct {
+    char seg[5];
+    u64  val;
+} UAcpiNameConst;
+
+typedef struct {
+    char seg[5];
+    u32  hits;
+} UAcpiBatCand;
+
+typedef struct {
+    u8   found_ramb;
+    char idx_seg[5];
+    char dat_seg[5];
+    u32  ramb_off;
+
+    u8   found_pecm_field;
+    char pecm_reg[5];
+    u32  eind_off;
+    u32  edat_off;
+
+    u8   found_pecm_opreg;
+    u8   pecm_space;
+    u64  pecm_addr;
+
+    u8   ramb_valid;
+    u32  ramb_val;
+
+    u8   found_bat_opreg;
+    char bat_reg[5];
+    u32  bat_hits;
+    u8   bat_phys_ok;
+    u64  bat_phys;
+    u32  bat_len;
+
+    UAcpiNameConst consts[UACPI_MAX_NAME_CONSTS];
+    u32 nconsts;
+    UAcpiBatCand cands[UACPI_MAX_BAT_CANDS];
+    u32 ncands;
+} UAcpiEcMmioScan;
+
+static bool pe_read_pkg_len(const u8 *aml, usize len, usize *pos, usize *out_len) {
+    usize p = *pos;
+    if (p >= len) return false;
+    u8 lead = aml[p++];
+    u32 extra = (u32)((lead >> 6) & 0x03U);
+    if (extra == 0) {
+        *out_len = (usize)(lead & 0x3FU);
+        *pos = p;
+        return true;
+    }
+    if (p + extra > len) return false;
+    usize v = (usize)(lead & 0x0FU);
+    for (u32 k = 0; k < extra; k++) {
+        v |= (usize)aml[p++] << (4U + k * 8U);
+    }
+    *out_len = v;
+    *pos = p;
+    return true;
+}
+
+static bool pe_read_name_seg(const u8 *aml, usize len, usize *pos, char out5[5]) {
+    usize p = *pos;
+    if (p + 4 > len) return false;
+    if (!is_name_lead_char(aml[p])) return false;
+    for (u32 k = 1; k < 4; k++) {
+        if (!is_name_char(aml[p + k])) return false;
+    }
+    out5[0] = (char)aml[p];
+    out5[1] = (char)aml[p + 1];
+    out5[2] = (char)aml[p + 2];
+    out5[3] = (char)aml[p + 3];
+    out5[4] = 0;
+    *pos = p + 4;
+    return true;
+}
+
+static bool pe_read_name_string(const u8 *aml, usize len, usize *pos, char last_seg[5]) {
+    usize p = *pos;
+    if (p >= len) return false;
+    while (p < len && (aml[p] == '\\' || aml[p] == '^')) p++;
+    if (p >= len) return false;
+    u8 b = aml[p];
+    if (b == 0x00) {
+        last_seg[0] = 0;
+        *pos = p + 1;
+        return true;
+    }
+    if (b == 0x2E) {
+        p++;
+        char tmp[5];
+        if (!pe_read_name_seg(aml, len, &p, tmp)) return false;
+        if (!pe_read_name_seg(aml, len, &p, last_seg)) return false;
+        *pos = p;
+        return true;
+    }
+    if (b == 0x2F) {
+        p++;
+        if (p >= len) return false;
+        u8 cnt = aml[p++];
+        if (cnt == 0 || cnt > 64) return false;
+        for (u8 k = 0; k < cnt; k++) {
+            if (!pe_read_name_seg(aml, len, &p, last_seg)) return false;
+        }
+        *pos = p;
+        return true;
+    }
+    if (!pe_read_name_seg(aml, len, &p, last_seg)) return false;
+    *pos = p;
+    return true;
+}
+
+static bool pe_read_int_const(const u8 *aml, usize len, usize *pos, u64 *out_val) {
+    usize p = *pos;
+    if (p >= len) return false;
+    u8 op = aml[p++];
+    if (op == 0x00) { *out_val = 0; *pos = p; return true; }
+    if (op == 0x01) { *out_val = 1; *pos = p; return true; }
+    if (op == 0xFF) { *out_val = ~0ULL; *pos = p; return true; }
+    if (op == 0x0A) {
+        if (p + 1 > len) return false;
+        *out_val = aml[p];
+        *pos = p + 1;
+        return true;
+    }
+    if (op == 0x0B) {
+        if (p + 2 > len) return false;
+        *out_val = (u64)aml[p] | ((u64)aml[p + 1] << 8);
+        *pos = p + 2;
+        return true;
+    }
+    if (op == 0x0C) {
+        if (p + 4 > len) return false;
+        *out_val = (u64)aml[p] | ((u64)aml[p + 1] << 8) |
+                   ((u64)aml[p + 2] << 16) | ((u64)aml[p + 3] << 24);
+        *pos = p + 4;
+        return true;
+    }
+    if (op == 0x0E) {
+        if (p + 8 > len) return false;
+        u64 v = 0;
+        for (u32 k = 0; k < 8; k++) v |= (u64)aml[p + k] << (k * 8U);
+        *out_val = v;
+        *pos = p + 8;
+        return true;
+    }
+    return false;
+}
+
+static bool pe_skip_target(const u8 *aml, usize len, usize *pos) {
+    usize p = *pos;
+    if (p >= len) return false;
+    u8 b = aml[p];
+    if (b == 0x00 || (b >= 0x60 && b <= 0x6E)) {
+        *pos = p + 1;
+        return true;
+    }
+    char dummy[5];
+    return pe_read_name_string(aml, len, pos, dummy);
+}
+
+static bool pe_lookup_const(const UAcpiNameConst *consts, u32 nconsts, const char seg[5], u64 *out_val) {
+    for (u32 i = 0; i < nconsts; i++) {
+        if (ua_eq4(consts[i].seg, seg)) {
+            *out_val = consts[i].val;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void pe_collect_consts(const u8 *aml, usize len, UAcpiEcMmioScan *sc) {
+    for (usize i = 0; i < len && sc->nconsts < UACPI_MAX_NAME_CONSTS; i++) {
+        if (aml[i] != 0x08) continue;
+        usize p = i + 1;
+        char seg[5];
+        if (!pe_read_name_seg(aml, len, &p, seg)) continue;
+        u64 val = 0, existing = 0;
+        if (!pe_read_int_const(aml, len, &p, &val)) continue;
+        if (pe_lookup_const(sc->consts, sc->nconsts, seg, &existing)) continue;
+        UAcpiNameConst *c = &sc->consts[sc->nconsts++];
+        ua_memcpy(c->seg, seg, 5);
+        c->val = val;
+    }
+}
+
+static bool pe_eval_expr(const u8 *aml, usize len, usize *pos,
+                         const UAcpiEcMmioScan *sc, u32 depth, u64 *out_val) {
+    if (depth > 2 || *pos >= len) return false;
+    usize p = *pos;
+    if (pe_read_int_const(aml, len, &p, out_val)) {
+        *pos = p;
+        return true;
+    }
+    u8 op = aml[*pos];
+    if (op == 0x72) { /* DefAdd */
+        p = *pos + 1;
+        u64 a = 0, b = 0;
+        if (!pe_eval_expr(aml, len, &p, sc, depth + 1, &a)) return false;
+        if (!pe_eval_expr(aml, len, &p, sc, depth + 1, &b)) return false;
+        if (!pe_skip_target(aml, len, &p)) return false;
+        *out_val = a + b;
+        *pos = p;
+        return true;
+    }
+    if (op == '\\' || op == '^' || op == 0x2E || op == 0x2F || is_name_lead_char(op)) {
+        p = *pos;
+        char seg[5];
+        if (!pe_read_name_string(aml, len, &p, seg) || !seg[0]) return false;
+        if (ua_eq4(seg, "RAMB") && sc->ramb_valid) {
+            *out_val = (u64)sc->ramb_val;
+            *pos = p;
+            return true;
+        }
+        if (pe_lookup_const(sc->consts, sc->nconsts, seg, out_val)) {
+            *pos = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool pe_is_bat_sig(const char seg[5]) {
+    static const char *const k_sigs[] = {
+        "B0RC", "B0FC", "B0ST", "B0VL", "EPWS", "B0DC", "B1RC", "B1FC", "RSOC"
+    };
+    for (usize i = 0; i < sizeof(k_sigs) / sizeof(k_sigs[0]); i++) {
+        if (ua_eq4(seg, k_sigs[i])) return true;
+    }
+    return false;
+}
+
+static void pe_scan_pass1_ramb(const u8 *aml, usize len, UAcpiEcMmioScan *sc) {
+    if (sc->found_ramb) return;
+    for (usize i = 0; i + 2 < len; i++) {
+        if (aml[i] != 0x5B || aml[i + 1] != 0x86) continue; /* IndexFieldOp */
+        usize p = i + 2, ps = p, pl = 0;
+        if (!pe_read_pkg_len(aml, len, &p, &pl) || pl > len - ps) continue;
+        usize fe = ps + pl;
+        char idx_seg[5], dat_seg[5];
+        if (!pe_read_name_string(aml, fe, &p, idx_seg) || !idx_seg[0]) continue;
+        if (!pe_read_name_string(aml, fe, &p, dat_seg) || !dat_seg[0]) continue;
+        if (p >= fe) continue;
+        p++; /* FieldFlags */
+        u32 bit_pos = 0, guard = 0;
+        while (p < fe && guard < 1024U) {
+            guard++;
+            u8 b = aml[p];
+            if (b == 0x00) {
+                p++;
+                usize skip = 0;
+                if (!pe_read_pkg_len(aml, fe, &p, &skip) || skip > 32768U) break;
+                bit_pos += (u32)skip;
+            } else if (b == 0x01) {
+                if (p + 3 > fe) break;
+                p += 3;
+            } else if (b == 0x02) {
+                break;
+            } else if (b == 0x03) {
+                if (p + 4 > fe) break;
+                p += 4;
+            } else if (is_name_lead_char(b)) {
+                char seg[5];
+                usize blen = 0;
+                if (!pe_read_name_seg(aml, fe, &p, seg)) break;
+                if (!pe_read_pkg_len(aml, fe, &p, &blen) || blen == 0 || blen > 32768U) break;
+                if (ua_eq4(seg, "RAMB") && blen == 32U && (bit_pos & 7U) == 0) {
+                    u32 off = bit_pos / 8U;
+                    if (off <= 0xFCU) {
+                        sc->found_ramb = 1;
+                        ua_memcpy(sc->idx_seg, idx_seg, 5);
+                        ua_memcpy(sc->dat_seg, dat_seg, 5);
+                        sc->ramb_off = off;
+                        return;
+                    }
+                }
+                bit_pos += (u32)blen;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+static void pe_scan_pass2_pecm_field(const u8 *aml, usize len, UAcpiEcMmioScan *sc) {
+    if (!sc->found_ramb || sc->found_pecm_field) return;
+    for (usize i = 0; i + 2 < len; i++) {
+        if (aml[i] != 0x5B || aml[i + 1] != 0x81) continue; /* FieldOp */
+        usize p = i + 2, ps = p, pl = 0;
+        if (!pe_read_pkg_len(aml, len, &p, &pl) || pl > len - ps) continue;
+        usize fe = ps + pl;
+        char rseg[5];
+        if (!pe_read_name_string(aml, fe, &p, rseg) || !rseg[0]) continue;
+        if (p >= fe) continue;
+        p++; /* FieldFlags */
+        u32 bit_pos = 0, guard = 0;
+        bool has_idx = false, has_dat = false;
+        u32 idx_off = 0, dat_off = 0;
+        while (p < fe && guard < 1024U) {
+            guard++;
+            u8 b = aml[p];
+            if (b == 0x00) {
+                p++;
+                usize skip = 0;
+                if (!pe_read_pkg_len(aml, fe, &p, &skip) || skip > 32768U) break;
+                bit_pos += (u32)skip;
+            } else if (b == 0x01) {
+                if (p + 3 > fe) break;
+                p += 3;
+            } else if (b == 0x02) {
+                break;
+            } else if (b == 0x03) {
+                if (p + 4 > fe) break;
+                p += 4;
+            } else if (is_name_lead_char(b)) {
+                char seg[5];
+                usize blen = 0;
+                if (!pe_read_name_seg(aml, fe, &p, seg)) break;
+                if (!pe_read_pkg_len(aml, fe, &p, &blen) || blen == 0 || blen > 32768U) break;
+                if (blen == 8U && (bit_pos & 7U) == 0) {
+                    if (ua_eq4(seg, sc->idx_seg)) {
+                        has_idx = true;
+                        idx_off = bit_pos / 8U;
+                    } else if (ua_eq4(seg, sc->dat_seg)) {
+                        has_dat = true;
+                        dat_off = bit_pos / 8U;
+                    }
+                }
+                bit_pos += (u32)blen;
+            } else {
+                break;
+            }
+        }
+        if (has_idx && has_dat && idx_off <= 0xFFU && dat_off <= 0xFFU) {
+            sc->found_pecm_field = 1;
+            ua_memcpy(sc->pecm_reg, rseg, 5);
+            sc->eind_off = idx_off;
+            sc->edat_off = dat_off;
+            return;
+        }
+    }
+}
+
+static void pe_scan_pass3_pecm_opreg(const u8 *aml, usize len, UAcpiEcMmioScan *sc) {
+    if (!sc->found_pecm_field || sc->found_pecm_opreg) return;
+    for (usize i = 0; i + 2 < len; i++) {
+        if (aml[i] != 0x5B || aml[i + 1] != 0x80) continue; /* OperationRegionOp */
+        usize p = i + 2;
+        char rseg[5];
+        if (!pe_read_name_string(aml, len, &p, rseg) || !rseg[0]) continue;
+        if (!ua_eq4(rseg, sc->pecm_reg)) continue;
+        if (p >= len) continue;
+        u8 space = aml[p++];
+        if (space != 0x00 && space != 0x01) continue;
+        u64 addr = 0;
+        if (!pe_eval_expr(aml, len, &p, sc, 0, &addr)) continue;
+        sc->found_pecm_opreg = 1;
+        sc->pecm_space = space;
+        sc->pecm_addr = addr;
+        return;
+    }
+}
+
+static void pe_scan_bat_cands(const u8 *aml, usize len, UAcpiEcMmioScan *sc) {
+    for (usize i = 0; i + 2 < len; i++) {
+        if (aml[i] != 0x5B || aml[i + 1] != 0x81) continue; /* FieldOp */
+        usize p = i + 2, ps = p, pl = 0;
+        if (!pe_read_pkg_len(aml, len, &p, &pl) || pl > len - ps) continue;
+        usize fe = ps + pl;
+        char rseg[5];
+        if (!pe_read_name_string(aml, fe, &p, rseg) || !rseg[0]) continue;
+        if (p >= fe) continue;
+        p++; /* FieldFlags */
+        u32 hits = 0, guard = 0;
+        while (p < fe && guard < 1024U) {
+            guard++;
+            u8 b = aml[p];
+            if (b == 0x00) {
+                p++;
+                usize skip = 0;
+                if (!pe_read_pkg_len(aml, fe, &p, &skip) || skip > 32768U) break;
+            } else if (b == 0x01) {
+                if (p + 3 > fe) break;
+                p += 3;
+            } else if (b == 0x02) {
+                break;
+            } else if (b == 0x03) {
+                if (p + 4 > fe) break;
+                p += 4;
+            } else if (is_name_lead_char(b)) {
+                char seg[5];
+                usize blen = 0;
+                if (!pe_read_name_seg(aml, fe, &p, seg)) break;
+                if (!pe_read_pkg_len(aml, fe, &p, &blen) || blen == 0 || blen > 32768U) break;
+                if (pe_is_bat_sig(seg)) hits++;
+            } else {
+                break;
+            }
+        }
+        if (hits == 0) continue;
+        bool merged = false;
+        for (u32 k = 0; k < sc->ncands; k++) {
+            if (ua_eq4(sc->cands[k].seg, rseg)) {
+                sc->cands[k].hits += hits;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged && sc->ncands < UACPI_MAX_BAT_CANDS) {
+            ua_memcpy(sc->cands[sc->ncands].seg, rseg, 5);
+            sc->cands[sc->ncands].hits = hits;
+            sc->ncands++;
+        }
+    }
+}
+
+static void pe_scan_pass4_bat_opreg(const u8 *aml, usize len, UAcpiEcMmioScan *sc) {
+    for (usize i = 0; i + 2 < len; i++) {
+        if (aml[i] != 0x5B || aml[i + 1] != 0x80) continue; /* OperationRegionOp */
+        usize p = i + 2;
+        char rseg[5];
+        if (!pe_read_name_string(aml, len, &p, rseg) || !rseg[0]) continue;
+        u32 hits = 0;
+        for (u32 k = 0; k < sc->ncands; k++) {
+            if (ua_eq4(sc->cands[k].seg, rseg)) {
+                hits = sc->cands[k].hits;
+                break;
+            }
+        }
+        if (hits < 2) continue;
+        if (p >= len) continue;
+        u8 space = aml[p++];
+        if (space != 0x00) continue; /* SystemMemory only */
+        if (sc->found_bat_opreg && hits <= sc->bat_hits) continue;
+
+        u64 phys = 0, rlen = 0x100ULL;
+        bool phys_ok = pe_eval_expr(aml, len, &p, sc, 0, &phys);
+        if (phys_ok) {
+            u64 tmp_len = 0;
+            if (pe_eval_expr(aml, len, &p, sc, 0, &tmp_len) && tmp_len > 0) {
+                rlen = tmp_len;
+            }
+        }
+        if (rlen < 0x60ULL) rlen = 0x60ULL;
+        if (rlen > OLIVE_ACPI_MAX_EC_MMIO_LEN) rlen = OLIVE_ACPI_MAX_EC_MMIO_LEN;
+
+        sc->found_bat_opreg = 1;
+        ua_memcpy(sc->bat_reg, rseg, 5);
+        sc->bat_hits = hits;
+        sc->bat_phys_ok = phys_ok ? 1 : 0;
+        sc->bat_phys = phys;
+        sc->bat_len = (u32)rlen;
+    }
+}
+
+static void pe_finalize_scan(UAcpiEcMmioScan *sc, u32 sysinfo_cap,
+                             const OliveAcpiInfo *info, UAcpiEcMmio *out) {
+    ua_memset(out, 0, sizeof(*out));
+    out->pecm_space = sc->found_pecm_opreg ? sc->pecm_space : 0xFF;
+    out->pecm_addr = sc->found_pecm_opreg ? sc->pecm_addr : 0ULL;
+    out->ramb_val = sc->ramb_val;
+    if (sc->found_bat_opreg) {
+        ua_memcpy(out->region, sc->bat_reg, 5);
+        out->region[4] = 0;
+    }
+
+    if (info && info->ec_mmio_present) {
+        out->present = 1;
+        out->phys = info->ec_mmio_phys;
+        out->len = info->ec_mmio_len;
+        return;
+    }
+
+    if (sc->found_bat_opreg && sc->bat_phys_ok && sysinfo_cap != 0) {
+        OliveAcpiEcMapReq mreq;
+        ua_memset(&mreq, 0, sizeof(mreq));
+        mreq.phys_addr = sc->bat_phys;
+        mreq.length = sc->bat_len;
+        if (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)&mreq, 0) == OLIVE_OK) {
+            out->present = 1;
+            out->phys = sc->bat_phys;
+            out->len = (u16)sc->bat_len;
+        }
+    }
+}
+
+void uacpi_discover_ec_mmio_aml(const u8 *aml, usize len, u32 sysinfo_cap, UAcpiEcMmio *out) {
+    if (!out) return;
+    ua_memset(out, 0, sizeof(*out));
+    out->pecm_space = 0xFF;
+    if (!aml || len == 0) return;
+
+    static UAcpiEcMmioScan s_sc;
+    ua_memset(&s_sc, 0, sizeof(s_sc));
+    s_sc.pecm_space = 0xFF;
+
+    pe_collect_consts(aml, len, &s_sc);
+    pe_scan_pass1_ramb(aml, len, &s_sc);
+    pe_scan_pass2_pecm_field(aml, len, &s_sc);
+    pe_scan_pass3_pecm_opreg(aml, len, &s_sc);
+
+    if (s_sc.found_pecm_opreg && sysinfo_cap != 0) {
+        OliveAcpiEcIndexReq ireq;
+        ua_memset(&ireq, 0, sizeof(ireq));
+        ireq.space = s_sc.pecm_space;
+        ireq.eind_off = (u8)s_sc.eind_off;
+        ireq.edat_off = (u8)s_sc.edat_off;
+        ireq.reg_off = (u8)s_sc.ramb_off;
+        ireq.count = 4U;
+        ireq.base_addr = s_sc.pecm_addr;
+        u32 ramb_val = 0;
+        if (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)&ireq, (u64)&ramb_val) == OLIVE_OK) {
+            s_sc.ramb_val = ramb_val;
+            s_sc.ramb_valid = (ramb_val >= 0x100000U && ramb_val != 0xFFFFFFFFU) ? 1 : 0;
+        }
+    }
+
+    pe_scan_bat_cands(aml, len, &s_sc);
+    pe_scan_pass4_bat_opreg(aml, len, &s_sc);
+    pe_finalize_scan(&s_sc, sysinfo_cap, NULL, out);
+}
+
+static bool uacpi_load_table_aml(u32 sysinfo_cap, u32 t_idx, u32 aml_len, i64 *out_vmo, u64 *out_va, i64 *out_got) {
+    i64 vmo = sys_vmo_create(aml_len);
+    if (vmo <= 0) return false;
+    u64 va = 0;
+    if (sys_vmo_map((u32)vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK) {
+        sys_cap_close((u32)vmo);
+        return false;
+    }
+    OliveAcpiReadReq req = { .offset = 36, .max_len = aml_len, .buf_ptr = va };
+    i64 got = sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_READ_TABLE, t_idx, (u64)&req);
+    if (got <= 0) {
+        sys_vmo_unmap(va, aml_len);
+        sys_cap_close((u32)vmo);
+        return false;
+    }
+    *out_vmo = vmo;
+    *out_va = va;
+    *out_got = got;
+    return true;
+}
+
 bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
     if (!out) return false;
     ua_memset(out, 0, sizeof(*out));
+    out->ec_mmio.pecm_space = 0xFF;
     init_bat_map_once(&out->aml);
     if (sys_acpi_info(sysinfo_cap, &out->info) != OLIVE_OK || !out->info.valid) {
         return false;
     }
     (void)sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_TELEMETRY, (u64)&out->tel, 0);
 
-    /* Pre-register kernel-discovered memory-mapped EC region (e.g. ASUS ECW1) */
-    if (out->info.ec_mmio_present && out->info.ec_mmio_region[0] != 0) {
-        uacpi_aml_register_mmio_region(&out->aml, out->info.ec_mmio_region);
+    /* Pass 0: Discover PECM / RAMB / ECW1 across DSDT + SSDTs in userspace;
+     * kernel only validates and maps the requested range. */
+    static UAcpiEcMmioScan s_ec_scan;
+    ua_memset(&s_ec_scan, 0, sizeof(s_ec_scan));
+    s_ec_scan.pecm_space = 0xFF;
+
+    for (u32 t = 0; t < out->info.table_count; t++) {
+        const OliveAcpiTableDesc *d = &out->info.tables[t];
+        if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
+        if (d->length <= 36 || d->length > OLIVE_ACPI_MAX_TABLE_READ) continue;
+        u32 aml_len = d->length - 36;
+        i64 vmo = 0, got = 0;
+        u64 va = 0;
+        if (!uacpi_load_table_aml(sysinfo_cap, t, aml_len, &vmo, &va, &got)) continue;
+        const u8 *buf = (const u8 *)va;
+        pe_collect_consts(buf, (usize)got, &s_ec_scan);
+        pe_scan_pass1_ramb(buf, (usize)got, &s_ec_scan);
+        pe_scan_bat_cands(buf, (usize)got, &s_ec_scan);
+        sys_vmo_unmap(va, aml_len);
+        sys_cap_close((u32)vmo);
+    }
+
+    if (s_ec_scan.found_ramb) {
+        for (u32 t = 0; t < out->info.table_count && !s_ec_scan.found_pecm_field; t++) {
+            const OliveAcpiTableDesc *d = &out->info.tables[t];
+            if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
+            if (d->length <= 36 || d->length > OLIVE_ACPI_MAX_TABLE_READ) continue;
+            u32 aml_len = d->length - 36;
+            i64 vmo = 0, got = 0;
+            u64 va = 0;
+            if (!uacpi_load_table_aml(sysinfo_cap, t, aml_len, &vmo, &va, &got)) continue;
+            pe_scan_pass2_pecm_field((const u8 *)va, (usize)got, &s_ec_scan);
+            sys_vmo_unmap(va, aml_len);
+            sys_cap_close((u32)vmo);
+        }
+    }
+
+    if (s_ec_scan.found_pecm_field) {
+        for (u32 t = 0; t < out->info.table_count && !s_ec_scan.found_pecm_opreg; t++) {
+            const OliveAcpiTableDesc *d = &out->info.tables[t];
+            if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
+            if (d->length <= 36 || d->length > OLIVE_ACPI_MAX_TABLE_READ) continue;
+            u32 aml_len = d->length - 36;
+            i64 vmo = 0, got = 0;
+            u64 va = 0;
+            if (!uacpi_load_table_aml(sysinfo_cap, t, aml_len, &vmo, &va, &got)) continue;
+            pe_scan_pass3_pecm_opreg((const u8 *)va, (usize)got, &s_ec_scan);
+            sys_vmo_unmap(va, aml_len);
+            sys_cap_close((u32)vmo);
+        }
+    }
+
+    if (s_ec_scan.found_pecm_opreg && !out->info.ec_mmio_present) {
+        OliveAcpiEcIndexReq ireq;
+        ua_memset(&ireq, 0, sizeof(ireq));
+        ireq.space = s_ec_scan.pecm_space;
+        ireq.eind_off = (u8)s_ec_scan.eind_off;
+        ireq.edat_off = (u8)s_ec_scan.edat_off;
+        ireq.reg_off = (u8)s_ec_scan.ramb_off;
+        ireq.count = 4U;
+        ireq.base_addr = s_ec_scan.pecm_addr;
+        u32 ramb_val = 0;
+        if (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)&ireq, (u64)&ramb_val) == OLIVE_OK) {
+            s_ec_scan.ramb_val = ramb_val;
+            s_ec_scan.ramb_valid = (ramb_val >= 0x100000U && ramb_val != 0xFFFFFFFFU) ? 1 : 0;
+        }
+    }
+
+    if (s_ec_scan.ncands > 0) {
+        for (u32 t = 0; t < out->info.table_count; t++) {
+            const OliveAcpiTableDesc *d = &out->info.tables[t];
+            if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
+            if (d->length <= 36 || d->length > OLIVE_ACPI_MAX_TABLE_READ) continue;
+            u32 aml_len = d->length - 36;
+            i64 vmo = 0, got = 0;
+            u64 va = 0;
+            if (!uacpi_load_table_aml(sysinfo_cap, t, aml_len, &vmo, &va, &got)) continue;
+            pe_scan_pass4_bat_opreg((const u8 *)va, (usize)got, &s_ec_scan);
+            sys_vmo_unmap(va, aml_len);
+            sys_cap_close((u32)vmo);
+        }
+    }
+
+    pe_finalize_scan(&s_ec_scan, sysinfo_cap, &out->info, &out->ec_mmio);
+    if (out->ec_mmio.present && out->ec_mmio.region[0] != 0) {
+        uacpi_aml_register_mmio_region(&out->aml, out->ec_mmio.region);
     }
 
     /* Pass 1: Parse DSDT and all SSDT tables in userspace via temporary VMO */
@@ -1036,18 +1668,12 @@ bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
         if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
         if (d->length <= 36 || d->length > OLIVE_ACPI_MAX_TABLE_READ) continue;
         u32 aml_len = d->length - 36;
-        i64 vmo = sys_vmo_create(aml_len);
-        if (vmo <= 0) continue;
+        i64 vmo = 0, got = 0;
         u64 va = 0;
-        if (sys_vmo_map((u32)vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK) {
-            sys_cap_close((u32)vmo);
+        if (!uacpi_load_table_aml(sysinfo_cap, t, aml_len, &vmo, &va, &got)) {
             continue;
         }
-        OliveAcpiReadReq req = { .offset = 36, .max_len = aml_len, .buf_ptr = va };
-        i64 got = sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_READ_TABLE, t, (u64)&req);
-        if (got > 0) {
-            uacpi_aml_parse((const u8 *)va, (usize)got, &out->aml);
-        }
+        uacpi_aml_parse((const u8 *)va, (usize)got, &out->aml);
         sys_vmo_unmap(va, aml_len);
         sys_cap_close((u32)vmo);
     }
@@ -1059,18 +1685,10 @@ bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
             if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
             if (d->length <= 36 || d->length > OLIVE_ACPI_MAX_TABLE_READ) continue;
             u32 aml_len = d->length - 36;
-            i64 vmo = sys_vmo_create(aml_len);
-            if (vmo <= 0) continue;
+            i64 vmo = 0, got = 0;
             u64 va = 0;
-            if (sys_vmo_map((u32)vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK) {
-                sys_cap_close((u32)vmo);
-                continue;
-            }
-            OliveAcpiReadReq req = { .offset = 36, .max_len = aml_len, .buf_ptr = va };
-            i64 got = sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_READ_TABLE, t, (u64)&req);
-            if (got > 0) {
-                uacpi_aml_scan_methods((const u8 *)va, (usize)got, &out->aml);
-            }
+            if (!uacpi_load_table_aml(sysinfo_cap, t, aml_len, &vmo, &va, &got)) continue;
+            uacpi_aml_scan_methods((const u8 *)va, (usize)got, &out->aml);
             sys_vmo_unmap(va, aml_len);
             sys_cap_close((u32)vmo);
         }
@@ -1171,7 +1789,8 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
         else if (k == UACPI_DEV_EC) found_ec = true;
         else if (k == UACPI_DEV_LID) out->has_lid = 1;
     }
-    out->has_ec = (st->info.ec_present || st->info.ec_mmio_present || found_ec) ? 1 : 0;
+    bool mmio_present = (st->ec_mmio.present != 0 || st->info.ec_mmio_present != 0);
+    out->has_ec = (st->info.ec_present || mmio_present || found_ec) ? 1 : 0;
     out->ec_status = st->tel.ec_status;
 
     bool is_mobile = (st->info.preferred_pm_profile == 2U || st->info.preferred_pm_profile == 8U);
@@ -1197,7 +1816,7 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
         ua_strcpy(out->status_text, "Power Unknown", sizeof(out->status_text));
     }
 
-    if ((!st->info.ec_present && !st->info.ec_mmio_present) || sysinfo_cap == 0) {
+    if ((!st->info.ec_present && !mmio_present) || sysinfo_cap == 0) {
         ua_strcpy(out->diag_reg, "EC none", sizeof(out->diag_reg));
         return;
     }
@@ -1340,7 +1959,7 @@ void uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out
     }
 
     if (!st->info.ec_present) {
-        ua_strcpy(out->diag_reg, st->info.ec_mmio_present ? "MMIO no fields" : "EC none", sizeof(out->diag_reg));
+        ua_strcpy(out->diag_reg, (st->ec_mmio.present || st->info.ec_mmio_present) ? "MMIO no fields" : "EC none", sizeof(out->diag_reg));
         return;
     }
 
@@ -1420,12 +2039,14 @@ usize uacpi_fmt_battery(const UAcpiState *st, const UAcpiBattery *bat, char *buf
         ua_append(buf, &p, cap, " data=0x"); ua_append_hex(buf, &p, cap, st->info.ec_data_port, 2);
         ua_append(buf, &p, cap, ")");
     }
-    if (st && st->info.ec_mmio_present) {
-        ua_append(buf, &p, cap, "  MMIO=0x"); ua_append_hex(buf, &p, cap, st->info.ec_mmio_phys, 8);
-        ua_append(buf, &p, cap, " ("); ua_append(buf, &p, cap, st->info.ec_mmio_region);
+    if (st && (st->ec_mmio.present || st->info.ec_mmio_present)) {
+        u64 mphys = st->ec_mmio.present ? st->ec_mmio.phys : st->info.ec_mmio_phys;
+        ua_append(buf, &p, cap, "  MMIO=0x"); ua_append_hex(buf, &p, cap, mphys, 8);
+        ua_append(buf, &p, cap, " (");
+        ua_append(buf, &p, cap, st->ec_mmio.region[0] ? st->ec_mmio.region : "-");
         ua_append(buf, &p, cap, ")");
-    } else if (st && st->info.ramb_val != 0) {
-        ua_append(buf, &p, cap, "  RAMB=0x"); ua_append_hex(buf, &p, cap, st->info.ramb_val, 8);
+    } else if (st && st->ec_mmio.ramb_val != 0) {
+        ua_append(buf, &p, cap, "  RAMB=0x"); ua_append_hex(buf, &p, cap, st->ec_mmio.ramb_val, 8);
     }
     if (bat->diag_reg[0]) {
         ua_append(buf, &p, cap, "  Map="); ua_append(buf, &p, cap, bat->diag_reg);
@@ -2597,24 +3218,27 @@ void uacpi_batdebug(u32 sysinfo_cap, const UAcpiState *st, UAcpiEmitFn emit, voi
     emit(ctx, "[BATDEBUG] 2. Live EC Probe");
     lp = 0;
     g_bd_line[0] = 0;
+    u8 bd_mmio_present = (st->ec_mmio.present || st->info.ec_mmio_present) ? 1 : 0;
+    u64 bd_mmio_phys = st->ec_mmio.present ? st->ec_mmio.phys : st->info.ec_mmio_phys;
+    u16 bd_mmio_len = st->ec_mmio.present ? st->ec_mmio.len : st->info.ec_mmio_len;
     ua_append(g_bd_line, &lp, sizeof(g_bd_line), "  EC MMIO: present=");
-    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_mmio_present);
+    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), bd_mmio_present);
     ua_append(g_bd_line, &lp, sizeof(g_bd_line), " reg=");
-    ua_append(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_mmio_region[0] ? st->info.ec_mmio_region : "-");
+    ua_append(g_bd_line, &lp, sizeof(g_bd_line), st->ec_mmio.region[0] ? st->ec_mmio.region : "-");
     ua_append(g_bd_line, &lp, sizeof(g_bd_line), " phys=0x");
-    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_mmio_phys, 8);
+    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), bd_mmio_phys, 8);
     ua_append(g_bd_line, &lp, sizeof(g_bd_line), " len=0x");
-    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->info.ec_mmio_len, 4);
+    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), bd_mmio_len, 4);
     ua_append(g_bd_line, &lp, sizeof(g_bd_line), " pecm_sp=");
-    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), st->info.pecm_space);
+    ua_append_u64(g_bd_line, &lp, sizeof(g_bd_line), st->ec_mmio.pecm_space);
     ua_append(g_bd_line, &lp, sizeof(g_bd_line), " pecm_addr=0x");
-    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->info.pecm_addr, 8);
+    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->ec_mmio.pecm_addr, 8);
     ua_append(g_bd_line, &lp, sizeof(g_bd_line), " ramb=0x");
-    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->info.ramb_val, 8);
+    ua_append_hex(g_bd_line, &lp, sizeof(g_bd_line), st->ec_mmio.ramb_val, 8);
     emit(ctx, g_bd_line);
 
-    if (st->info.ec_mmio_present && st->info.ec_mmio_len > 0) {
-        u32 dlen = st->info.ec_mmio_len < 128U ? st->info.ec_mmio_len : 128U;
+    if (bd_mmio_present && bd_mmio_len > 0) {
+        u32 dlen = bd_mmio_len < 128U ? bd_mmio_len : 128U;
         u8 mbuf[128];
         u8 mok[128];
         ua_memset(mbuf, 0, sizeof(mbuf));

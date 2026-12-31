@@ -627,7 +627,9 @@ def run_qemu(ovmf: str, boot_img: Path, target_img: Path, cmds: list[str], timeo
                         continue
                     if prev.endswith(" upgrade") and "[STORTEST-UPGRADE]" not in full:
                         continue
-                    if prev.startswith("stortest") and not prev.endswith(" repair") and not prev.endswith(" upgrade") and not prev.endswith(" flush") and "[STORTEST]" not in full:
+                    if prev.endswith(" killio") and "[STORTEST-KILLIO]" not in full:
+                        continue
+                    if prev.startswith("stortest") and not prev.endswith(" repair") and not prev.endswith(" upgrade") and not prev.endswith(" flush") and not prev.endswith(" killio") and "[STORTEST]" not in full:
                         continue
                     if prev.startswith("storguardtest") and "[STORGUARD]" not in full:
                         continue
@@ -972,7 +974,36 @@ def main() -> int:
         if "POWEROFF_FLUSH_PERSIST_OK" not in out7b or "ImmediatePoweroff.bin" not in out7b:
             return fail("Scenario 7 Boot 2 failed to read flushed files from /mnt/olive", out7b)
 
-    print("[INSTALLER TEST] PASS: all 7 scenarios verified (refusal, guards, corrupt GPT CRC, 4-core concurrent RW + fsck + reboot, repair, upgrade, immediate poweroff flush)!")
+        # ---- Scenario 8: Kill processes during concurrent file I/O + rescan + fsck ----
+        print("[INSTALLER TEST] 8/8 Kill processes during concurrent file I/O + rescan + fsck...")
+        killio_img = d / "killio_rescan.img"
+        m8 = create_simulated_linux_disk(
+            killio_img,
+            INSTALL_SENTINEL_PATH,
+            INSTALL_SENTINEL_BODY,
+            data_files={"OLIVEOS.TAG": b"OLIVE_OS_DATA_PARTITION\n"},
+        )
+        out8, ok8 = run_qemu(args.ovmf, Path(args.image), killio_img, ["stortest 0 killio", "shutdown"], timeout=150.0)
+        if not ok8:
+            return fail("Scenario 8 (killio rescan) did not exit cleanly with code 0", out8)
+        if "[STORTEST-KILLIO] PASS" not in out8:
+            return fail("Scenario 8 (killio rescan) did not report PASS", out8)
+        raw8 = killio_img.read_bytes()
+        got_ext4_8 = hashlib.sha256(raw8[P2_START * SECTOR_SIZE : (P2_END + 1) * SECTOR_SIZE]).hexdigest()
+        if got_ext4_8 != str(m8["ext4_sha256"]):
+            return fail("Scenario 8: LINUX EXT4 PARTITION WAS MODIFIED!")
+        gok8, gmsg8, parts8 = parse_gpt(raw8)
+        if not gok8 or len(parts8) != 3:
+            return fail(f"Scenario 8: GPT validation failed: {gmsg8} parts={len(parts8)}")
+        p3_8 = raw8[int(parts8[2]["first"]) * SECTOR_SIZE : (int(parts8[2]["last"]) + 1) * SECTOR_SIZE]
+        fs8 = Fat32Reader(p3_8)
+        if fs8.read_file("/KillIo/PostRescan.txt") != b"KILLIO_RESCAN_OK\n":
+            return fail("Scenario 8: /KillIo/PostRescan.txt missing or mismatched after kill+rescan")
+        ok_f8, msg_f8 = verify_fat32_fsck(p3_8, "killio-p3-OLIVE-DATA", args.require_fsck_fat)
+        if not ok_f8:
+            return fail(msg_f8)
+
+    print("[INSTALLER TEST] PASS: all 8 scenarios verified (refusal, guards, corrupt GPT CRC, 4-core concurrent RW + fsck + reboot, repair, upgrade, immediate poweroff flush, kill during I/O + rescan)!")
     return 0
 
 

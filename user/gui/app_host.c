@@ -1695,6 +1695,297 @@ static void run_stortest_flush_poweroff_disposable(u32 dev_id) {
     sys_poweroff(INIT_CAP_SYSINFO);
 }
 
+static u8 g_rescan_stack[16384] __attribute__((aligned(16)));
+static volatile u32 g_rescan_dev = 0;
+
+static void killio_rescan_thread_entry(u64 arg) {
+    (void)arg;
+    OlivePartTargetReq rq = { .dev_id = g_rescan_dev, .part_idx = 0 };
+    i64 rc = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_RESCAN, (u64)(uintptr_t)&rq);
+    sys_exit(rc);
+}
+
+static u32 find_olive_data_vol(u32 dev_id) {
+    OliveStorageInfo si;
+    g_memset(&si, 0, sizeof(si));
+    if (sys_storage_info(INIT_CAP_SYSINFO, &si) != OLIVE_OK) return 0xFFFFFFFFU;
+    for (u32 v = 0; v < si.vol_count; v++) {
+        if (si.vols[v].dev_id == dev_id && si.vols[v].is_olive_data && !si.vols[v].read_only) {
+            return v;
+        }
+    }
+    return 0xFFFFFFFFU;
+}
+
+static void run_stortest_killio_disposable(u32 dev_id) {
+    u32 esp_vol = 0xFFFFFFFFU;
+    if (!is_disposable_qemu_disk(dev_id, "/OLIVE_DISPOSABLE_TEST_DISK.TAG",
+                                 "OLIVE_QEMU_DISPOSABLE_TEST_IMAGE\n", &esp_vol, "[STORTEST-KILLIO]")) {
+        return;
+    }
+
+    u32 data_vol = find_olive_data_vol(dev_id);
+    if (data_vol == 0xFFFFFFFFU) {
+        u_print("[STORTEST-KILLIO] FAIL: no writable OLIVE-DATA volume found\n");
+        return;
+    }
+
+    u64 apps_sz = 0;
+    if (sys_boot_mod_info(INIT_CAP_SYSINFO, OLIVE_MOD_APPS, &apps_sz) != OLIVE_OK || apps_sz == 0) {
+        u_print("[STORTEST-KILLIO] FAIL: missing OLIVE_MOD_APPS\n");
+        return;
+    }
+    usize apps_vsz = ((usize)apps_sz + 4095U) & ~(usize)4095U;
+    i64 apps_vmo = sys_vmo_create(apps_vsz);
+    u64 apps_va = 0;
+    if (apps_vmo <= 0 || sys_vmo_map((u32)apps_vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &apps_va) != OLIVE_OK) {
+        if (apps_vmo > 0) sys_cap_close((u32)apps_vmo);
+        u_print("[STORTEST-KILLIO] FAIL: failed to allocate apps VMO\n");
+        return;
+    }
+    if (sys_boot_mod_read(INIT_CAP_SYSINFO, OLIVE_MOD_APPS, (void *)(uintptr_t)apps_va, (usize)apps_sz) != (i64)apps_sz) {
+        sys_vmo_unmap(apps_va, apps_vsz);
+        sys_cap_close((u32)apps_vmo);
+        u_print("[STORTEST-KILLIO] FAIL: failed to read apps ELF\n");
+        return;
+    }
+
+    OliveStorPathReq mk;
+    g_memset(&mk, 0, sizeof(mk));
+    mk.vol_id = data_vol;
+    g_strcpy_lim(mk.path, "/KillIo", sizeof(mk.path));
+    (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)(uintptr_t)&mk);
+
+    u32 total_killed = 0;
+    u64 total_ops = 0;
+    bool ok = true;
+
+    for (u32 r = 0; r < 4 && ok; r++) {
+        u32 p_caps[4] = { 0, 0, 0, 0 };
+        u32 t_caps[4] = { 0, 0, 0, 0 };
+        u32 s_vmos[4] = { 0, 0, 0, 0 };
+        u64 s_vas[4]  = { 0, 0, 0, 0 };
+        OliveIoKillShm *shms[4] = { NULL, NULL, NULL, NULL };
+
+        for (u32 w = 0; w < 4; w++) {
+            i64 sv = sys_vmo_create(4096);
+            u64 sva = 0;
+            if (sv <= 0 || sys_vmo_map((u32)sv, 0, VMO_PROT_READ | VMO_PROT_WRITE, &sva) != OLIVE_OK) {
+                if (sv > 0) sys_cap_close((u32)sv);
+                ok = false;
+                break;
+            }
+            s_vmos[w] = (u32)sv;
+            s_vas[w] = sva;
+            shms[w] = (OliveIoKillShm *)(uintptr_t)sva;
+            g_memset(shms[w], 0, 4096);
+            shms[w]->vol_id = data_vol;
+            shms[w]->dev_id = dev_id;
+            shms[w]->worker_id = w;
+            shms[w]->round = r;
+
+            char pname[24];
+            usize pp = 0;
+            g_append(pname, &pp, sizeof(pname), "iokill-");
+            pp += g_fmt_u64(pname + pp, sizeof(pname) - pp, w);
+            u64 entry = 0;
+            if (sys_proc_create(pname, &p_caps[w]) <= 1 ||
+                sys_proc_load_elf(p_caps[w], (const void *)(uintptr_t)apps_va, (usize)apps_sz, &entry) != OLIVE_OK ||
+                sys_proc_grant_cap(p_caps[w], INIT_CAP_CONSOLE, APP_CAP_CONSOLE, RIGHT_WRITE) != OLIVE_OK ||
+                sys_proc_grant_cap(p_caps[w], INIT_CAP_SYSINFO, APP_CAP_SYSINFO, RIGHT_READ | RIGHT_WRITE) != OLIVE_OK ||
+                sys_proc_grant_cap(p_caps[w], s_vmos[w], APP_CAP_SURFACE, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) != OLIVE_OK ||
+                sys_proc_start(p_caps[w], entry, APP_ARG_SELFTEST_IOKILL, &t_caps[w]) != OLIVE_OK) {
+                ok = false;
+                break;
+            }
+        }
+
+        if (ok) {
+            u64 t0 = sys_get_time_ns();
+            for (;;) {
+                sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+                bool ready = true;
+                for (u32 w = 0; w < 4; w++) {
+                    if (!__atomic_load_n(&shms[w]->started, __ATOMIC_ACQUIRE) ||
+                        __atomic_load_n(&shms[w]->ops_done, __ATOMIC_RELAXED) < 2U) {
+                        ready = false;
+                        break;
+                    }
+                }
+                if (ready) break;
+                if (sys_get_time_ns() - t0 > 10000000000ULL) {
+                    u_print("[STORTEST-KILLIO] FAIL: timed out waiting for workers to start I/O\n");
+                    ok = false;
+                    break;
+                }
+                sys_sleep_ms(5);
+            }
+        }
+
+        u32 rescan_thr = 0;
+        if (ok) {
+            if (r < 3) {
+                sys_sleep_ms((u64)(r + 1U) * 8ULL);
+                for (u32 w = 0; w < 4; w++) {
+                    (void)sys_proc_kill(p_caps[w], -9);
+                }
+            } else {
+                /* Round 3: kill half while starting a concurrent rescan, then kill the rest */
+                (void)sys_proc_kill(p_caps[0], -9);
+                (void)sys_proc_kill(p_caps[1], -9);
+                g_rescan_dev = dev_id;
+                if (sys_thread_create(killio_rescan_thread_entry,
+                                      (u64)(uintptr_t)(g_rescan_stack + sizeof(g_rescan_stack)),
+                                      0, &rescan_thr) != OLIVE_OK) {
+                    u_print("[STORTEST-KILLIO] FAIL: could not spawn concurrent rescan thread\n");
+                    ok = false;
+                }
+                sys_sleep_ms(10);
+                (void)sys_proc_kill(p_caps[2], -9);
+                (void)sys_proc_kill(p_caps[3], -9);
+            }
+        } else {
+            for (u32 w = 0; w < 4; w++) {
+                if (p_caps[w]) (void)sys_proc_kill(p_caps[w], -9);
+            }
+        }
+
+        /* Ensure every killed process fully exits and releases kernel locks/volume refs */
+        u64 wait_start = sys_get_time_ns();
+        for (;;) {
+            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+            bool any_alive = false;
+            for (u32 w = 0; w < 4; w++) {
+                if (!p_caps[w]) continue;
+                OliveProcStatus pst;
+                g_memset(&pst, 0, sizeof(pst));
+                if (sys_proc_status(p_caps[w], &pst) == OLIVE_OK && pst.alive) {
+                    any_alive = true;
+                    break;
+                }
+            }
+            if (!any_alive) break;
+            if (sys_get_time_ns() - wait_start > 5000000000ULL) {
+                u_print("[STORTEST-KILLIO] FAIL: killed worker hung in kernel\n");
+                ok = false;
+                break;
+            }
+            sys_sleep_ms(5);
+        }
+
+        if (ok && r < 3) {
+            OlivePartTargetReq rq = { .dev_id = dev_id, .part_idx = 0 };
+            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+            if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_RESCAN, (u64)(uintptr_t)&rq) <= 0) {
+                u_print("[STORTEST-KILLIO] FAIL: rescan failed after killing workers\n");
+                ok = false;
+            }
+        } else if (rescan_thr) {
+            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+            i64 rrc = sys_thread_join(rescan_thr);
+            sys_cap_close(rescan_thr);
+            if (rrc <= 0) {
+                u_print("[STORTEST-KILLIO] FAIL: concurrent rescan failed\n");
+                ok = false;
+            }
+        }
+
+        for (u32 w = 0; w < 4; w++) {
+            if (shms[w]) {
+                total_ops += __atomic_load_n(&shms[w]->ops_done, __ATOMIC_RELAXED);
+            }
+            if (p_caps[w]) total_killed++;
+            if (t_caps[w]) sys_cap_close(t_caps[w]);
+            if (p_caps[w]) sys_cap_close(p_caps[w]);
+            if (s_vas[w]) sys_vmo_unmap(s_vas[w], 4096);
+            if (s_vmos[w]) sys_cap_close(s_vmos[w]);
+        }
+
+        if (ok) {
+            data_vol = find_olive_data_vol(dev_id);
+            if (data_vol == 0xFFFFFFFFU) {
+                u_print("[STORTEST-KILLIO] FAIL: OLIVE-DATA volume missing after rescan\n");
+                ok = false;
+                break;
+            }
+            static const char k_chk[] = "ROUND_OK\n";
+            OliveStorWriteReq cw;
+            g_memset(&cw, 0, sizeof(cw));
+            cw.vol_id = data_vol;
+            cw.len = (u32)(sizeof(k_chk) - 1U);
+            cw.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC;
+            cw.buf_ptr = (u64)(uintptr_t)k_chk;
+            g_strcpy_lim(cw.path, "/KillIo/RoundCheck.txt", sizeof(cw.path));
+            u8 rb[32];
+            g_memset(rb, 0, sizeof(rb));
+            OliveStorReadReq cr;
+            g_memset(&cr, 0, sizeof(cr));
+            cr.vol_id = data_vol;
+            cr.max_len = sizeof(rb);
+            cr.buf_ptr = (u64)(uintptr_t)rb;
+            g_strcpy_lim(cr.path, "/KillIo/RoundCheck.txt", sizeof(cr.path));
+            if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)(uintptr_t)&cw) != (i64)(sizeof(k_chk) - 1U) ||
+                sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)(uintptr_t)&cr) != (i64)(sizeof(k_chk) - 1U)) {
+                u_print("[STORTEST-KILLIO] FAIL: post-rescan round read/write failed\n");
+                ok = false;
+            }
+        }
+    }
+
+    sys_vmo_unmap(apps_va, apps_vsz);
+    sys_cap_close((u32)apps_vmo);
+
+    if (!ok) return;
+
+    static const char k_post[] = "KILLIO_RESCAN_OK\n";
+    OliveStorWriteReq pw;
+    g_memset(&pw, 0, sizeof(pw));
+    pw.vol_id = data_vol;
+    pw.len = (u32)(sizeof(k_post) - 1U);
+    pw.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC;
+    pw.buf_ptr = (u64)(uintptr_t)k_post;
+    g_strcpy_lim(pw.path, "/KillIo/PostRescan.txt", sizeof(pw.path));
+    OliveStorSyncReq sy = { .vol_id = data_vol, .dev_id = dev_id };
+    u8 prb[32];
+    g_memset(prb, 0, sizeof(prb));
+    OliveStorReadReq pr;
+    g_memset(&pr, 0, sizeof(pr));
+    pr.vol_id = data_vol;
+    pr.max_len = sizeof(prb);
+    pr.buf_ptr = (u64)(uintptr_t)prb;
+    g_strcpy_lim(pr.path, "/KillIo/PostRescan.txt", sizeof(pr.path));
+    i64 pw_rc = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)(uintptr_t)&pw);
+    i64 sy_rc = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_SYNC, (u64)(uintptr_t)&sy);
+    i64 pr_rc = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)(uintptr_t)&pr);
+    if (pw_rc != (i64)(sizeof(k_post) - 1U) || sy_rc != OLIVE_OK || pr_rc != (i64)(sizeof(k_post) - 1U)) {
+        char emsg[160];
+        usize ep = 0;
+        g_append(emsg, &ep, sizeof(emsg), "[STORTEST-KILLIO] FAIL: PostRescan.txt w=");
+        if (pw_rc < 0) { g_append(emsg, &ep, sizeof(emsg), "-"); ep += g_fmt_u64(emsg + ep, sizeof(emsg) - ep, (u64)(-pw_rc)); }
+        else ep += g_fmt_u64(emsg + ep, sizeof(emsg) - ep, (u64)pw_rc);
+        g_append(emsg, &ep, sizeof(emsg), " sync=");
+        if (sy_rc < 0) { g_append(emsg, &ep, sizeof(emsg), "-"); ep += g_fmt_u64(emsg + ep, sizeof(emsg) - ep, (u64)(-sy_rc)); }
+        else ep += g_fmt_u64(emsg + ep, sizeof(emsg) - ep, (u64)sy_rc);
+        g_append(emsg, &ep, sizeof(emsg), " r=");
+        if (pr_rc < 0) { g_append(emsg, &ep, sizeof(emsg), "-"); ep += g_fmt_u64(emsg + ep, sizeof(emsg) - ep, (u64)(-pr_rc)); }
+        else ep += g_fmt_u64(emsg + ep, sizeof(emsg) - ep, (u64)pr_rc);
+        g_append(emsg, &ep, sizeof(emsg), " want=");
+        ep += g_fmt_u64(emsg + ep, sizeof(emsg) - ep, (u64)(sizeof(k_post) - 1U));
+        g_append(emsg, &ep, sizeof(emsg), "\n");
+        u_print(emsg);
+        return;
+    }
+
+    char msg[128];
+    usize mp = 0;
+    g_append(msg, &mp, sizeof(msg), "[STORTEST-KILLIO] PASS: ");
+    mp += g_fmt_u64(msg + mp, sizeof(msg) - mp, total_killed);
+    g_append(msg, &mp, sizeof(msg), " processes killed during concurrent file I/O + 4 rescans ok (total_ops=");
+    mp += g_fmt_u64(msg + mp, sizeof(msg) - mp, total_ops);
+    g_append(msg, &mp, sizeof(msg), ")\n");
+    u_print(msg);
+}
+
 static void run_stortest_repair_upgrade_disposable(u32 dev_id, bool is_upgrade) {
     const char *pfx = is_upgrade ? "[STORTEST-UPGRADE]" : "[STORTEST-REPAIR]";
     u32 esp_vol = 0xFFFFFFFFU;
@@ -1990,10 +2281,11 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
     case ACT_STOR_TEST:
         if (meta->needs_sysinfo) {
             u32 dev_id = (u32)(act->val & 0xFF);
-            u32 mode = (u32)(act->val & 0x300);
+            u32 mode = (u32)(act->val & 0xF00);
             if (mode == 0x100) run_stortest_repair_upgrade_disposable(dev_id, false);
             else if (mode == 0x200) run_stortest_repair_upgrade_disposable(dev_id, true);
             else if (mode == 0x300) run_stortest_flush_poweroff_disposable(dev_id);
+            else if (mode == 0x400) run_stortest_killio_disposable(dev_id);
             else run_stortest_disposable(dev_id);
         }
         break;

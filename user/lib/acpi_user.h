@@ -87,9 +87,21 @@ typedef struct {
 } UAcpiAmlSummary;
 
 typedef struct {
+    u8   present;
+    u8   pecm_space;   /* 0 = SysMem, 1 = SysIO, 0xFF = none */
+    u16  len;
+    u64  phys;
+    u64  pecm_addr;
+    u32  ramb_val;
+    char region[5];
+    u8   pad[3];
+} UAcpiEcMmio;
+
+typedef struct {
     OliveAcpiInfo      info;
     OliveAcpiTelemetry tel;
     UAcpiAmlSummary    aml;
+    UAcpiEcMmio        ec_mmio;
 } UAcpiState;
 
 typedef struct {
@@ -121,6 +133,7 @@ void        uacpi_decode_eisa_id(u32 eisa, char out[8]);
 void        uacpi_aml_parse(const u8 *aml, usize len, UAcpiAmlSummary *out);
 void        uacpi_aml_register_mmio_region(UAcpiAmlSummary *out, const char reg_name[5]);
 void        uacpi_aml_scan_methods(const u8 *aml, usize len, UAcpiAmlSummary *out);
+void        uacpi_discover_ec_mmio_aml(const u8 *aml, usize len, u32 sysinfo_cap, UAcpiEcMmio *out);
 void        uacpi_resolve_bat_map(UAcpiAmlSummary *aml);
 bool        uacpi_query(u32 sysinfo_cap, UAcpiState *out);
 bool        uacpi_poll_power_button(u32 sysinfo_cap, OliveAcpiTelemetry *out_tel);

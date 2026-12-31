@@ -330,13 +330,11 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_YIELD:
         sched_yield();
-        if (cur->kill_pending) thread_exit_current(cur->exit_code);
         return OLIVE_OK;
 
     case SYS_SLEEP_MS:
         if (a0 > 60000) a0 = 60000;
         sched_sleep_ms(a0);
-        if (cur->kill_pending) thread_exit_current(cur->exit_code);
         return OLIVE_OK;
 
     case SYS_EXIT:
@@ -449,8 +447,13 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         OliveMsg msg;
         rc = channel_recv((ChannelObj *)s.obj, proc, &msg);
         cap_obj_unref(s.obj);
-        if (cur->kill_pending) thread_exit_current(cur->exit_code);
         if (rc != OLIVE_OK) return rc;
+        if (cur->kill_pending || proc->killed) {
+            for (u32 i = 0; i < msg.cap_count && i < OLIVE_MSG_MAX_CAPS; i++) {
+                if (msg.caps[i]) cap_table_close(&proc->caps, msg.caps[i]);
+            }
+            return OLIVE_ERR_CLOSED;
+        }
         if (!copy_to_user(proc, a1, &msg, sizeof(msg))) {
             for (u32 i = 0; i < msg.cap_count && i < OLIVE_MSG_MAX_CAPS; i++) {
                 if (msg.caps[i]) cap_table_close(&proc->caps, msg.caps[i]);
@@ -505,8 +508,8 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         u64 bits = 0;
         rc = notify_wait((NotifyObj *)s.obj, &bits);
         cap_obj_unref(s.obj);
-        if (cur->kill_pending) thread_exit_current(cur->exit_code);
         if (rc != OLIVE_OK) return rc;
+        if (cur->kill_pending || proc->killed) return OLIVE_ERR_CLOSED;
         if (!copy_to_user(proc, a1, &bits, sizeof(bits))) return OLIVE_ERR_FAULT;
         return OLIVE_OK;
     }
@@ -534,8 +537,8 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         }
         rc = endpoint_call((EndpointObj *)s.obj, &req, &resp);
         cap_obj_unref(s.obj);
-        if (cur->kill_pending) thread_exit_current(cur->exit_code);
         if (rc != OLIVE_OK) return rc;
+        if (cur->kill_pending || proc->killed) return OLIVE_ERR_CLOSED;
         if (!copy_to_user(proc, a2, &resp, sizeof(resp))) return OLIVE_ERR_FAULT;
         return OLIVE_OK;
     }
@@ -547,8 +550,8 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         OliveIpcMsg req;
         rc = endpoint_recv((EndpointObj *)s.obj, &req);
         cap_obj_unref(s.obj);
-        if (cur->kill_pending) thread_exit_current(cur->exit_code);
         if (rc != OLIVE_OK) return rc;
+        if (cur->kill_pending || proc->killed) return OLIVE_ERR_CLOSED;
         if (!copy_to_user(proc, a1, &req, sizeof(req))) return OLIVE_ERR_FAULT;
         return OLIVE_OK;
     }
@@ -633,7 +636,6 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         if (rc != OLIVE_OK) return rc;
         rc = thread_join((Thread *)s.obj);
         cap_obj_unref(s.obj);
-        if (cur->kill_pending) thread_exit_current(cur->exit_code);
         return rc;
     }
 
@@ -823,7 +825,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         }
         char tmp[256];
         tmp[0] = kbd_read_blocking();
-        if (cur->kill_pending || proc->killed) thread_exit_current(cur->exit_code);
+        if (cur->kill_pending || proc->killed) return OLIVE_ERR_CLOSED;
         usize n = 1;
         while (n < (usize)a2 && kbd_try_pop(&tmp[n])) n++;
         if (!copy_to_user(proc, a1, tmp, n)) return OLIVE_ERR_FAULT;
@@ -1032,7 +1034,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         if (max_ev > 64) max_ev = 64;
         OliveInputEvent evs[64];
         u32 n = input_poll(evs, max_ev, a3);
-        if (cur->kill_pending || proc->killed) thread_exit_current(cur->exit_code);
+        if (cur->kill_pending || proc->killed) return OLIVE_ERR_CLOSED;
         if (n > 0 && !copy_to_user(proc, a1, evs, (usize)n * sizeof(OliveInputEvent))) {
             return OLIVE_ERR_FAULT;
         }
@@ -1068,7 +1070,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         if (a2 > OLIVE_NET_MAX_FRAME) a2 = OLIVE_NET_MAX_FRAME;
         u8 kframe[OLIVE_NET_MAX_FRAME];
         i64 got = net_hw_rx(kframe, (usize)a2, a3);
-        if (cur->kill_pending || proc->killed) thread_exit_current(cur->exit_code);
+        if (cur->kill_pending || proc->killed) return OLIVE_ERR_CLOSED;
         if (got > 0 && !copy_to_user(proc, a1, kframe, (usize)got)) return OLIVE_ERR_FAULT;
         return got;
     }
@@ -1446,7 +1448,9 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
             op == OLIVE_ACPI_OP_EC_MEM_READ) {
             req_rights = RIGHT_READ;
         } else if (op != OLIVE_ACPI_OP_CLEAR_PM1_STS &&
-                   op != OLIVE_ACPI_OP_POWER_ACTION) {
+                   op != OLIVE_ACPI_OP_POWER_ACTION &&
+                   op != OLIVE_ACPI_OP_EC_INDEX_READ &&
+                   op != OLIVE_ACPI_OP_EC_MEM_MAP) {
             req_rights = RIGHT_READ;
         }
         i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, req_rights, &s);
@@ -1503,6 +1507,20 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
             if (!copy_to_user(proc, a3, &val, sizeof(val))) return OLIVE_ERR_FAULT;
             return OLIVE_OK;
         }
+        case OLIVE_ACPI_OP_EC_INDEX_READ: {
+            OliveAcpiEcIndexReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            u32 val = 0;
+            i64 r = acpi_ec_index_read(&req, &val);
+            if (r != OLIVE_OK) return r;
+            if (!copy_to_user(proc, a3, &val, sizeof(val))) return OLIVE_ERR_FAULT;
+            return OLIVE_OK;
+        }
+        case OLIVE_ACPI_OP_EC_MEM_MAP: {
+            OliveAcpiEcMapReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            return acpi_ec_mem_map(req.phys_addr, req.length);
+        }
         case OLIVE_ACPI_OP_POWER_ACTION:
             if (a2 == OLIVE_ACPI_ACT_POWEROFF) do_acpi_poweroff();
             if (a2 == OLIVE_ACPI_ACT_REBOOT) do_acpi_reboot();
@@ -1550,10 +1568,16 @@ i64 syscall_dispatch(SyscallFrame *f) {
     if (!proc) return OLIVE_ERR_FAULT;
 
     if (f->rax != SYS_EXIT && (cur->kill_pending || proc->killed)) {
-        thread_exit_current(cur->exit_code);
+        i64 code = cur->kill_pending ? cur->exit_code : proc->exit_code;
+        thread_exit_current(code);
     }
 
     i64 ret = syscall_dispatch_inner(f, cur, proc);
+
+    if (cur->kill_pending || proc->killed) {
+        i64 code = cur->kill_pending ? cur->exit_code : proc->exit_code;
+        thread_exit_current(code);
+    }
 
     /* Sanitize user RFLAGS (strip IOPL/NT/TF/AC/RF/VM, guarantee IF=1) */
     f->r11 = (f->r11 & 0x0000000000000DD5ULL) | 0x202ULL;
