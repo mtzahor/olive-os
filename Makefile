@@ -211,6 +211,9 @@ APPS_OBJS := \
 	$(BUILD)/user/lib/man_pages.o \
 	$(BUILD)/user/lib/vi_editor.o \
 	$(BUILD)/user/lib/occ.o \
+	$(BUILD)/user/lib/web_html.o \
+	$(BUILD)/user/lib/web_css.o \
+	$(BUILD)/user/lib/web_layout.o \
 	$(patsubst user/apps/%.c,$(BUILD)/user/apps/%.o,$(APPS_SRCS))
 
 NETD_SRCS := \
@@ -255,7 +258,7 @@ QEMU_FLAGS := \
 	-drive format=raw,file=$(IMAGE_OUT) \
 	-no-reboot
 
-.PHONY: all clean clean-symbols run run-headless test bootlog-test installer-test shots info fetch-fw fuzz fault-test security-audit tls-test acpi-test time-test commit-stamp
+.PHONY: all clean clean-symbols run run-headless test bootlog-test installer-test shots info fetch-fw fuzz fault-test security-audit tls-test acpi-test time-test web-test commit-stamp
 
 all: $(IMAGE_OUT)
 
@@ -298,7 +301,7 @@ $(BUILD)/user/shell.o: user/shell.c user/olive.h user/lib/acpi_user.h user/lib/p
 	@mkdir -p $(dir $@)
 	$(CC) $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -c $< -o $@
 
-$(BUILD)/user/lib/%.o: user/lib/%.c user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h user/olive.h include/olive/ramfs.h include/olive/acpi.h include/olive/syscall.h include/olive/time_tz.h include/olive/types.h
+$(BUILD)/user/lib/%.o: user/lib/%.c user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h user/lib/web_engine.h user/olive.h include/olive/ramfs.h include/olive/acpi.h include/olive/syscall.h include/olive/time_tz.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
@@ -433,6 +436,14 @@ time-test:
 		-Iinclude tests/test_time_tz.c -o $(BUILD)/tests/test_time_tz
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
 		$(BUILD)/tests/test_time_tz
+
+web-test:
+	@mkdir -p $(BUILD)/tests
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-Iinclude -Iuser/lib tests/test_web_engine.c user/lib/web_html.c user/lib/web_css.c user/lib/web_layout.c \
+		-o $(BUILD)/tests/test_web_engine
+	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
+		$(BUILD)/tests/test_web_engine
 
 security-audit: $(IMAGE_OUT)
 	python3 tools/security_audit.py --sarif $(BUILD)/security-audit.sarif

@@ -39,6 +39,9 @@ ANALYZER_TARGETS = [
     ("user/lib/man_pages.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/vi_editor.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/occ.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/lib/web_html.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/lib/web_css.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/lib/web_layout.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/ramfs.c", ["-Iinclude", "-Iuser"]),
 ]
 

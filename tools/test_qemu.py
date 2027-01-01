@@ -120,6 +120,7 @@ REQUIRED_MARKERS = [
     "[DESKTOP] MMIO create right absent (OLIVE_ERR_ACCESS verified)",
     "SSE2 worker stack align PASS",
     "[BENCH3D] SDF multi-thread frame OK",
+    "[BROWSER] HTML5/CSS3 engine selftest PASS",
     "[WIFI] Selftest saved /etc/wifi.conf (mode 0600, owner readback OK)",
     "-rw-------",
     "Permission denied",
@@ -239,7 +240,7 @@ def main() -> int:
         "date +%Z",
         "timedatectl set-timezone UTC",
         "open calc; open monitor; open wifi selftest; sleep 1; ls -la /etc; cat /etc/wifi.conf; cat /etc//wifi.conf; chmod 0644 /etc/wifi.conf; rm /etc/wifi.conf; echo hacked > /etc/wifi.conf; kill wifi",
-        "open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown",
+        "open browser selftest; sleep 1; kill browser; open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown",
     ]
     cmd_idx = 0
     last_send = 0.0
@@ -284,8 +285,8 @@ def main() -> int:
             if sent_cmds and cmd_idx < len(commands) and (time.monotonic() - last_send) > 0.38:
                 cmd_str = commands[cmd_idx]
                 waited = time.monotonic() - last_send
-                if cmd_str == "open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown":
-                    if not (("[WIFI] Selftest saved /etc/wifi.conf" in full and waited > 1.5) or waited > 15.0):
+                if cmd_str == "open browser selftest; sleep 1; kill browser; open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown":
+                    if not (("[WIFI] Selftest saved /etc/wifi.conf" in full and waited > 1.8) or waited > 15.0):
                         continue
                 line = (cmd_str + "\n").encode("ascii")
                 for off in range(0, len(line), 24):
@@ -298,7 +299,7 @@ def main() -> int:
                 cmd_idx += 1
                 last_send = time.monotonic()
 
-            if shutdown_sent_at is not None and (time.monotonic() - shutdown_sent_at) > 25.0:
+            if shutdown_sent_at is not None and (time.monotonic() - shutdown_sent_at) > 35.0:
                 break
 
         if shutdown_sent_at is not None:

@@ -71,6 +71,11 @@ TARGETS = {
         "sources": ["user/lib/occ.c", "user/lib/posix_sh.c", "user/lib/posix_cmds.c", "user/lib/man_pages.c", "user/lib/vi_editor.c"],
         "includes": ["include", "user/lib", "tests/fuzz/mocks"],
     },
+    "web": {
+        "harness": "tests/fuzz/fuzz_web.c",
+        "sources": ["user/lib/web_html.c", "user/lib/web_css.c", "user/lib/web_layout.c"],
+        "includes": ["include", "user/lib", "tests/fuzz/mocks"],
+    },
 }
 
 

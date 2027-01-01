@@ -67,6 +67,9 @@ jobs:
       - name: Build Olive OS
         run: make all
 
+      - name: Run HTML5 & CSS3 web engine host test suite
+        run: make web-test
+
       - name: Run time, date & time zone host test suite
         run: make time-test
 
