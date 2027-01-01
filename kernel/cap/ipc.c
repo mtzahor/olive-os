@@ -1,4 +1,5 @@
 #include "ipc.h"
+#include "gpu/intel_xe_internal.h"
 #include "mm/heap.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
@@ -485,8 +486,9 @@ VmoObj *vmo_create(usize size_bytes) {
         return NULL;
     }
     vmo->num_pages = pages;
+    bool use_bcs_zero = (pages >= 64U && xe_bcs_ready());
     for (usize i = 0; i < pages; i++) {
-        u64 f = pmm_alloc_zero();
+        u64 f = use_bcs_zero ? pmm_alloc_frame() : pmm_alloc_zero();
         if (!f) {
             for (usize j = 0; j < i; j++) pmm_free_frame(vmo->frames[j]);
             kfree(vmo->frames);
@@ -494,6 +496,12 @@ VmoObj *vmo_create(usize size_bytes) {
             return NULL;
         }
         vmo->frames[i] = f;
+    }
+    if (use_bcs_zero && !xe_bcs_zero_pages(vmo->frames, pages)) {
+        /* Fail-safe: guarantee zeroed memory on CPU if BCS0 zeroing fails */
+        for (usize i = 0; i < pages; i++) {
+            memset(phys_to_virt(vmo->frames[i]), 0, PAGE_SIZE);
+        }
     }
     cap_obj_init(&vmo->header, CAP_VMO, vmo_destroy);
     return vmo;

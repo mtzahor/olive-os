@@ -39,6 +39,7 @@ void pci_cfg_write32(u8 bus, u8 dev, u8 func, u16 offset, u32 val);
 void pci_cfg_write16(u8 bus, u8 dev, u8 func, u16 offset, u16 val);
 void pci_enable_mmio_busmaster(const PciDevice *d);
 void pci_disable_intx(const PciDevice *d);
+bool pci_enable_msi(const PciDevice *d, u8 vector, u32 dest_apic_id);
 void pci_disable_aspm(const PciDevice *d);
 void pci_clear_bar0(const PciDevice *d, u16 orig_cmd);
 void pci_set_power_d0(const PciDevice *d);

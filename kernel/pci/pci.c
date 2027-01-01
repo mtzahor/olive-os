@@ -93,6 +93,29 @@ void pci_disable_intx(const PciDevice *d) {
     pci_cfg_write16(d->bus, d->dev, d->func, 0x04, cmd);
 }
 
+bool pci_enable_msi(const PciDevice *d, u8 vector, u32 dest_apic_id) {
+    if (!d || !d->has_msi || d->msi_offset < 0x40) return false;
+    u16 off = d->msi_offset;
+    u16 ctrl = pci_cfg_read16(d->bus, d->dev, d->func, (u16)(off + 2));
+    bool is64 = (ctrl & (1U << 7)) != 0;
+    u32 addr_lo = 0xFEE00000U | ((dest_apic_id & 0xFFU) << 12);
+
+    /* Clear MSI Enable while programming address/data */
+    pci_cfg_write16(d->bus, d->dev, d->func, (u16)(off + 2), (u16)(ctrl & ~1U));
+    pci_cfg_write32(d->bus, d->dev, d->func, (u16)(off + 4), addr_lo);
+    if (is64) {
+        pci_cfg_write32(d->bus, d->dev, d->func, (u16)(off + 8), 0U);
+        pci_cfg_write16(d->bus, d->dev, d->func, (u16)(off + 12), (u16)vector);
+    } else {
+        pci_cfg_write16(d->bus, d->dev, d->func, (u16)(off + 8), (u16)vector);
+    }
+    /* Request 1 vector (MME=000) and enable MSI */
+    ctrl = (u16)((ctrl & ~(7U << 4)) | 1U);
+    pci_cfg_write16(d->bus, d->dev, d->func, (u16)(off + 2), ctrl);
+    pci_disable_intx(d);
+    return true;
+}
+
 void pci_disable_aspm(const PciDevice *d) {
     if (!d) return;
     u16 status = pci_cfg_read16(d->bus, d->dev, d->func, 0x06);

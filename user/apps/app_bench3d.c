@@ -110,7 +110,9 @@ static i32    g_drag_ly     = 0;
 static OliveSysInfo        g_sys;
 static OliveGpuInfo        g_gpu;
 static OliveGpuBenchResult g_last_blit;
+static OliveGpuRcsBench    g_last_rcs;
 static bool                g_has_blit_res = false;
+static bool                g_has_rcs_res = false;
 static u64                 g_last_gpu_poll_ns = 0;
 static u64                 g_last_blit_ns = 0;
 static u32                 g_peak_gt_mhz = 0;
@@ -809,6 +811,12 @@ static void trigger_xe_blit_burst(u64 now_ns) {
         g_has_blit_res = true;
         g_hw_pulse = 100U;
         g_last_blit_ns = now_ns;
+        OliveGpuRcsBench rres;
+        a_memset(&rres, 0, sizeof(rres));
+        if (sys_gpu_ctl(APP_CAP_SYSINFO, OLIVE_GPU_OP_RCS_BENCH, (u64)&rres, 0) == OLIVE_OK) {
+            a_memcpy(&g_last_rcs, &rres, sizeof(rres));
+            g_has_rcs_res = true;
+        }
         poll_gpu_info(now_ns, true);
     }
 }
@@ -1197,9 +1205,10 @@ static void bench3d_draw(i32 w, i32 h) {
 
     /* Feature pills */
     i32 px = sx + 14, py = sy + 50;
-    draw_pill(px, py, 64, 20, "BCS0", (g_gpu.flags & OLIVE_GPU_FLAG_HW_BLIT) != 0, 0xFF7FD16AU);
-    draw_pill(px + 68, py, 64, 20, "Flip", (g_gpu.flags & OLIVE_GPU_FLAG_HW_FLIP) != 0, 0xFF68CBE8U);
-    draw_pill(px + 136, py, 64, 20, "VBnk", (g_gpu.flags & OLIVE_GPU_FLAG_VBLANK) != 0, 0xFFF2C96BU);
+    draw_pill(px, py, 48, 20, "BCS0", (g_gpu.flags & OLIVE_GPU_FLAG_HW_BLIT) != 0, 0xFF7FD16AU);
+    draw_pill(px + 52, py, 48, 20, "RCS0", (g_gpu.flags & OLIVE_GPU_FLAG_HW_RCS) != 0, 0xFF9BE15DU);
+    draw_pill(px + 104, py, 48, 20, "Pln2", (g_gpu.flags & OLIVE_GPU_FLAG_HW_PLANE2) != 0, 0xFF68CBE8U);
+    draw_pill(px + 156, py, 48, 20, "IRQ", (g_gpu.flags & OLIVE_GPU_FLAG_VBLANK_IRQ) != 0, 0xFFF2C96BU);
 
     /* GT Frequency bar */
     i32 ry = sy + 80;
@@ -1227,6 +1236,11 @@ static void bench3d_draw(i32 w, i32 h) {
     draw_stat_row(sx + 14, ry, cw - 28, "EU Cores", b, g_th->text_primary); ry += 20;
     a_fmt_u64(b, sizeof(b), g_gpu.blit_count);
     draw_stat_row(sx + 14, ry, cw - 28, "HW Blits", b, g_th->info);
+    if (g_has_rcs_res && ry + 38 < sy + gcard_h) {
+        ry += 20;
+        a_fmt_u64(b, sizeof(b), g_last_rcs.ops_per_sec);
+        draw_stat_row(sx + 14, ry, cw - 28, "RCS0 (ops/s)", b, g_th->accent);
+    }
 }
 
 static void bench3d_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u32 btn_code, bool pressed) {

@@ -1,5 +1,6 @@
 #include "process.h"
 #include "elf_load.h"
+#include "gpu/intel_xe.h"
 #include "sched/sched.h"
 #include "sched/thread.h"
 #include "mm/heap.h"
@@ -11,6 +12,7 @@ static u32 g_next_pid = 1;
 
 static void process_destroy(CapObject *obj) {
     Process *p = (Process *)obj;
+    intel_xe_on_process_exit(p->pid);
     cap_table_destroy(&p->caps);
     vmm_destroy_user_pml4(p->pml4_phys);
     process_release_all_vmas(p);
@@ -167,6 +169,7 @@ void process_kill_descendants(u32 parent_pid, i64 exit_code) {
             if (!__atomic_exchange_n(&child->killed, true, __ATOMIC_ACQ_REL)) {
                 child->exit_code = exit_code;
                 sched_kill_process_others(child, exit_code);
+                intel_xe_on_process_exit(child->pid);
                 cap_table_destroy(&child->caps);
                 if (qt < 32) {
                     pid_q[qt++] = child->pid;
@@ -184,6 +187,7 @@ void process_kill(Process *p, i64 exit_code) {
         p->exit_code = exit_code;
     }
     sched_kill_process_others(p, exit_code);
+    intel_xe_on_process_exit(p->pid);
     cap_table_destroy(&p->caps);
     process_kill_descendants(p->pid, exit_code);
 }
@@ -198,6 +202,7 @@ NORETURN void process_fault_current(Process *p, u32 vec, u64 rip, u64 cr2) {
         p->fault_cr2 = cr2;
         p->exit_code = code;
         sched_kill_process_others(p, code);
+        intel_xe_on_process_exit(p->pid);
         cap_table_destroy(&p->caps);
         process_kill_descendants(p->pid, code);
     }

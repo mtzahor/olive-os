@@ -1138,6 +1138,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         switch ((u32)a1) {
         case OLIVE_GPU_OP_WAIT_VBLANK:
         case OLIVE_GPU_OP_BLIT_BENCH:
+        case OLIVE_GPU_OP_RCS_BENCH:
             req_rights = RIGHT_READ;
             break;
         case OLIVE_GPU_OP_MAP_FLIP_BUF:
@@ -1150,6 +1151,11 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         case OLIVE_GPU_OP_SET_BRIGHTNESS:
         case OLIVE_GPU_OP_BLIT_FILL:
         case OLIVE_GPU_OP_BLIT_COPY:
+        case OLIVE_GPU_OP_SURF_REG:
+        case OLIVE_GPU_OP_SURF_UNREG:
+        case OLIVE_GPU_OP_BLIT_BATCH:
+        case OLIVE_GPU_OP_PLANE_SET:
+        case OLIVE_GPU_OP_SET_COLOR:
             req_rights = RIGHT_WRITE;
             break;
         default:
@@ -1234,6 +1240,60 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         case OLIVE_GPU_OP_BLIT_BENCH: {
             OliveGpuBenchResult res;
             i64 r = xe_bcs_bench(&res);
+            if (r != OLIVE_OK) return r;
+            if (!copy_to_user(proc, a2, &res, sizeof(res))) return OLIVE_ERR_FAULT;
+            return OLIVE_OK;
+        }
+
+        case OLIVE_GPU_OP_SURF_REG: {
+            OliveGpuSurfReg req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            CapSlot vs;
+            i64 vrc = cap_table_lookup_ref(&proc->caps, req.vmo_cap, CAP_VMO,
+                                           RIGHT_READ | RIGHT_WRITE, &vs);
+            if (vrc != OLIVE_OK) return vrc;
+            u32 surf_id = 0;
+            i64 r = xe_bcs_surf_reg(proc->pid, (VmoObj *)vs.obj, &req, &surf_id);
+            cap_obj_unref(vs.obj);
+            if (r != OLIVE_OK) return r;
+            req.out_surf_id = surf_id;
+            if (!copy_to_user(proc, a2, &req, sizeof(req))) {
+                (void)xe_bcs_surf_unreg(proc->pid, surf_id);
+                return OLIVE_ERR_FAULT;
+            }
+            return OLIVE_OK;
+        }
+
+        case OLIVE_GPU_OP_SURF_UNREG:
+            return xe_bcs_surf_unreg(proc->pid, (u32)a2);
+
+        case OLIVE_GPU_OP_BLIT_BATCH: {
+            OliveGpuBlitBatch *batch = (OliveGpuBlitBatch *)kmalloc(sizeof(OliveGpuBlitBatch));
+            if (!batch) return OLIVE_ERR_NOMEM;
+            if (!copy_from_user(proc, batch, a2, sizeof(*batch))) {
+                kfree(batch);
+                return OLIVE_ERR_FAULT;
+            }
+            i64 r = xe_bcs_batch(proc->pid, batch);
+            kfree(batch);
+            return r;
+        }
+
+        case OLIVE_GPU_OP_PLANE_SET: {
+            OliveGpuPlaneReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            return intel_xe_plane_set(proc->pid, &req);
+        }
+
+        case OLIVE_GPU_OP_SET_COLOR: {
+            OliveGpuColorCfg cfg;
+            if (!copy_from_user(proc, &cfg, a2, sizeof(cfg))) return OLIVE_ERR_FAULT;
+            return intel_xe_set_color(&cfg);
+        }
+
+        case OLIVE_GPU_OP_RCS_BENCH: {
+            OliveGpuRcsBench res;
+            i64 r = xe_rcs_bench(&res);
             if (r != OLIVE_OK) return r;
             if (!copy_to_user(proc, a2, &res, sizeof(res))) return OLIVE_ERR_FAULT;
             return OLIVE_OK;

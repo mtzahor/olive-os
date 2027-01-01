@@ -11,7 +11,9 @@ static OliveSysInfo g_si;
 static OliveGpuInfo g_gpu;
 static OliveAcpiTelemetry g_acpi_tel;
 static OliveGpuBenchResult g_bench;
+static OliveGpuRcsBench g_rcs_bench;
 static bool g_has_bench = false;
+static bool g_has_rcs_bench = false;
 static char g_diag_buf[6144];
 static i32  g_diag_tab = -1;
 static u64  g_diag_ts = 0;
@@ -227,10 +229,18 @@ static void mon_draw(i32 w, i32 h) {
 
         i32 bw = (w - 56 - 24) / 5;
         if (bw > 98) bw = 98;
-        draw_badge(28, 126, bw, "VBlank", (g_gpu.flags & OLIVE_GPU_FLAG_VBLANK) != 0);
-        draw_badge(28 + (bw + 6), 126, bw, "HW Flip", (g_gpu.flags & OLIVE_GPU_FLAG_HW_FLIP) != 0);
-        draw_badge(28 + (bw + 6) * 2, 126, bw, "HW Cur", (g_gpu.flags & OLIVE_GPU_FLAG_HW_CURSOR) != 0);
-        draw_badge(28 + (bw + 6) * 3, 126, bw, "HW Blit", (g_gpu.flags & OLIVE_GPU_FLAG_HW_BLIT) != 0);
+        draw_badge(28, 126, bw,
+                   (g_gpu.flags & OLIVE_GPU_FLAG_VBLANK_IRQ) ? "VB-IRQ" : "VBlank",
+                   (g_gpu.flags & OLIVE_GPU_FLAG_VBLANK) != 0);
+        draw_badge(28 + (bw + 6), 126, bw,
+                   (g_gpu.flags & OLIVE_GPU_FLAG_HW_PLANE2) ? "Plane2" : "HW Flip",
+                   (g_gpu.flags & (OLIVE_GPU_FLAG_HW_FLIP | OLIVE_GPU_FLAG_HW_PLANE2)) != 0);
+        draw_badge(28 + (bw + 6) * 2, 126, bw,
+                   (g_gpu.flags & OLIVE_GPU_FLAG_HW_COLOR) ? "CSC" : "HW Cur",
+                   (g_gpu.flags & (OLIVE_GPU_FLAG_HW_CURSOR | OLIVE_GPU_FLAG_HW_COLOR)) != 0);
+        draw_badge(28 + (bw + 6) * 3, 126, bw,
+                   (g_gpu.flags & OLIVE_GPU_FLAG_HW_RCS) ? "RCS0" : "BCS0",
+                   (g_gpu.flags & (OLIVE_GPU_FLAG_HW_BLIT | OLIVE_GPU_FLAG_HW_RCS)) != 0);
         char blc_lbl[20];
         if (g_gpu.flags & OLIVE_GPU_FLAG_BACKLIGHT) {
             usize bp = 0;
@@ -242,30 +252,33 @@ static void mon_draw(i32 w, i32 h) {
         }
         draw_badge(28 + (bw + 6) * 4, 126, bw, blc_lbl, (g_gpu.flags & OLIVE_GPU_FLAG_BACKLIGHT) != 0);
 
-        /* Counters & GT Blitter Bench row */
+        /* Counters & GT Blitter/RCS0 Bench row */
         i32 cw = (w - 32 - 12) / 2;
         aui_card(16, 170, cw, 64);
-        agfx_draw_text(&g_font_ui12, 28, 178, "VBLANKS / FLIPS", g_th->text_muted);
+        agfx_draw_text(&g_font_ui12, 28, 178, "VBLANKS / FLIPS / IRQ", g_th->text_muted);
         char vstr[64]; usize vp = 0;
         vp += a_fmt_u64(vstr + vp, sizeof(vstr) - vp, g_gpu.vblank_count);
-        a_append(vstr, &vp, sizeof(vstr), " / ");
+        a_append(vstr, &vp, sizeof(vstr), "/");
         vp += a_fmt_u64(vstr + vp, sizeof(vstr) - vp, g_gpu.flip_count);
+        a_append(vstr, &vp, sizeof(vstr), "/");
+        vp += a_fmt_u64(vstr + vp, sizeof(vstr) - vp, g_gpu.irq_vblank_count);
         agfx_draw_text(&g_font_ui15b, 28, 198, vstr, g_th->accent);
 
         aui_card(16 + cw + 12, 170, cw, 64);
         agfx_draw_text(&g_font_ui12, 28 + cw + 12, 178,
-                       g_has_bench ? "BLITTER BENCH" : "GT / GGTT MEMORY", g_th->text_muted);
+                       g_has_bench ? "BCS0 / RCS0 BENCH" : "GT / BATCH / ZERO", g_th->text_muted);
         char gstr[64]; usize gp = 0;
         if (g_has_bench) {
-            gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_bench.fill_mb_s);
-            a_append(gstr, &gp, sizeof(gstr), "/");
             gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_bench.copy_mb_s);
-            a_append(gstr, &gp, sizeof(gstr), " MB/s");
+            a_append(gstr, &gp, sizeof(gstr), "M ");
+            if (g_has_rcs_bench) {
+                gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_rcs_bench.ops_per_sec);
+                a_append(gstr, &gp, sizeof(gstr), "/s");
+            }
         } else if (g_gpu.flags & OLIVE_GPU_FLAG_INTEL_XE) {
             gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_gpu.eu_count);
-            a_append(gstr, &gp, sizeof(gstr), "EU ");
-            gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_gpu.ggtt_mb);
-            a_append(gstr, &gp, sizeof(gstr), "M");
+            a_append(gstr, &gp, sizeof(gstr), "EU b=");
+            gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_gpu.batch_count);
         } else {
             gp += a_fmt_u64(gstr + gp, sizeof(gstr) - gp, g_gpu.width);
             a_append(gstr, &gp, sizeof(gstr), "x");
@@ -347,7 +360,12 @@ static void mon_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u
         if (apt_in(x, y, (ARect){ 16 + cw + 12 + cw - 82, 191, 72, 26 })) {
             if (sys_gpu_ctl(APP_CAP_SYSINFO, OLIVE_GPU_OP_BLIT_BENCH, (u64)&g_bench, 0) == OLIVE_OK) {
                 g_has_bench = true;
-                app_toast(g_bench.hw_engine ? "BCS0 Hardware Bench Complete" : "CPU Fallback Bench Complete");
+            }
+            if (sys_gpu_ctl(APP_CAP_SYSINFO, OLIVE_GPU_OP_RCS_BENCH, (u64)&g_rcs_bench, 0) == OLIVE_OK) {
+                g_has_rcs_bench = true;
+            }
+            if (g_has_bench) {
+                app_toast(g_bench.hw_engine ? "Xe BCS0 + RCS0 Bench Complete" : "CPU Fallback Bench Complete");
             }
             return;
         }

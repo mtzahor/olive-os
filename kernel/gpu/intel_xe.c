@@ -6,6 +6,9 @@
 #include "mm/heap.h"
 #include "time/timer.h"
 #include "sched/sched.h"
+#include "acpi/apic.h"
+#include "arch/x86_64/idt.h"
+#include "smp/smp.h"
 #include "console/kprintf.h"
 #include "sync/spinlock.h"
 #include "arch/x86_64/cpu.h"
@@ -87,6 +90,63 @@
 #define XE_MAX_FLIP_BYTES           (32U * 1024U * 1024U)
 #define XE_CUR_PAGES                4U /* 64 * 64 * 4 = 16 KiB */
 #define XE_CUR_DDB_BLOCKS           16U
+
+/* Universal Overlay Plane 2 (per pipe 0..3, stride 0x1000) */
+#define XE_REG_PLANE_COLOR_CTL_1(p) (0x701CCU + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_CTL_2(p)       (0x70280U + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_STRIDE_2(p)    (0x70288U + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_POS_2(p)       (0x7028CU + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_SIZE_2(p)      (0x70290U + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_SURF_2(p)      (0x7029CU + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_OFFSET_2(p)    (0x702A4U + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_SURFLIVE_2(p)  (0x702ACU + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_COLOR_CTL_2(p) (0x702CCU + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_WM_2(p, lvl)   (0x70340U + ((u32)(p) * 0x1000U) + ((u32)(lvl) * 4U))
+#define XE_REG_PLANE_WM_TRANS_2(p)  (0x70368U + ((u32)(p) * 0x1000U))
+#define XE_REG_PLANE_BUF_CFG_2(p)   (0x7037CU + ((u32)(p) * 0x1000U))
+
+#define XE_PLANE_CTL_FORMAT_XRGB_8888    (4U << 24)
+#define XE_PLANE_CTL_ORDER_RGBX          (1U << 20)
+#define XE_PLANE_CTL_ALPHA_DISABLE       (0U << 4)
+#define XE_PLANE_CTL_ALPHA_SW_PREMULTIPLY (2U << 4)
+#define XE_PLANE_COLOR_PIPE_CSC_ENABLE   (1U << 23)
+#define XE_OVL_DDB_BLOCKS                128U
+#define XE_OVL_GGTT_PAGES                4096U /* 16 MiB reusable window */
+
+/* Display Ver 13 Pipe/Plane Scaler 1 (per pipe, stride 0x800) */
+#define XE_REG_PS_WIN_POS_1(p)      (0x68170U + ((u32)(p) * 0x800U))
+#define XE_REG_PS_WIN_SZ_1(p)       (0x68174U + ((u32)(p) * 0x800U))
+#define XE_REG_PS_CTRL_1(p)         (0x68180U + ((u32)(p) * 0x800U))
+#define XE_PS_SCALER_EN             (1U << 31)
+#define XE_PS_PLANE_SEL(idx)        (((u32)(idx) + 1U) << 25)
+
+/* Pipe Color Space Conversion (per pipe, stride 0x100) */
+#define XE_REG_PIPE_CSC_COEFF_RY_GY(p) (0x49010U + ((u32)(p) * 0x100U))
+#define XE_REG_PIPE_CSC_COEFF_BY(p)    (0x49014U + ((u32)(p) * 0x100U))
+#define XE_REG_PIPE_CSC_COEFF_RU_GU(p) (0x49018U + ((u32)(p) * 0x100U))
+#define XE_REG_PIPE_CSC_COEFF_BU(p)    (0x4901CU + ((u32)(p) * 0x100U))
+#define XE_REG_PIPE_CSC_COEFF_RV_GV(p) (0x49020U + ((u32)(p) * 0x100U))
+#define XE_REG_PIPE_CSC_COEFF_BV(p)    (0x49024U + ((u32)(p) * 0x100U))
+#define XE_REG_PIPE_CSC_MODE(p)        (0x49028U + ((u32)(p) * 0x100U))
+#define XE_REG_PIPE_CSC_PREOFF_HI(p)   (0x49030U + ((u32)(p) * 0x100U))
+#define XE_REG_PIPE_CSC_PREOFF_ME(p)   (0x49034U + ((u32)(p) * 0x100U))
+#define XE_REG_PIPE_CSC_PREOFF_LO(p)   (0x49038U + ((u32)(p) * 0x100U))
+#define XE_REG_PIPE_CSC_POSTOFF_HI(p)  (0x49040U + ((u32)(p) * 0x100U))
+#define XE_REG_PIPE_CSC_POSTOFF_ME(p)  (0x49044U + ((u32)(p) * 0x100U))
+#define XE_REG_PIPE_CSC_POSTOFF_LO(p)  (0x49048U + ((u32)(p) * 0x100U))
+#define XE_ICL_CSC_ENABLE              (1U << 31)
+
+/* Gen11+/Gen12 Display Interrupts */
+#define XE_REG_GFX_MSTR_IRQ         0x190010U
+#define XE_REG_DISPLAY_INT_CTL      0x044200U
+#define XE_REG_DE_PIPE_ISR(p)       (0x044400U + ((u32)(p) * 0x10U))
+#define XE_REG_DE_PIPE_IMR(p)       (0x044404U + ((u32)(p) * 0x10U))
+#define XE_REG_DE_PIPE_IIR(p)       (0x044408U + ((u32)(p) * 0x10U))
+#define XE_REG_DE_PIPE_IER(p)       (0x04440CU + ((u32)(p) * 0x10U))
+#define XE_GEN11_MASTER_IRQ         (1U << 31)
+#define XE_GEN11_DISPLAY_IRQ        (1U << 16)
+#define XE_GEN11_DISPLAY_IRQ_ENABLE (1U << 31)
+#define XE_GEN8_PIPE_VBLANK         (1U << 0)
 
 /* --------------------------------------------------------------------------
  * PCI Device Table (Twin Lake N150, Alder Lake-N/P/S, Raptor Lake, Tiger Lake)
@@ -339,6 +399,27 @@ typedef struct {
     /* Last observed hardware frame counter */
     u32   last_hw_frmcnt;
     bool  flip_in_progress;
+
+    /* Display Ver 13 Universal Plane 2 overlay + Scaler 1 */
+    usize ovl_ggtt_pte;
+    u32   ovl_ggtt;
+    u32   ovl_surf_id;
+    u32   ovl_owner_pid;
+    bool  ovl_active;
+    bool  ovl_scaler_owned;
+    u32   p1_color_ctl_saved;
+    bool  p1_is_rgbx;
+    const char *ovl_diag;
+
+    /* Pipe CSC hardware color / Night Light */
+    u32   orig_csc_mode;
+    u32   night_light_pct;
+    u32   contrast_pct;
+    bool  color_ready;
+
+    /* PCI MSI interrupt-driven VBlank */
+    bool  msi_armed;
+    Thread *vblank_waiters;
 } IntelXeState;
 
 static IntelXeState g_xe = {
@@ -364,11 +445,19 @@ static inline void xe_sfence(void) {
 void xe_clflush_range(void *va, usize len) {
     u8 *p = (u8 *)ALIGN_DOWN((u64)va, 64ULL);
     u8 *end = (u8 *)va + len;
-    xe_mfence();
-    for (; p < end; p += 64) {
-        __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
+    if (cpu_features()->has_clflushopt) {
+        xe_sfence();
+        for (; p < end; p += 64) {
+            __asm__ volatile("clflushopt (%0)" :: "r"(p) : "memory");
+        }
+        xe_sfence();
+    } else {
+        xe_mfence();
+        for (; p < end; p += 64) {
+            __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
+        }
+        xe_mfence();
     }
-    xe_mfence();
 }
 
 static void xe_ggtt_flush(void) {
@@ -728,6 +817,177 @@ static void xe_init_hw_cursor(void) {
     g_xe.cur_diag = "ok";
 }
 
+static bool xe_calc_overlay_ddb(u32 p1_cfg, u32 max_wm_blocks, u32 *out_p1_cfg, u32 *out_p2_cfg) {
+    u32 p_start = p1_cfg & 0xFFFU;
+    u32 p_end = (p1_cfg >> 16) & 0xFFFU;
+    if (p_end <= p_start) return false;
+    u32 p_total = p_end - p_start + 1U;
+    u32 min_p1 = (max_wm_blocks + 64U > 256U) ? (max_wm_blocks + 64U) : 256U;
+    if (p_total < min_p1 + XE_OVL_DDB_BLOCKS) return false;
+    u32 new_p_end = p_end - XE_OVL_DDB_BLOCKS;
+    *out_p1_cfg = (new_p_end << 16) | p_start;
+    *out_p2_cfg = (p_end << 16) | (new_p_end + 1U);
+    return true;
+}
+
+/* Pure integer Q16 (65536 == 1.0) -> Intel Pipe CSC 16-bit sign-exp-mantissa format. */
+static u16 xe_encode_csc_coeff(i32 q16) {
+    u16 sign = 0U;
+    u64 abs_q = 0U;
+    if (q16 < 0) {
+        sign = 0x8000U;
+        abs_q = (u64)(-(i64)q16);
+    } else {
+        abs_q = (u64)q16;
+    }
+    if (abs_q == 0ULL) return 0x0000U;
+
+    u16 exp = 0U;
+    u64 scale = 512ULL;
+    if (abs_q < 8192ULL) {
+        exp = 3U; scale = 4096ULL;
+    } else if (abs_q < 16384ULL) {
+        exp = 2U; scale = 2048ULL;
+    } else if (abs_q < 32768ULL) {
+        exp = 1U; scale = 1024ULL;
+    } else if (abs_q < 65536ULL) {
+        exp = 0U; scale = 512ULL;
+    } else if (abs_q < 131072ULL) {
+        exp = 7U; scale = 256ULL;
+    } else {
+        exp = 6U; scale = 128ULL;
+    }
+
+    u64 mant = (abs_q * scale + 32768ULL) / 65536ULL;
+    u32 raw = (u32)(mant << 3);
+    if (raw > 0xFF8U) raw = 0xFF8U;
+    return (u16)(sign | (u16)(exp << 12) | (u16)(raw & 0xFF8U));
+}
+
+static void xe_irq_handler(InterruptFrame *frame) {
+    (void)frame;
+    if (!g_xe.mmio) {
+        apic_eoi();
+        return;
+    }
+    u32 mstr = xe_r32(XE_REG_GFX_MSTR_IRQ);
+    if (mstr != 0xFFFFFFFFU && (mstr & XE_GEN11_DISPLAY_IRQ)) {
+        u32 pipe = g_xe.pipe;
+        u32 iir = xe_r32(XE_REG_DE_PIPE_IIR(pipe));
+        if (iir != 0xFFFFFFFFU && (iir & XE_GEN8_PIPE_VBLANK)) {
+            xe_w32(XE_REG_DE_PIPE_IIR(pipe), iir);
+            u64 flags = spin_lock_irqsave(&g_xe.lock);
+            g_xe.info.irq_vblank_count++;
+            g_xe.info.flags |= OLIVE_GPU_FLAG_VBLANK_IRQ;
+            xe_update_vblank_counter();
+            Thread *w = g_xe.vblank_waiters;
+            g_xe.vblank_waiters = NULL;
+            spin_unlock_irqrestore(&g_xe.lock, flags);
+            while (w) {
+                Thread *next = w->wait_next;
+                w->wait_next = NULL;
+                sched_wake(w);
+                w = next;
+            }
+        }
+    }
+    apic_eoi();
+}
+
+static void xe_init_hw_overlay(void) {
+    g_xe.ovl_diag = "novbl";
+    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_VBLANK) || !g_xe.ggtt) return;
+
+    u32 p1_ctl = xe_r32(XE_REG_PLANE_CTL_1(g_xe.pipe));
+    if (p1_ctl == 0xFFFFFFFFU || !(p1_ctl & XE_PLANE_CTL_ENABLE)) {
+        g_xe.ovl_diag = "p1dis";
+        return;
+    }
+    g_xe.p1_is_rgbx = (p1_ctl & XE_PLANE_CTL_ORDER_RGBX) != 0U;
+    u32 p1_cctl = xe_r32(XE_REG_PLANE_COLOR_CTL_1(g_xe.pipe));
+    g_xe.p1_color_ctl_saved = (p1_cctl != 0xFFFFFFFFU) ? p1_cctl : 0U;
+
+    u32 p1_cfg = xe_r32(XE_REG_PLANE_BUF_CFG_1(g_xe.pipe));
+    if (p1_cfg == 0xFFFFFFFFU) {
+        g_xe.ovl_diag = "inv";
+        return;
+    }
+    u32 max_wm = 0;
+    for (u32 lvl = 0; lvl <= 7U; lvl++) {
+        u32 wm = xe_r32(XE_REG_PLANE_WM_1(g_xe.pipe, lvl));
+        if (wm != 0xFFFFFFFFU && (wm & (1U << 31))) {
+            u32 b = wm & 0x7FFU;
+            if (b > max_wm) max_wm = b;
+        }
+    }
+    u32 new_p1 = 0, new_p2 = 0;
+    if (!xe_calc_overlay_ddb(p1_cfg, max_wm, &new_p1, &new_p2)) {
+        g_xe.ovl_diag = "ddb";
+        return;
+    }
+
+    if (g_xe.ggtt_next_pte == 0) {
+        u64 stolen_bytes = (u64)g_xe.info.stolen_mb * 1024ULL * 1024ULL;
+        u64 surf0_end = (u64)g_xe.surf0_ggtt + (u64)g_xe.info.height * (u64)g_xe.info.stride_pixels * 4ULL;
+        (void)xe_ggtt_alloc_init(stolen_bytes, surf0_end);
+    }
+    usize ovl_pte = xe_ggtt_alloc(XE_OVL_GGTT_PAGES, 256);
+    if (ovl_pte == 0) {
+        g_xe.ovl_diag = "ggtt";
+        return;
+    }
+
+    /* Shrink Plane 1 DDB first, arm SURF, wait 1 VBlank barrier */
+    xe_w32(XE_REG_PLANE_BUF_CFG_1(g_xe.pipe), new_p1);
+    u32 surf_cur = xe_r32(XE_REG_PLANE_SURF_1(g_xe.pipe));
+    xe_w32(XE_REG_PLANE_SURF_1(g_xe.pipe), surf_cur);
+    (void)xe_wait_vblank_locked(25);
+
+    /* Configure Plane 2 DDB & minimal level-0 watermark, keep disabled initially */
+    xe_w32(XE_REG_PLANE_BUF_CFG_2(g_xe.pipe), new_p2);
+    xe_w32(XE_REG_PLANE_WM_2(g_xe.pipe, 0), (1U << 31) | (2U << 14) | 32U);
+    for (u32 lvl = 1; lvl <= 7U; lvl++) {
+        xe_w32(XE_REG_PLANE_WM_2(g_xe.pipe, lvl), 0U);
+    }
+    xe_w32(XE_REG_PLANE_WM_TRANS_2(g_xe.pipe), 0U);
+    xe_w32(XE_REG_PLANE_CTL_2(g_xe.pipe), 0U);
+    xe_w32(XE_REG_PLANE_SURF_2(g_xe.pipe), 0U);
+
+    g_xe.ovl_ggtt_pte = ovl_pte;
+    g_xe.ovl_ggtt = (u32)(ovl_pte * PAGE_SIZE);
+    g_xe.info.flags |= OLIVE_GPU_FLAG_HW_PLANE2;
+    g_xe.ovl_diag = "ok";
+}
+
+static void xe_init_hw_color(void) {
+    if (!g_xe.mmio || g_xe.info.active_pipe >= 4U) return;
+    u32 mode = xe_r32(XE_REG_PIPE_CSC_MODE(g_xe.pipe));
+    if (mode == 0xFFFFFFFFU) return;
+    g_xe.orig_csc_mode = mode;
+    g_xe.night_light_pct = 0U;
+    g_xe.contrast_pct = 100U;
+    g_xe.color_ready = true;
+    g_xe.info.flags |= OLIVE_GPU_FLAG_HW_COLOR;
+}
+
+static void xe_init_vblank_irq(const PciDevice *xe_dev) {
+    if (!xe_dev || !xe_dev->has_msi || !(g_xe.info.flags & OLIVE_GPU_FLAG_VBLANK) || !g_xe.mmio) {
+        return;
+    }
+    idt_register_handler(IRQ_VEC_GPU, xe_irq_handler);
+    if (!pci_enable_msi(xe_dev, IRQ_VEC_GPU, smp_bsp_apic_id())) {
+        return;
+    }
+    u32 pipe = g_xe.pipe;
+    xe_w32(XE_REG_DE_PIPE_IIR(pipe), 0xFFFFFFFFU);
+    xe_w32(XE_REG_DE_PIPE_IMR(pipe), ~XE_GEN8_PIPE_VBLANK);
+    xe_w32(XE_REG_DE_PIPE_IER(pipe), XE_GEN8_PIPE_VBLANK);
+    xe_w32(XE_REG_DISPLAY_INT_CTL, XE_GEN11_DISPLAY_IRQ_ENABLE);
+    xe_w32(XE_REG_GFX_MSTR_IRQ, XE_GEN11_MASTER_IRQ);
+    (void)xe_r32(XE_REG_GFX_MSTR_IRQ);
+    g_xe.msi_armed = true;
+}
+
 /* --------------------------------------------------------------------------
  * Public API
  * -------------------------------------------------------------------------- */
@@ -888,10 +1148,17 @@ void intel_xe_init(const OliveFramebuffer *fb) {
             xe_init_hw_flip(fb);
         }
         xe_init_hw_cursor();
+        xe_init_hw_overlay();
+        xe_init_hw_color();
         xe_bcs_init(fb, g_xe.surf0_ggtt, g_xe.fb1_pages, g_xe.fb1_page_count);
         if (xe_bcs_ready()) {
             g_xe.info.flags |= OLIVE_GPU_FLAG_HW_BLIT;
         }
+        xe_rcs_init();
+        if (xe_rcs_ready()) {
+            g_xe.info.flags |= OLIVE_GPU_FLAG_HW_RCS;
+        }
+        xe_init_vblank_irq(xe_dev);
     }
 
     xe_probe_backlight();
@@ -968,6 +1235,22 @@ bool intel_xe_selftest(void) {
     /* 8. Gen12 BCS0 Execlist command/LRC encoders */
     if (!xe_bcs_selftest()) return false;
 
+    /* 9. Display Ver 13 Universal Plane 2 DDB carve */
+    u32 ov1 = 0, ov2 = 0;
+    if (!xe_calc_overlay_ddb((511U << 16) | 0U, 40U, &ov1, &ov2)) return false;
+    if (ov1 != (383U << 16) || ov2 != ((511U << 16) | 384U)) return false;
+    if (xe_calc_overlay_ddb((300U << 16) | 0U, 200U, &ov1, &ov2)) return false;
+
+    /* 10. Display Ver 13 Pipe CSC fixed-point coefficient encoding */
+    if (xe_encode_csc_coeff(0) != 0x0000U) return false;
+    if (xe_encode_csc_coeff(32768) != 0x0800U) return false;   /* 0.5 */
+    if (xe_encode_csc_coeff(56283) != 0x0DC0U) return false;   /* 219/255 */
+    if (xe_encode_csc_coeff(65536) != 0x7800U) return false;   /* 1.0 */
+    if (xe_encode_csc_coeff(-65536) != 0xF800U) return false;  /* -1.0 */
+
+    /* 11. Gen12 RCS0 Execlist & GPGPU_WALKER encoders */
+    if (!xe_rcs_selftest()) return false;
+
     return true;
 }
 
@@ -986,7 +1269,15 @@ void intel_xe_get_info(OliveGpuInfo *out) {
     g_xe.info.blit_count = xe_bcs_blit_count();
     g_xe.info.blit_fill_mbs = xe_bcs_last_fill_mbs();
     g_xe.info.blit_copy_mbs = xe_bcs_last_copy_mbs();
+    g_xe.info.batch_count = xe_bcs_batch_count();
+    g_xe.info.vmo_zero_pages = xe_bcs_vmo_zero_pages();
+    g_xe.info.active_user_surfs = xe_bcs_active_user_surfs();
+    g_xe.info.plane2_active = g_xe.ovl_active ? 1U : 0U;
+    g_xe.info.night_light_pct = g_xe.night_light_pct;
+    g_xe.info.rcs_submit_count = xe_rcs_submit_count();
+    g_xe.info.rcs_ops_sec = xe_rcs_last_ops_sec();
     if (xe_bcs_ready()) g_xe.info.flags |= OLIVE_GPU_FLAG_HW_BLIT;
+    if (xe_rcs_ready()) g_xe.info.flags |= OLIVE_GPU_FLAG_HW_RCS;
     *out = g_xe.info;
     spin_unlock_irqrestore(&g_xe.lock, flags);
 }
@@ -1073,6 +1364,12 @@ usize intel_xe_status_text(char *buf, usize cap) {
     sb_append(buf, &p, cap, (gi.flags & OLIVE_GPU_FLAG_HW_CURSOR) ? "HW64" : "SW");
     sb_append(buf, &p, cap, "  Blit=");
     sb_append(buf, &p, cap, (gi.flags & OLIVE_GPU_FLAG_HW_BLIT) ? "HW" : "SW");
+    sb_append(buf, &p, cap, "  P2=");
+    sb_append(buf, &p, cap, (gi.flags & OLIVE_GPU_FLAG_HW_PLANE2) ? (gi.plane2_active ? "ON" : "rdy") : "off");
+    sb_append(buf, &p, cap, "  IRQ=");
+    sb_append(buf, &p, cap, (gi.flags & OLIVE_GPU_FLAG_VBLANK_IRQ) ? "MSI" : "poll");
+    sb_append(buf, &p, cap, "  RCS=");
+    sb_append(buf, &p, cap, (gi.flags & OLIVE_GPU_FLAG_HW_RCS) ? "HW" : "off");
     sb_append(buf, &p, cap, "\n  Panel:    BLC=");
     if (gi.flags & OLIVE_GPU_FLAG_BACKLIGHT) {
         sb_u64(buf, &p, cap, gi.brightness_pct);
@@ -1113,6 +1410,7 @@ usize intel_xe_status_text(char *buf, usize cap) {
         sb_hex_compact(buf, &p, cap, g_xe.diag_surflive);
         sb_append(buf, &p, cap, "\n");
         xe_bcs_diag_text(buf, &p, cap);
+        xe_rcs_diag_text(buf, &p, cap);
     }
     return p;
 }
@@ -1121,6 +1419,30 @@ i64 intel_xe_wait_vblank(void) {
     if (!(g_xe.info.flags & OLIVE_GPU_FLAG_VBLANK)) {
         sched_sleep_ms(16);
         return OLIVE_OK;
+    }
+    if ((g_xe.info.flags & OLIVE_GPU_FLAG_VBLANK_IRQ) && sched_is_running()) {
+        Thread *cur = sched_current();
+        if (cur) {
+            u64 flags = spin_lock_irqsave(&g_xe.lock);
+            u64 before = g_xe.info.irq_vblank_count;
+            cur->wait_next = g_xe.vblank_waiters;
+            g_xe.vblank_waiters = cur;
+            sched_sleep_release(&g_xe.lock, 25);
+            /* Re-acquire lock (IF is already 0) and unlink cur if timer fired before IRQ */
+            spin_lock(&g_xe.lock);
+            Thread **pp = &g_xe.vblank_waiters;
+            while (*pp) {
+                if (*pp == cur) {
+                    *pp = cur->wait_next;
+                    cur->wait_next = NULL;
+                    break;
+                }
+                pp = &(*pp)->wait_next;
+            }
+            u64 after = g_xe.info.irq_vblank_count;
+            spin_unlock_irqrestore(&g_xe.lock, flags);
+            if (after != before) return OLIVE_OK;
+        }
     }
     u32 start_frm = xe_r32(XE_REG_PIPE_FRMCOUNT(g_xe.pipe));
     u64 t0 = timer_now_ns();
@@ -1273,4 +1595,208 @@ i64 intel_xe_set_brightness(u32 pct) {
     g_xe.info.brightness_pct = pct;
     spin_unlock_irqrestore(&g_xe.lock, flags);
     return OLIVE_OK;
+}
+
+bool intel_xe_has_plane2(void) {
+    return (g_xe.info.flags & OLIVE_GPU_FLAG_HW_PLANE2) != 0U;
+}
+
+static void xe_plane2_disable_locked(void) {
+    if (!g_xe.mmio || g_xe.info.active_pipe >= 4U) return;
+    if (g_xe.ovl_scaler_owned) {
+        xe_w32(XE_REG_PS_CTRL_1(g_xe.pipe), 0U);
+        g_xe.ovl_scaler_owned = false;
+    }
+    xe_w32(XE_REG_PLANE_CTL_2(g_xe.pipe), 0U);
+    xe_w32(XE_REG_PLANE_SURF_2(g_xe.pipe), 0U);
+    g_xe.ovl_active = false;
+    g_xe.ovl_surf_id = 0U;
+    g_xe.ovl_owner_pid = 0U;
+}
+
+void intel_xe_plane2_detach_surf(u32 surf_id) {
+    if (!surf_id) return;
+    u64 flags = spin_lock_irqsave(&g_xe.lock);
+    if (g_xe.ovl_active && g_xe.ovl_surf_id == surf_id) {
+        xe_plane2_disable_locked();
+        spin_unlock_irqrestore(&g_xe.lock, flags);
+        (void)intel_xe_wait_vblank();
+        return;
+    }
+    spin_unlock_irqrestore(&g_xe.lock, flags);
+}
+
+i64 intel_xe_plane_set(u32 owner_pid, const OliveGpuPlaneReq *req) {
+    if (!req) return OLIVE_ERR_INVAL;
+    if (!(g_xe.info.flags & OLIVE_GPU_FLAG_HW_PLANE2) || !g_xe.ggtt) return OLIVE_ERR_NOTFOUND;
+
+    if (!req->enable) {
+        u64 flags = spin_lock_irqsave(&g_xe.lock);
+        if (!g_xe.ovl_active || owner_pid == 0U || g_xe.ovl_owner_pid == owner_pid) {
+            xe_plane2_disable_locked();
+        }
+        spin_unlock_irqrestore(&g_xe.lock, flags);
+        return OLIVE_OK;
+    }
+
+    VmoObj *vmo = NULL;
+    u32 first_page = 0, page_count = 0, sw = 0, sh = 0, pitch = 0;
+    if (!xe_bcs_lookup_user_surf_pages(req->surf_id, owner_pid, &vmo, &first_page,
+                                       &page_count, &sw, &sh, &pitch)) {
+        return OLIVE_ERR_INVAL;
+    }
+    if (page_count == 0U || page_count > XE_OVL_GGTT_PAGES || (pitch & 63U) != 0U ||
+        req->src_w < 8U || req->src_h < 8U || req->dst_w < 8U || req->dst_h < 8U ||
+        req->src_x >= sw || req->src_y >= sh ||
+        req->src_w > sw - req->src_x || req->src_h > sh - req->src_y) {
+        cap_obj_unref(&vmo->header);
+        return OLIVE_ERR_INVAL;
+    }
+
+    /* Flush touched source rows so Display Engine scans fresh DRAM */
+    u64 off0 = (u64)req->src_y * (u64)pitch;
+    u64 off1 = (u64)(req->src_y + req->src_h) * (u64)pitch;
+    u32 p0 = (u32)(off0 / PAGE_SIZE);
+    u32 p1 = (u32)((off1 - 1ULL) / PAGE_SIZE);
+    if (p1 >= page_count) p1 = page_count - 1U;
+    for (u32 p = p0; p <= p1; p++) {
+        u64 pa = vmo->frames[first_page + p];
+        if (pa) xe_clflush_range(phys_to_virt(pa), PAGE_SIZE);
+    }
+
+    u64 flags = spin_lock_irqsave(&g_xe.lock);
+    i32 dx = req->dst_x, dy = req->dst_y;
+    u32 dw = req->dst_w, dh = req->dst_h;
+    if (g_xe.pipesrc_w > 0U && g_xe.info.width > 0U &&
+        (g_xe.pipesrc_w != g_xe.info.width || g_xe.pipesrc_h != g_xe.info.height)) {
+        dx = (i32)(((i64)dx * (i64)g_xe.pipesrc_w) / (i64)g_xe.info.width);
+        dy = (i32)(((i64)dy * (i64)g_xe.pipesrc_h) / (i64)g_xe.info.height);
+        dw = (u32)(((u64)dw * (u64)g_xe.pipesrc_w) / (u64)g_xe.info.width);
+        dh = (u32)(((u64)dh * (u64)g_xe.pipesrc_h) / (u64)g_xe.info.height);
+    }
+    if (dx < 0 || dy < 0 || (u32)dx >= g_xe.pipesrc_w || (u32)dy >= g_xe.pipesrc_h ||
+        dw < 8U || dh < 8U || (u32)dx + dw > g_xe.pipesrc_w || (u32)dy + dh > g_xe.pipesrc_h) {
+        spin_unlock_irqrestore(&g_xe.lock, flags);
+        cap_obj_unref(&vmo->header);
+        return OLIVE_ERR_INVAL;
+    }
+
+    if (!g_xe.ovl_active || g_xe.ovl_surf_id != req->surf_id) {
+        for (u32 i = 0; i < page_count; i++) {
+            g_xe.ggtt[g_xe.ovl_ggtt_pte + i] = xe_encode_ggtt_pte(vmo->frames[first_page + i]);
+        }
+        (void)g_xe.ggtt[g_xe.ovl_ggtt_pte + page_count - 1U];
+        xe_ggtt_flush();
+    }
+
+    u32 pipe = g_xe.pipe;
+    u32 ctl = XE_PLANE_CTL_ENABLE | XE_PLANE_CTL_FORMAT_XRGB_8888;
+    if (g_xe.p1_is_rgbx) ctl |= XE_PLANE_CTL_ORDER_RGBX;
+    ctl |= (req->flags & OLIVE_GPU_PLANE_OPAQUE) ? XE_PLANE_CTL_ALPHA_DISABLE
+                                                 : XE_PLANE_CTL_ALPHA_SW_PREMULTIPLY;
+
+    u32 cctl = g_xe.p1_color_ctl_saved;
+    if (g_xe.color_ready && (g_xe.night_light_pct > 0U || g_xe.contrast_pct != 100U)) {
+        cctl |= XE_PLANE_COLOR_PIPE_CSC_ENABLE;
+    }
+    xe_w32(XE_REG_PLANE_COLOR_CTL_2(pipe), cctl);
+    xe_w32(XE_REG_PLANE_STRIDE_2(pipe), pitch / 64U);
+    xe_w32(XE_REG_PLANE_OFFSET_2(pipe), ((req->src_y & 0x1FFFU) << 16) | (req->src_x & 0x1FFFU));
+    xe_w32(XE_REG_PLANE_SIZE_2(pipe), (((req->src_h - 1U) & 0x1FFFU) << 16) | ((req->src_w - 1U) & 0x1FFFU));
+
+    bool want_scale = (dw != req->src_w || dh != req->src_h) &&
+                      (dw >= req->src_w && dh >= req->src_h) &&
+                      (dw <= req->src_w * 4U && dh <= req->src_h * 4U);
+    if (want_scale) {
+        u32 ps_cur = xe_r32(XE_REG_PS_CTRL_1(pipe));
+        if (g_xe.ovl_scaler_owned || !(ps_cur & XE_PS_SCALER_EN)) {
+            /* PS_WIN_POS: [28:16]=X, [11:0]=Y; PS_WIN_SZ: [28:16]=W, [11:0]=H */
+            xe_w32(XE_REG_PLANE_POS_2(pipe), 0U);
+            xe_w32(XE_REG_PS_WIN_POS_1(pipe), (((u32)dx & 0x1FFFU) << 16) | ((u32)dy & 0xFFFU));
+            xe_w32(XE_REG_PS_WIN_SZ_1(pipe), ((dw & 0x1FFFU) << 16) | (dh & 0xFFFU));
+            xe_w32(XE_REG_PS_CTRL_1(pipe), XE_PS_SCALER_EN | XE_PS_PLANE_SEL(1));
+            g_xe.ovl_scaler_owned = true;
+        } else {
+            want_scale = false;
+        }
+    }
+    if (!want_scale) {
+        if (g_xe.ovl_scaler_owned) {
+            xe_w32(XE_REG_PS_CTRL_1(pipe), 0U);
+            g_xe.ovl_scaler_owned = false;
+        }
+        /* PLANE_POS: [28:16]=Y, [12:0]=X */
+        xe_w32(XE_REG_PLANE_POS_2(pipe), (((u32)dy & 0x1FFFU) << 16) | ((u32)dx & 0x1FFFU));
+    }
+
+    xe_w32(XE_REG_PLANE_CTL_2(pipe), ctl);
+    xe_w32(XE_REG_PLANE_SURF_2(pipe), g_xe.ovl_ggtt);
+    g_xe.ovl_active = true;
+    g_xe.ovl_surf_id = req->surf_id;
+    g_xe.ovl_owner_pid = owner_pid;
+    spin_unlock_irqrestore(&g_xe.lock, flags);
+    cap_obj_unref(&vmo->header);
+    return OLIVE_OK;
+}
+
+i64 intel_xe_set_color(const OliveGpuColorCfg *cfg) {
+    if (!cfg) return OLIVE_ERR_INVAL;
+    if (!g_xe.color_ready || !g_xe.mmio) return OLIVE_ERR_NOTFOUND;
+    u32 nl = cfg->night_light_pct > 100U ? 100U : cfg->night_light_pct;
+    u32 ct = cfg->contrast_pct;
+    if (ct == 0U) ct = 100U;
+    if (ct < 50U) ct = 50U;
+    if (ct > 150U) ct = 150U;
+
+    u64 flags = spin_lock_irqsave(&g_xe.lock);
+    u32 pipe = g_xe.pipe;
+    if (nl == 0U && ct == 100U) {
+        xe_w32(XE_REG_PIPE_CSC_MODE(pipe), g_xe.orig_csc_mode & ~XE_ICL_CSC_ENABLE);
+        xe_w32(XE_REG_PLANE_COLOR_CTL_1(pipe), g_xe.p1_color_ctl_saved);
+        if (g_xe.ovl_active) {
+            xe_w32(XE_REG_PLANE_COLOR_CTL_2(pipe), g_xe.p1_color_ctl_saved);
+        }
+    } else {
+        /* Warm diagonal matrix in Q16: R=1.0, G=1.0-0.14*nl, B=1.0-0.42*nl, scaled by ct */
+        i32 rq = (i32)((65536LL * (i64)ct) / 100LL);
+        i32 g_base = 65536 - (i32)((9175LL * (i64)nl) / 100LL);
+        i32 b_base = 65536 - (i32)((27525LL * (i64)nl) / 100LL);
+        i32 gq = (i32)(((i64)g_base * (i64)ct) / 100LL);
+        i32 bq = (i32)(((i64)b_base * (i64)ct) / 100LL);
+        u16 cr = xe_encode_csc_coeff(rq);
+        u16 cg = xe_encode_csc_coeff(gq);
+        u16 cb = xe_encode_csc_coeff(bq);
+
+        xe_w32(XE_REG_PIPE_CSC_COEFF_RY_GY(pipe), ((u32)cr << 16));
+        xe_w32(XE_REG_PIPE_CSC_COEFF_BY(pipe), 0U);
+        xe_w32(XE_REG_PIPE_CSC_COEFF_RU_GU(pipe), (u32)cg);
+        xe_w32(XE_REG_PIPE_CSC_COEFF_BU(pipe), 0U);
+        xe_w32(XE_REG_PIPE_CSC_COEFF_RV_GV(pipe), 0U);
+        xe_w32(XE_REG_PIPE_CSC_COEFF_BV(pipe), ((u32)cb << 16));
+        xe_w32(XE_REG_PIPE_CSC_PREOFF_HI(pipe), 0U);
+        xe_w32(XE_REG_PIPE_CSC_PREOFF_ME(pipe), 0U);
+        xe_w32(XE_REG_PIPE_CSC_PREOFF_LO(pipe), 0U);
+        xe_w32(XE_REG_PIPE_CSC_POSTOFF_HI(pipe), 0U);
+        xe_w32(XE_REG_PIPE_CSC_POSTOFF_ME(pipe), 0U);
+        xe_w32(XE_REG_PIPE_CSC_POSTOFF_LO(pipe), 0U);
+        xe_w32(XE_REG_PIPE_CSC_MODE(pipe), g_xe.orig_csc_mode | XE_ICL_CSC_ENABLE);
+        xe_w32(XE_REG_PLANE_COLOR_CTL_1(pipe), g_xe.p1_color_ctl_saved | XE_PLANE_COLOR_PIPE_CSC_ENABLE);
+        if (g_xe.ovl_active) {
+            xe_w32(XE_REG_PLANE_COLOR_CTL_2(pipe), g_xe.p1_color_ctl_saved | XE_PLANE_COLOR_PIPE_CSC_ENABLE);
+        }
+    }
+    g_xe.night_light_pct = nl;
+    g_xe.contrast_pct = ct;
+    spin_unlock_irqrestore(&g_xe.lock, flags);
+    return OLIVE_OK;
+}
+
+void intel_xe_on_process_exit(u32 pid) {
+    if (pid == 0U) return;
+    xe_bcs_on_process_exit(pid);
+    u64 flags = spin_lock_irqsave(&g_xe.lock);
+    if (g_xe.ovl_active && g_xe.ovl_owner_pid == pid) {
+        xe_plane2_disable_locked();
+    }
+    spin_unlock_irqrestore(&g_xe.lock, flags);
 }

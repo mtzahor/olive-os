@@ -114,6 +114,7 @@ KERNEL_C_SRCS := \
 	kernel/pci/pci.c \
 	kernel/gpu/intel_xe.c \
 	kernel/gpu/intel_xe_bcs.c \
+	kernel/gpu/intel_xe_rcs.c \
 	kernel/audio/intel_hda.c \
 	kernel/storage/blk.c \
 	kernel/storage/fat32.c \

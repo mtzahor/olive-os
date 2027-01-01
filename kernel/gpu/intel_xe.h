@@ -18,3 +18,8 @@ i64   intel_xe_cursor_move(i32 x, i32 y);
 i64   intel_xe_cursor_enable(bool enable);
 
 i64   intel_xe_set_brightness(u32 pct);
+i64   intel_xe_plane_set(u32 owner_pid, const OliveGpuPlaneReq *req);
+void  intel_xe_plane2_detach_surf(u32 surf_id);
+bool  intel_xe_has_plane2(void);
+i64   intel_xe_set_color(const OliveGpuColorCfg *cfg);
+void  intel_xe_on_process_exit(u32 pid);

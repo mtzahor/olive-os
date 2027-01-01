@@ -192,6 +192,17 @@ void sched_block_release(Spinlock *lk) {
     /* Returns with lk unlocked and IF=0. */
 }
 
+void sched_sleep_release(Spinlock *lk, u64 timeout_ms) {
+    /* Caller holds lk with IF=0 and has already queued current thread on waitq. */
+    spin_lock(&g_sched_lock);
+    CpuLocal *cpu = smp_current();
+    cpu->current->wake_time_ns = timer_now_ns() + timeout_ms * 1000000ULL;
+    cpu->current->state = THREAD_SLEEPING;
+    spin_unlock(lk);
+    reschedule_locked(false);
+    /* Returns with lk unlocked and IF=0. */
+}
+
 void sched_sleep_ms(u64 ms) {
     u64 flags = spin_lock_irqsave(&g_sched_lock);
     CpuLocal *cpu = smp_current();

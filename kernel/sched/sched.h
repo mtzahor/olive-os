@@ -12,6 +12,7 @@ Thread *sched_current(void);
 void    sched_wake(Thread *t);
 void    sched_block(void);
 void    sched_block_release(Spinlock *lk);
+void    sched_sleep_release(Spinlock *lk, u64 timeout_ms);
 void    sched_sleep_ms(u64 ms);
 void    sched_yield(void);
 bool    sched_is_running(void);

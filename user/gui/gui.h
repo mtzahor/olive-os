@@ -95,6 +95,10 @@ void gfx_blit_premul_surface(i32 dx, i32 dy, i32 w, i32 h, const u32 *src, i32 s
 void gfx_present(Rect dirty);
 void gfx_present_vsync(Rect dirty);
 void gfx_hw_clear_back_fb(u32 argb);
+void gfx_register_gpu_surfaces(u32 bb_vmo, u32 wp_vmo, u32 w, u32 h);
+void gfx_set_live_blur(bool enabled);
+bool gfx_live_blur_enabled(void);
+void gfx_set_night_light_sw(u32 pct);
 void gfx_enable_hw_flip(volatile u32 *fb1_hw);
 bool gfx_hw_flip_active(void);
 void gfx_present_frame(Rect dirty);
@@ -111,6 +115,7 @@ void gfx_draw_shadow(i32 x, i32 y, i32 w, i32 h, i32 r, i32 spread, u8 max_alpha
 void gfx_draw_shadow_ex(i32 x, i32 y, i32 w, i32 h, i32 r, i32 spread, u8 max_alpha, i32 off_y);
 void gfx_draw_glass_panel(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb, u32 border_argb, u32 top_spec_argb);
 void gfx_frost_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb);
+void gfx_frost_rrect_live(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb);
 void gfx_draw_frost_panel(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb);
 void gfx_draw_arc(i32 cx, i32 cy, i32 rad, i32 thick, float a0, float a1, u32 argb);
 void gfx_fill_polygon_aa(const float *px, const float *py, int n, i32 ox, i32 oy, u32 argb);
@@ -192,6 +197,10 @@ i64  wm_set_wall_time(u64 unix_sec);
 NORETURN void wm_shutdown_mode(bool reboot, u64 reboot_mode);
 NORETURN void wm_shutdown(bool reboot);
 void wm_set_brightness(u32 pct);
+void wm_set_night_light(u32 pct);
+u32  wm_get_night_light(void);
+void wm_set_gpu_opt(u32 opt_bits);
+bool wm_hw_plane2_enabled(void);
 void wm_set_hw_cursor_visible(bool visible);
 void wm_toggle_launcher(void);
 void wm_set_subtitle(AppId id, const char *sub);
@@ -212,6 +221,7 @@ u32  host_shutdown_all(void);
 void host_kill(AppId id, i64 code);
 bool host_is_running(AppId id);
 u32  host_get_pid(AppId id);
+u32  host_get_gpu_surf(AppId id);
 const u32 *host_get_pixels(AppId id, u32 *out_w, u32 *out_h, u32 *out_stride);
 void host_send_key(AppId id, u32 key, u32 mods);
 void host_send_mouse(AppId id, i32 lx, i32 ly, i32 dx, i32 dy, u32 buttons,

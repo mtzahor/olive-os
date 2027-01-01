@@ -1,4 +1,5 @@
 #include "thread.h"
+#include "gpu/intel_xe.h"
 #include "sched.h"
 #include "cap/ipc.h"
 #include "mm/heap.h"
@@ -106,6 +107,7 @@ NORETURN void thread_exit_current(i64 code) {
     if (cur) {
         endpoint_on_thread_exit(cur);
         if (process_decrement_live_thread(cur) && cur->proc && cur->proc->killed) {
+            intel_xe_on_process_exit(cur->proc->pid);
             cap_table_destroy(&cur->proc->caps);
         }
     }

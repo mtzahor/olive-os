@@ -353,6 +353,7 @@ typedef struct {
     u32  thr_cap;
     u32  wm_chan;
     u32  surf_vmo;
+    u32  gpu_surf_id;
     u64  surf_va;
     usize surf_bytes;
     u32  surf_stride;
@@ -1063,6 +1064,9 @@ static void host_sync_shm_telemetry(HostedApp *a, AppId id) {
     a->shm->theme_id = (u32)g_theme_id;
     a->shm->cur_wp = (u32)wm_get_wallpaper();
     a->shm->focused = (wm_focused_app() == id) ? 1U : 0U;
+    a->shm->night_light_pct = wm_get_night_light();
+    a->shm->live_blur_on = gfx_live_blur_enabled() ? 1U : 0U;
+    a->shm->hw_plane2_on = wm_hw_plane2_enabled() ? 1U : 0U;
     wm_sync_app_summaries(a->shm->apps);
 }
 
@@ -1075,6 +1079,10 @@ void host_broadcast_summaries(void) {
 }
 
 static void host_cleanup_slot(HostedApp *a) {
+    if (a->gpu_surf_id >= OLIVE_GPU_SURF_USER_BASE) {
+        (void)sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_SURF_UNREG, a->gpu_surf_id, 0);
+        a->gpu_surf_id = 0;
+    }
     if (a->wm_chan) { sys_cap_close(a->wm_chan); a->wm_chan = 0; }
     if (a->thr_cap) { sys_cap_close(a->thr_cap); a->thr_cap = 0; }
     if (a->proc_cap) { sys_cap_close(a->proc_cap); a->proc_cap = 0; }
@@ -1202,6 +1210,21 @@ bool host_spawn(AppId id, i32 cw, i32 ch, const char *open_arg) {
     a->thr_cap = thr_cap;
     a->wm_chan = wm_ch;
     a->surf_vmo = (u32)svmo;
+    a->gpu_surf_id = 0;
+    if ((g_gpu_info.flags & (OLIVE_GPU_FLAG_HW_BLIT | OLIVE_GPU_FLAG_HW_PLANE2)) != 0U &&
+        ((stride * 4U) & 63U) == 0U) {
+        OliveGpuSurfReg reg;
+        g_memset(&reg, 0, sizeof(reg));
+        reg.vmo_cap = (u32)svmo;
+        reg.byte_offset = OLIVE_SHM_PIXEL_OFF;
+        reg.width = stride;
+        reg.height = max_h;
+        reg.pitch_bytes = stride * 4U;
+        reg.flags = OLIVE_GPU_SURF_FLAG_SCANOUT;
+        if (sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_SURF_REG, (u64)&reg, 0) == OLIVE_OK) {
+            a->gpu_surf_id = reg.out_surf_id;
+        }
+    }
     a->surf_va = sva;
     a->surf_bytes = surf_bytes;
     a->surf_stride = stride;
@@ -1343,6 +1366,10 @@ bool host_is_running(AppId id) {
 
 u32 host_get_pid(AppId id) {
     return (id < APP_COUNT && g_apps[id].running) ? g_apps[id].pid : 0;
+}
+
+u32 host_get_gpu_surf(AppId id) {
+    return (id < APP_COUNT && g_apps[id].running) ? g_apps[id].gpu_surf_id : 0U;
 }
 
 const u32 *host_get_pixels(AppId id, u32 *out_w, u32 *out_h, u32 *out_stride) {
@@ -2851,6 +2878,12 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
         if (meta->needs_sysinfo) {
             wm_set_brightness((u32)act->val);
         }
+        break;
+    case ACT_SET_NIGHT_LIGHT:
+        wm_set_night_light((u32)(act->val < 0 ? 0 : act->val));
+        break;
+    case ACT_SET_GPU_OPT:
+        wm_set_gpu_opt((u32)act->val);
         break;
     case ACT_SET_TIMEZONE:
         if (id == APP_CLOCK || meta->needs_sysinfo) {

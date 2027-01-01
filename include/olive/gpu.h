@@ -8,8 +8,12 @@
 #define OLIVE_GPU_FLAG_HW_FLIP   (1U << 2)
 #define OLIVE_GPU_FLAG_HW_CURSOR (1U << 3)
 #define OLIVE_GPU_FLAG_BACKLIGHT (1U << 4)
-#define OLIVE_GPU_FLAG_FORCEWAKE (1U << 5)
-#define OLIVE_GPU_FLAG_HW_BLIT   (1U << 6)
+#define OLIVE_GPU_FLAG_FORCEWAKE  (1U << 5)
+#define OLIVE_GPU_FLAG_HW_BLIT    (1U << 6)
+#define OLIVE_GPU_FLAG_VBLANK_IRQ (1U << 7)
+#define OLIVE_GPU_FLAG_HW_PLANE2  (1U << 8)
+#define OLIVE_GPU_FLAG_HW_COLOR   (1U << 9)
+#define OLIVE_GPU_FLAG_HW_RCS     (1U << 10)
 
 /* SYS_GPU_CTL operation codes */
 #define OLIVE_GPU_OP_WAIT_VBLANK    1U
@@ -22,11 +26,31 @@
 #define OLIVE_GPU_OP_BLIT_FILL      8U /* arg1 = const OliveGpuBlitReq *req */
 #define OLIVE_GPU_OP_BLIT_COPY      9U /* arg1 = const OliveGpuBlitReq *req */
 #define OLIVE_GPU_OP_BLIT_BENCH    10U /* arg1 = OliveGpuBenchResult *out */
+#define OLIVE_GPU_OP_SURF_REG      11U /* arg1 = OliveGpuSurfReg *req (in/out out_surf_id) */
+#define OLIVE_GPU_OP_SURF_UNREG    12U /* arg1 = surf_id */
+#define OLIVE_GPU_OP_BLIT_BATCH    13U /* arg1 = const OliveGpuBlitBatch *batch */
+#define OLIVE_GPU_OP_PLANE_SET     14U /* arg1 = const OliveGpuPlaneReq *req */
+#define OLIVE_GPU_OP_SET_COLOR     15U /* arg1 = const OliveGpuColorCfg *cfg */
+#define OLIVE_GPU_OP_RCS_BENCH     16U /* arg1 = OliveGpuRcsBench *out */
 
 /* Blit surface identifiers */
 #define OLIVE_GPU_SURF_FB0          0U
 #define OLIVE_GPU_SURF_FB1          1U
 #define OLIVE_GPU_SURF_BENCH        2U
+#define OLIVE_GPU_SURF_USER_BASE   16U
+#define OLIVE_GPU_SURF_USER_MAX    32U
+
+#define OLIVE_GPU_SURF_FLAG_SCANOUT (1U << 0)
+
+/* Batched blit opcodes & flags */
+#define OLIVE_GPU_BLIT_OP_FILL      1U
+#define OLIVE_GPU_BLIT_OP_COPY      2U
+#define OLIVE_GPU_BATCH_MAX        32U
+#define OLIVE_GPU_BATCH_FLUSH_SRC   (1U << 0)
+#define OLIVE_GPU_BATCH_INVAL_DST   (1U << 1)
+
+/* Universal Plane 2 flags */
+#define OLIVE_GPU_PLANE_OPAQUE      (1U << 0)
 
 #define OLIVE_GPU_CURSOR_SZ 64U
 
@@ -60,6 +84,14 @@ typedef struct {
     u64  blit_count;
     u32  blit_fill_mbs;
     u32  blit_copy_mbs;
+    u64  batch_count;
+    u64  vmo_zero_pages;
+    u64  irq_vblank_count;
+    u64  rcs_submit_count;
+    u32  active_user_surfs;
+    u32  plane2_active;
+    u32  night_light_pct;
+    u32  rcs_ops_sec;
 } OliveGpuInfo;
 
 typedef struct {
@@ -71,6 +103,60 @@ typedef struct {
     u32 color_argb; /* for fill */
     u32 reserved;
 } OliveGpuBlitReq;
+
+typedef struct {
+    u32 vmo_cap;
+    u32 byte_offset;
+    u32 width;
+    u32 height;
+    u32 pitch_bytes;
+    u32 flags;
+    u32 out_surf_id;
+    u32 reserved;
+} OliveGpuSurfReg;
+
+typedef struct {
+    u32 op;         /* OLIVE_GPU_BLIT_OP_* */
+    u32 dst_surf;
+    u32 src_surf;
+    u32 dst_x, dst_y;
+    u32 src_x, src_y;
+    u32 width, height;
+    u32 color_argb;
+} OliveGpuBlitOp;
+
+typedef struct {
+    u32 count;
+    u32 flags;      /* OLIVE_GPU_BATCH_* */
+    OliveGpuBlitOp ops[OLIVE_GPU_BATCH_MAX];
+} OliveGpuBlitBatch;
+
+typedef struct {
+    u32 enable;
+    u32 surf_id;
+    u32 flags;      /* OLIVE_GPU_PLANE_* */
+    u32 reserved;
+    i32 dst_x, dst_y;
+    u32 dst_w, dst_h;
+    u32 src_x, src_y;
+    u32 src_w, src_h;
+} OliveGpuPlaneReq;
+
+typedef struct {
+    u32 night_light_pct; /* 0..100 */
+    u32 contrast_pct;    /* 50..150, default 100 */
+    u32 flags;
+    u32 reserved;
+} OliveGpuColorCfg;
+
+typedef struct {
+    u32 hw_engine;   /* 1 = Intel Xe Gen12 RCS0 hardware, 0 = SW fallback */
+    u32 iterations;
+    u32 total_us;
+    u32 ops_per_sec;
+    u32 verified;
+    u32 reserved;
+} OliveGpuRcsBench;
 
 typedef struct {
     u32 hw_engine;      /* 1 = Intel Xe Gen12 BCS0 hardware, 0 = CPU software fallback */

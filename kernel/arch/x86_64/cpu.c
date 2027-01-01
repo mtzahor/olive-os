@@ -31,6 +31,7 @@ void cpu_init(void) {
         g_cpu.has_avx2 = (b & (1U << 5)) != 0;
         g_cpu.has_smep = (b & (1U << 7)) != 0;
         g_cpu.has_smap = (b & (1U << 20)) != 0;
+        g_cpu.has_clflushopt = (b & (1U << 23)) != 0;
         g_cpu.has_umip = (c & (1U << 2)) != 0;
     }
 

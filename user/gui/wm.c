@@ -54,6 +54,9 @@ static i32    g_drawn_cur_x = -100;
 static i32    g_drawn_cur_y = -100;
 static bool   g_cur_saved = false;
 static bool   g_hw_cursor_active = false;
+static bool   g_hw_plane2_enabled = true;
+static bool   g_plane2_active = false;
+static u32    g_night_light_pct = 0;
 static u32    g_cur_under[CUR_SAVE_SZ * CUR_SAVE_SZ];
 static u32    g_cur_btns = 0;
 static u64    g_evt_moves = 0;
@@ -448,6 +451,47 @@ void wm_set_brightness(u32 pct) {
         }
     }
     g_dirty_all = true;
+}
+
+void wm_set_night_light(u32 pct) {
+    if (pct > 100U) pct = 100U;
+    g_night_light_pct = pct;
+    if (g_gpu_info.flags & OLIVE_GPU_FLAG_HW_COLOR) {
+        OliveGpuColorCfg cfg = { .night_light_pct = pct, .contrast_pct = 100U, .flags = 0U, .reserved = 0U };
+        if (sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_SET_COLOR, (u64)&cfg, 0) == OLIVE_OK) {
+            gfx_set_night_light_sw(0U);
+        } else {
+            gfx_set_night_light_sw(pct);
+        }
+    } else {
+        gfx_set_night_light_sw(pct);
+    }
+    char msg[36]; usize p = 0;
+    g_append(msg, &p, sizeof(msg), pct == 0U ? "Night Light: Off" : "Night Light: ");
+    if (pct > 0U) {
+        p += g_fmt_u64(msg + p, sizeof(msg) - p, pct);
+        g_append(msg, &p, sizeof(msg), "%");
+    }
+    wm_show_toast(msg);
+    g_dirty_all = true;
+}
+
+u32 wm_get_night_light(void) { return g_night_light_pct; }
+
+void wm_set_gpu_opt(u32 opt_bits) {
+    gfx_set_live_blur((opt_bits & 1U) != 0U);
+    g_hw_plane2_enabled = (opt_bits & 2U) != 0U;
+    if (!g_hw_plane2_enabled && g_plane2_active) {
+        OliveGpuPlaneReq off;
+        g_memset(&off, 0, sizeof(off));
+        (void)sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_PLANE_SET, (u64)&off, 0);
+        g_plane2_active = false;
+    }
+    g_dirty_all = true;
+}
+
+bool wm_hw_plane2_enabled(void) {
+    return g_hw_plane2_enabled && ((g_gpu_info.flags & OLIVE_GPU_FLAG_HW_PLANE2) != 0U);
 }
 void wm_toggle_launcher(void) {
     g_launcher_open = !g_launcher_open;
@@ -1833,7 +1877,7 @@ static void draw_crash_shield(Window *w, i32 cx, i32 cy, i32 cw, i32 ch) {
     gfx_draw_text_center(&g_font_ui14, cb, "Close", g_th->text_primary);
 }
 
-static void draw_window(Window *w) {
+static void draw_window(Window *w, bool use_live_blur, bool skip_content_blit) {
     bool active = (w->id == g_focused);
     Rect r = w->rect;
 
@@ -1861,8 +1905,13 @@ static void draw_window(Window *w) {
         }
     }
 
-    gfx_frost_rrect(r.x, r.y, r.w, r.h, WIN_RADIUS,
-                    active ? g_th->win_glass : (g_th->win_glass & 0x00FFFFFFU) | (218U << 24));
+    if (use_live_blur) {
+        gfx_frost_rrect_live(r.x, r.y, r.w, r.h, WIN_RADIUS,
+                             active ? g_th->win_glass : (g_th->win_glass & 0x00FFFFFFU) | (218U << 24));
+    } else {
+        gfx_frost_rrect(r.x, r.y, r.w, r.h, WIN_RADIUS,
+                        active ? g_th->win_glass : (g_th->win_glass & 0x00FFFFFFU) | (218U << 24));
+    }
 
     Rect prev_clip = gfx_get_clip();
     gfx_set_clip(rect_intersect((Rect){ r.x, r.y, r.w, TITLEBAR_H }, prev_clip));
@@ -1945,7 +1994,7 @@ static void draw_window(Window *w) {
         gfx_set_clip(content);
         if (w->crashed) {
             draw_crash_shield(w, r.x + 1, r.y + TITLEBAR_H, r.w - 2, r.h - TITLEBAR_H - 1);
-        } else {
+        } else if (!skip_content_blit) {
             u32 sw = 0, sh = 0, sstride = 0;
             const u32 *px = host_get_pixels(w->id, &sw, &sh, &sstride);
             if (px) {
@@ -2560,10 +2609,49 @@ void wm_render(void) {
         for (int j = i + 1; j < n; j++)
             if (g_wins[order[j]].z_order < g_wins[order[i]].z_order) { int tmp = order[i]; order[i] = order[j]; order[j] = tmp; }
 
+    /* Check if the topmost focused window can be promoted to Display Ver 13 HW Plane 2 */
+    bool want_p2 = false;
+    OliveGpuPlaneReq p2_req;
+    g_memset(&p2_req, 0, sizeof(p2_req));
+    AppId p2_app = APP_COUNT;
+    if (n > 0 && g_hw_plane2_enabled && (g_gpu_info.flags & OLIVE_GPU_FLAG_HW_PLANE2) &&
+        !g_launcher_open && !g_power_menu && !g_theme_menu && !g_battery_menu &&
+        !g_clock_menu && !g_ctx_menu && g_toast_until_ns == 0 && g_snap_zone == 0) {
+        Window *top = &g_wins[order[n - 1]];
+        u32 surf_id = host_get_gpu_surf(top->id);
+        u32 sw = 0, sh = 0, sstride = 0;
+        if (top->id == g_focused && !top->crashed && !top->animating_rect &&
+            surf_id >= OLIVE_GPU_SURF_USER_BASE && host_get_pixels(top->id, &sw, &sh, &sstride) != NULL) {
+            i32 cx = top->rect.x + 1;
+            i32 cy = top->rect.y + TITLEBAR_H;
+            i32 bw = (i32)sw < (top->rect.w - 2) ? (i32)sw : (top->rect.w - 2);
+            i32 bh = (i32)sh < (top->rect.h - TITLEBAR_H - 1) ? (i32)sh : (top->rect.h - TITLEBAR_H - 1);
+            i32 safe_bot = (i32)g_fb_h - DOCK_H - DOCK_MARGIN_B - 4;
+            if (cx >= 0 && cy >= MENUBAR_H && bw >= 16 && bh >= 16 &&
+                cx + bw <= (i32)g_fb_w && cy + bh <= safe_bot) {
+                want_p2 = true;
+                p2_app = top->id;
+                p2_req.enable = 1U;
+                p2_req.surf_id = surf_id;
+                p2_req.dst_x = cx; p2_req.dst_y = cy;
+                p2_req.dst_w = (u32)bw; p2_req.dst_h = (u32)bh;
+                p2_req.src_x = 0U; p2_req.src_y = 0U;
+                p2_req.src_w = (u32)bw; p2_req.src_h = (u32)bh;
+            }
+        }
+    }
+    if (!want_p2 && g_plane2_active) {
+        OliveGpuPlaneReq off;
+        g_memset(&off, 0, sizeof(off));
+        (void)sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_PLANE_SET, (u64)&off, 0);
+        g_plane2_active = false;
+    }
+
     for (int i = 0; i < n; i++) {
         Window *w = &g_wins[order[i]];
         Rect wr = { w->rect.x - 36, w->rect.y - 36, w->rect.w + 72, w->rect.h + 72 };
-        if (full_scene || rect_intersect(wr, clip).w > 0) draw_window(w);
+        bool skip_blit = want_p2 && (w->id == p2_app);
+        if (full_scene || rect_intersect(wr, clip).w > 0) draw_window(w, i > 0, skip_blit);
     }
 
     if (full_scene || clip.y <= MENUBAR_H + 2) draw_menubar();
@@ -2610,6 +2698,13 @@ void wm_render(void) {
                 if (had_cur && cur_moved) gfx_present(old_c);
                 if (cur_moved || rect_intersect(new_c, clip).w > 0) gfx_present(new_c);
             }
+        }
+    }
+    if (want_p2) {
+        if (sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_PLANE_SET, (u64)&p2_req, 0) == OLIVE_OK) {
+            g_plane2_active = true;
+        } else {
+            g_plane2_active = false;
         }
     }
 

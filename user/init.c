@@ -212,6 +212,29 @@ int main(void) {
               "RO sysinfo denied poweroff");
         check(syscall4(SYS_REBOOT, (u32)ro_sys, 0, 0, 0) == OLIVE_ERR_ACCESS,
               "RO sysinfo denied reboot");
+        {
+            OliveGpuSurfReg dummy_sr;
+            OliveGpuBlitBatch dummy_bb;
+            OliveGpuPlaneReq dummy_pl;
+            OliveGpuColorCfg dummy_cc;
+            OliveGpuRcsBench rcs_b;
+            for (usize zi = 0; zi < sizeof(dummy_sr); zi++) ((u8 *)&dummy_sr)[zi] = 0;
+            for (usize zi = 0; zi < sizeof(dummy_bb); zi++) ((u8 *)&dummy_bb)[zi] = 0;
+            for (usize zi = 0; zi < sizeof(dummy_pl); zi++) ((u8 *)&dummy_pl)[zi] = 0;
+            for (usize zi = 0; zi < sizeof(dummy_cc); zi++) ((u8 *)&dummy_cc)[zi] = 0;
+            for (usize zi = 0; zi < sizeof(rcs_b); zi++) ((u8 *)&rcs_b)[zi] = 0;
+            check(sys_gpu_ctl((u32)ro_sys, OLIVE_GPU_OP_SURF_REG, (u64)(uintptr_t)&dummy_sr, 0) == OLIVE_ERR_ACCESS,
+                  "RO sysinfo denied gpu SURF_REG");
+            check(sys_gpu_ctl((u32)ro_sys, OLIVE_GPU_OP_BLIT_BATCH, (u64)(uintptr_t)&dummy_bb, 0) == OLIVE_ERR_ACCESS,
+                  "RO sysinfo denied gpu BLIT_BATCH");
+            check(sys_gpu_ctl((u32)ro_sys, OLIVE_GPU_OP_PLANE_SET, (u64)(uintptr_t)&dummy_pl, 0) == OLIVE_ERR_ACCESS,
+                  "RO sysinfo denied gpu PLANE_SET");
+            check(sys_gpu_ctl((u32)ro_sys, OLIVE_GPU_OP_SET_COLOR, (u64)(uintptr_t)&dummy_cc, 0) == OLIVE_ERR_ACCESS,
+                  "RO sysinfo denied gpu SET_COLOR");
+            check(sys_gpu_ctl((u32)ro_sys, OLIVE_GPU_OP_RCS_BENCH, (u64)(uintptr_t)&rcs_b, 0) == OLIVE_OK &&
+                  rcs_b.verified == 1U,
+                  "RO sysinfo allowed gpu RCS_BENCH");
+        }
         check(sys_cap_close((u32)ro_sys) == OLIVE_OK, "close ro_sys");
         i64 no_mmio = sys_cap_dup(INIT_CAP_SYSINFO,
                                   RIGHT_READ | RIGHT_WRITE | RIGHT_MAP | RIGHT_DUPLICATE | RIGHT_GRANT);

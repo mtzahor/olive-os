@@ -93,6 +93,9 @@ typedef struct {
     u32 wm_full_frames;
     u32 wm_cursor_frames;
     u32 wm_partial_frames;
+    u32 night_light_pct;
+    u32 live_blur_on;
+    u32 hw_plane2_on;
     u64 evt_moves;
     u64 evt_clicks;
 
@@ -146,6 +149,8 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define ACT_STOR_GUARD_TEST 14U
 #define ACT_SET_TIMEZONE    15U
 #define ACT_SET_WALL_TIME   16U
+#define ACT_SET_NIGHT_LIGHT 17U
+#define ACT_SET_GPU_OPT     18U /* bit0=live_blur, bit1=hw_plane2 */
 
 /* RPC ops for APP_MSG_RPC_REQ (brokered by desktop compositor to ramfs/netd) */
 #define RPC_FS_LIST    1U

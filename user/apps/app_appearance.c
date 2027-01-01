@@ -60,12 +60,24 @@ static ARect pill_rect(i32 w, int i) {
 
 static ARect wp_rect(i32 w, i32 h, int slot) {
     i32 pad = 20, gx = 14, gy = 12, cols = 3;
-    i32 grid_y = 176, avail_h = h - 196;
+    i32 grid_y = 176, avail_h = h - 244;
     i32 cw = (w - pad * 2 - gx * (cols - 1)) / cols;
     i32 ch = (avail_h - gy * 2) / 3;
-    if (ch > 122) ch = 122;
-    if (ch < 72) ch = 72;
+    if (ch > 114) ch = 114;
+    if (ch < 64) ch = 64;
     return (ARect){ pad + (slot % cols) * (cw + gx), grid_y + (slot / cols) * (ch + gy), cw, ch };
+}
+
+static ARect nl_btn_rect(i32 h, int i) {
+    return (ARect){ 112 + i * 56, h - 38, 50, 24 };
+}
+
+static ARect blur_btn_rect(i32 w, i32 h) {
+    return (ARect){ w - 236, h - 38, 108, 24 };
+}
+
+static ARect plane2_btn_rect(i32 w, i32 h) {
+    return (ARect){ w - 120, h - 38, 92, 24 };
 }
 
 static void ap_draw(i32 w, i32 h) {
@@ -137,6 +149,31 @@ static void ap_draw(i32 w, i32 h) {
         agfx_stroke_rrect_thick(wr.x, wr.y, wr.w, wr.h, 12, cur ? 3 : 1,
                                 cur ? g_th->accent : (g_hov_wp == s ? g_th->border_light : g_th->border_subtle));
     }
+
+    /* Display & GPU Effects bar */
+    aui_card(20, h - 46, w - 40, 38);
+    agfx_draw_text(&g_font_ui12, 32, h - 33, "NIGHT LIGHT", g_th->text_muted);
+    static const char *nl_lbls[4] = { "Off", "30%", "60%", "90%" };
+    static const u32 nl_vals[4] = { 0U, 30U, 60U, 90U };
+    for (int i = 0; i < 4; i++) {
+        ARect br = nl_btn_rect(h, i);
+        bool sel = (g_shm->night_light_pct == nl_vals[i]);
+        agfx_fill_rrect(br.x, br.y, br.w, br.h, 7, sel ? g_th->accent : g_th->pill_bg);
+        if (!sel) agfx_stroke_rrect(br.x, br.y, br.w, br.h, 7, g_th->border_subtle);
+        agfx_draw_text_center(&g_font_ui12, br, nl_lbls[i], sel ? g_th->accent_text : g_th->text_secondary);
+    }
+    ARect bb = blur_btn_rect(w, h);
+    bool lb = (g_shm->live_blur_on != 0U);
+    agfx_fill_rrect(bb.x, bb.y, bb.w, bb.h, 7, lb ? g_th->accent_soft : g_th->pill_bg);
+    agfx_stroke_rrect(bb.x, bb.y, bb.w, bb.h, 7, lb ? g_th->accent : g_th->border_subtle);
+    agfx_draw_text_center(&g_font_ui12, bb, lb ? "Live Glass: On" : "Live Glass: Off",
+                          lb ? g_th->accent : g_th->text_secondary);
+    ARect pb = plane2_btn_rect(w, h);
+    bool p2 = (g_shm->hw_plane2_on != 0U);
+    agfx_fill_rrect(pb.x, pb.y, pb.w, pb.h, 7, p2 ? g_th->accent_soft : g_th->pill_bg);
+    agfx_stroke_rrect(pb.x, pb.y, pb.w, pb.h, 7, p2 ? g_th->ok : g_th->border_subtle);
+    agfx_draw_text_center(&g_font_ui12, pb, p2 ? "Plane2: On" : "Plane2: SW",
+                          p2 ? g_th->ok : g_th->text_muted);
 }
 
 static void ap_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u32 btn_code, bool pressed) {
@@ -166,6 +203,25 @@ static void ap_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u3
         if (apt_in(x, y, wp_rect(g_w, g_h, s))) {
             g_hov_wp = s;
             if (click) app_send_action(ACT_SET_WALLPAPER, idxs[s], NULL);
+            return;
+        }
+    }
+    if (click) {
+        static const u32 nl_vals[4] = { 0U, 30U, 60U, 90U };
+        for (int i = 0; i < 4; i++) {
+            if (apt_in(x, y, nl_btn_rect(g_h, i))) {
+                app_send_action(ACT_SET_NIGHT_LIGHT, (i32)nl_vals[i], NULL);
+                return;
+            }
+        }
+        if (apt_in(x, y, blur_btn_rect(g_w, g_h))) {
+            u32 next = ((g_shm->live_blur_on == 0U) ? 1U : 0U) | (g_shm->hw_plane2_on ? 2U : 0U);
+            app_send_action(ACT_SET_GPU_OPT, (i32)next, NULL);
+            return;
+        }
+        if (apt_in(x, y, plane2_btn_rect(g_w, g_h))) {
+            u32 next = (g_shm->live_blur_on ? 1U : 0U) | ((g_shm->hw_plane2_on == 0U) ? 2U : 0U);
+            app_send_action(ACT_SET_GPU_OPT, (i32)next, NULL);
             return;
         }
     }

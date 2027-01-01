@@ -72,6 +72,7 @@ int main(void) {
 
     gfx_init((u32 *)bb_va, wp_cur, wp_prev, wp_blur, (volatile u32 *)fb.virt_base,
              fb.width, fb.height, fb.pixels_per_scanline, fb.format);
+    gfx_register_gpu_surfaces((u32)bb_vmo, (u32)wp_vmo, fb.width, fb.height);
     if (g_gpu_info.flags & OLIVE_GPU_FLAG_HW_FLIP) {
         u64 fb1_va = 0;
         if (sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_MAP_FLIP_BUF, (u64)&fb1_va, 0) == OLIVE_OK &&

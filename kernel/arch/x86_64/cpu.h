@@ -33,6 +33,7 @@ typedef struct {
     bool has_umip;
     bool has_avx;
     bool has_avx2;
+    bool has_clflushopt;
     bool has_fsgsbase;
     bool has_nx;
     bool has_1g_pages;

@@ -18,6 +18,46 @@ static volatile u32 *g_fb_hw_buf[2] = { NULL, NULL };
 static bool g_hw_flip_active = false;
 static u32  g_front_buf = 0;
 static Rect g_buf_dirty[2] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
+static u32  g_bb_surf_id = 0;
+static u32  g_wp_surf_id = 0;
+static bool g_live_blur_on = true;
+static u32  g_nl_sw_pct = 0;
+
+#define LIVE_BLUR_MAX_W 320
+#define LIVE_BLUR_MAX_H 180
+static u32 s_live_a[LIVE_BLUR_MAX_W * LIVE_BLUR_MAX_H];
+static u32 s_live_b[LIVE_BLUR_MAX_W * LIVE_BLUR_MAX_H];
+
+void gfx_register_gpu_surfaces(u32 bb_vmo, u32 wp_vmo, u32 w, u32 h) {
+    g_bb_surf_id = 0;
+    g_wp_surf_id = 0;
+    if (!(g_gpu_info.flags & OLIVE_GPU_FLAG_HW_BLIT)) return;
+    OliveGpuSurfReg reg;
+    if (bb_vmo != 0U) {
+        g_memset(&reg, 0, sizeof(reg));
+        reg.vmo_cap = bb_vmo;
+        reg.width = w;
+        reg.height = h;
+        reg.pitch_bytes = w * 4U;
+        if (sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_SURF_REG, (u64)&reg, 0) == OLIVE_OK) {
+            g_bb_surf_id = reg.out_surf_id;
+        }
+    }
+    if (wp_vmo != 0U) {
+        g_memset(&reg, 0, sizeof(reg));
+        reg.vmo_cap = wp_vmo;
+        reg.width = w;
+        reg.height = h;
+        reg.pitch_bytes = w * 4U;
+        if (sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_SURF_REG, (u64)&reg, 0) == OLIVE_OK) {
+            g_wp_surf_id = reg.out_surf_id;
+        }
+    }
+}
+
+void gfx_set_live_blur(bool enabled) { g_live_blur_on = enabled; }
+bool gfx_live_blur_enabled(void) { return g_live_blur_on; }
+void gfx_set_night_light_sw(u32 pct) { g_nl_sw_pct = (pct > 100U) ? 100U : pct; }
 
 ThemeId g_theme_id = THEME_OBSIDIAN;
 const Theme *g_th = &g_themes[THEME_OBSIDIAN];
@@ -378,6 +418,22 @@ void gfx_build_wallpaper(const Theme *th) {
 void gfx_blit_wallpaper(Rect r) {
     Rect c = rect_intersect(r, (Rect){ 0, 0, (i32)g_fb_w, (i32)g_fb_h });
     if (c.w <= 0 || c.h <= 0) return;
+    if (g_wp_surf_id >= OLIVE_GPU_SURF_USER_BASE && g_bb_surf_id >= OLIVE_GPU_SURF_USER_BASE &&
+        (i64)c.w * (i64)c.h >= 32768LL) {
+        OliveGpuBlitBatch b;
+        b.count = 1U;
+        b.flags = OLIVE_GPU_BATCH_FLUSH_SRC | OLIVE_GPU_BATCH_INVAL_DST;
+        b.ops[0].op = OLIVE_GPU_BLIT_OP_COPY;
+        b.ops[0].dst_surf = g_bb_surf_id;
+        b.ops[0].src_surf = g_wp_surf_id;
+        b.ops[0].dst_x = (u32)c.x; b.ops[0].dst_y = (u32)c.y;
+        b.ops[0].src_x = (u32)c.x; b.ops[0].src_y = (u32)c.y;
+        b.ops[0].width = (u32)c.w; b.ops[0].height = (u32)c.h;
+        b.ops[0].color_argb = 0U;
+        if (sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_BLIT_BATCH, (u64)&b, 0) == OLIVE_OK) {
+            return;
+        }
+    }
     for (i32 y = c.y; y < c.y + c.h; y++) {
         g_memcpy(g_backbuf + (usize)y * g_fb_w + c.x,
                  g_wallpaper + (usize)y * g_fb_w + c.x,
@@ -561,6 +617,46 @@ static void blit_rect_to_hw(volatile u32 *dst_fb, Rect dirty) {
     if (!dst_fb) return;
     Rect c = rect_intersect(dirty, (Rect){ 0, 0, (i32)g_fb_w, (i32)g_fb_h });
     if (c.w <= 0 || c.h <= 0) return;
+
+    /* Fast path: Gen12 BCS0 hardware copy when surface is registered and no SW Night Light tint */
+    if (g_nl_sw_pct == 0U && g_fb_format == OLIVE_FB_BGRX &&
+        g_bb_surf_id >= OLIVE_GPU_SURF_USER_BASE && (i64)c.w * (i64)c.h >= 16384LL) {
+        u32 dst_surf = OLIVE_GPU_SURF_FB0;
+        if (dst_fb == g_fb_hw_buf[1]) dst_surf = OLIVE_GPU_SURF_FB1;
+        else if (dst_fb != g_fb_hw_buf[0]) dst_surf = 0xFFFFFFFFU;
+        if (dst_surf != 0xFFFFFFFFU) {
+            OliveGpuBlitBatch b;
+            b.count = 1U;
+            b.flags = OLIVE_GPU_BATCH_FLUSH_SRC;
+            b.ops[0].op = OLIVE_GPU_BLIT_OP_COPY;
+            b.ops[0].dst_surf = dst_surf;
+            b.ops[0].src_surf = g_bb_surf_id;
+            b.ops[0].dst_x = (u32)c.x; b.ops[0].dst_y = (u32)c.y;
+            b.ops[0].src_x = (u32)c.x; b.ops[0].src_y = (u32)c.y;
+            b.ops[0].width = (u32)c.w; b.ops[0].height = (u32)c.h;
+            b.ops[0].color_argb = 0U;
+            if (sys_gpu_ctl(INIT_CAP_SYSINFO, OLIVE_GPU_OP_BLIT_BATCH, (u64)&b, 0) == OLIVE_OK) {
+                return;
+            }
+        }
+    }
+
+    if (g_nl_sw_pct > 0U && g_fb_format == OLIVE_FB_BGRX) {
+        u32 gm = 256U - ((g_nl_sw_pct * 36U) / 100U);
+        u32 bm = 256U - ((g_nl_sw_pct * 108U) / 100U);
+        for (i32 y = c.y; y < c.y + c.h; y++) {
+            volatile u32 *dst = dst_fb + (usize)y * g_fb_stride + c.x;
+            const u32 *src = g_backbuf + (usize)y * g_fb_w + c.x;
+            for (i32 i = 0; i < c.w; i++) {
+                u32 p = src[i];
+                u32 g = (((p >> 8) & 0xFFU) * gm) >> 8;
+                u32 b = ((p & 0xFFU) * bm) >> 8;
+                dst[i] = (p & 0xFFFF0000U) | (g << 8) | b;
+            }
+        }
+        return;
+    }
+
     if (g_fb_format == OLIVE_FB_BGRX) {
         bool used_nt = false;
         for (i32 y = c.y; y < c.y + c.h; y++) {
@@ -1041,8 +1137,174 @@ void gfx_frost_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb) {
     }
 }
 
+void gfx_frost_rrect_live(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb) {
+    if (w <= 0 || h <= 0) return;
+    if (!g_live_blur_on) {
+        gfx_frost_rrect(x, y, w, h, r, tint_argb);
+        return;
+    }
+    Rect c = rect_intersect((Rect){ x, y, w, h }, g_clip);
+    if (c.w <= 0 || c.h <= 0) return;
+
+    i32 ds_shift = 2;
+    i32 ds = 1 << ds_shift;
+    i32 qw = (c.w + ds - 1) >> ds_shift;
+    i32 qh = (c.h + ds - 1) >> ds_shift;
+    while ((qw > LIVE_BLUR_MAX_W || qh > LIVE_BLUR_MAX_H) && ds_shift < 4) {
+        ds_shift++;
+        ds = 1 << ds_shift;
+        qw = (c.w + ds - 1) >> ds_shift;
+        qh = (c.h + ds - 1) >> ds_shift;
+    }
+    if (qw < 2 || qh < 2 || qw > LIVE_BLUR_MAX_W || qh > LIVE_BLUR_MAX_H) {
+        gfx_frost_rrect(x, y, w, h, r, tint_argb);
+        return;
+    }
+
+    /* 1. Fast 2x2-tap downsample inside each ds x ds cell (zero division) */
+    i32 fb_w = (i32)g_fb_w, fb_h = (i32)g_fb_h;
+    i32 half_ds = ds >> 1;
+    for (i32 qy = 0; qy < qh; qy++) {
+        i32 sy_a = c.y + (qy << ds_shift);
+        i32 sy_b = sy_a + half_ds;
+        if (sy_a < 0) sy_a = 0;
+        if (sy_a >= fb_h) sy_a = fb_h - 1;
+        if (sy_b < 0) sy_b = 0;
+        if (sy_b >= fb_h) sy_b = fb_h - 1;
+        const u32 *ra = g_backbuf + (usize)sy_a * g_fb_w;
+        const u32 *rb = g_backbuf + (usize)sy_b * g_fb_w;
+        u32 *drow = s_live_a + (usize)qy * (usize)qw;
+        for (i32 qx = 0; qx < qw; qx++) {
+            i32 sx_a = c.x + (qx << ds_shift);
+            i32 sx_b = sx_a + half_ds;
+            if (sx_a < 0) sx_a = 0;
+            if (sx_a >= fb_w) sx_a = fb_w - 1;
+            if (sx_b < 0) sx_b = 0;
+            if (sx_b >= fb_w) sx_b = fb_w - 1;
+            u32 p0 = ra[sx_a], p1 = ra[sx_b], p2 = rb[sx_a], p3 = rb[sx_b];
+            u32 rr = (((p0 >> 16) & 0xFFU) + ((p1 >> 16) & 0xFFU) + ((p2 >> 16) & 0xFFU) + ((p3 >> 16) & 0xFFU) + 2U) >> 2;
+            u32 gg = (((p0 >> 8) & 0xFFU) + ((p1 >> 8) & 0xFFU) + ((p2 >> 8) & 0xFFU) + ((p3 >> 8) & 0xFFU) + 2U) >> 2;
+            u32 bb = ((p0 & 0xFFU) + (p1 & 0xFFU) + (p2 & 0xFFU) + (p3 & 0xFFU) + 2U) >> 2;
+            drow[qx] = (rr << 16) | (gg << 8) | bb;
+        }
+    }
+
+    /* 2. Two-pass separable 5-tap Gaussian blur [1 4 6 4 1] >> 4 (zero division) */
+    for (int pass = 0; pass < 2; pass++) {
+        for (i32 qy = 0; qy < qh; qy++) {
+            const u32 *src = s_live_a + (usize)qy * (usize)qw;
+            u32 *dst = s_live_b + (usize)qy * (usize)qw;
+            for (i32 qx = 0; qx < qw; qx++) {
+                i32 x_m2 = qx - 2; if (x_m2 < 0) x_m2 = 0;
+                i32 x_m1 = qx - 1; if (x_m1 < 0) x_m1 = 0;
+                i32 x_p1 = qx + 1; if (x_p1 >= qw) x_p1 = qw - 1;
+                i32 x_p2 = qx + 2; if (x_p2 >= qw) x_p2 = qw - 1;
+                u32 p0 = src[x_m2], p1 = src[x_m1], p2 = src[qx], p3 = src[x_p1], p4 = src[x_p2];
+                u32 rr = (((p0 >> 16) & 0xFFU) + (((p1 >> 16) & 0xFFU) << 2) + ((p2 >> 16) & 0xFFU) * 6U +
+                          (((p3 >> 16) & 0xFFU) << 2) + ((p4 >> 16) & 0xFFU) + 8U) >> 4;
+                u32 gg = (((p0 >> 8) & 0xFFU) + (((p1 >> 8) & 0xFFU) << 2) + ((p2 >> 8) & 0xFFU) * 6U +
+                          (((p3 >> 8) & 0xFFU) << 2) + ((p4 >> 8) & 0xFFU) + 8U) >> 4;
+                u32 bb = ((p0 & 0xFFU) + ((p1 & 0xFFU) << 2) + (p2 & 0xFFU) * 6U +
+                          ((p3 & 0xFFU) << 2) + (p4 & 0xFFU) + 8U) >> 4;
+                dst[qx] = (rr << 16) | (gg << 8) | bb;
+            }
+        }
+        for (i32 qy = 0; qy < qh; qy++) {
+            i32 y_m2 = qy - 2; if (y_m2 < 0) y_m2 = 0;
+            i32 y_m1 = qy - 1; if (y_m1 < 0) y_m1 = 0;
+            i32 y_p1 = qy + 1; if (y_p1 >= qh) y_p1 = qh - 1;
+            i32 y_p2 = qy + 2; if (y_p2 >= qh) y_p2 = qh - 1;
+            const u32 *r0 = s_live_b + (usize)y_m2 * (usize)qw;
+            const u32 *r1 = s_live_b + (usize)y_m1 * (usize)qw;
+            const u32 *r2 = s_live_b + (usize)qy   * (usize)qw;
+            const u32 *r3 = s_live_b + (usize)y_p1 * (usize)qw;
+            const u32 *r4 = s_live_b + (usize)y_p2 * (usize)qw;
+            u32 *dst = s_live_a + (usize)qy * (usize)qw;
+            for (i32 qx = 0; qx < qw; qx++) {
+                u32 p0 = r0[qx], p1 = r1[qx], p2 = r2[qx], p3 = r3[qx], p4 = r4[qx];
+                u32 rr = (((p0 >> 16) & 0xFFU) + (((p1 >> 16) & 0xFFU) << 2) + ((p2 >> 16) & 0xFFU) * 6U +
+                          (((p3 >> 16) & 0xFFU) << 2) + ((p4 >> 16) & 0xFFU) + 8U) >> 4;
+                u32 gg = (((p0 >> 8) & 0xFFU) + (((p1 >> 8) & 0xFFU) << 2) + ((p2 >> 8) & 0xFFU) * 6U +
+                          (((p3 >> 8) & 0xFFU) << 2) + ((p4 >> 8) & 0xFFU) + 8U) >> 4;
+                u32 bb = ((p0 & 0xFFU) + ((p1 & 0xFFU) << 2) + (p2 & 0xFFU) * 6U +
+                          ((p3 & 0xFFU) << 2) + (p4 & 0xFFU) + 8U) >> 4;
+                dst[qx] = 0xFF000000U | (rr << 16) | (gg << 8) | bb;
+            }
+        }
+    }
+
+    /* 3. Bilinearly upsample + tint + rounded-rect SDF composite (zero division) */
+    i32 uv_shift = 8 - ds_shift;
+    i32 max_r = (w < h ? w : h) / 2;
+    if (r < 0) r = 0;
+    if (r > max_r) r = max_r;
+    u32 ta = (tint_argb >> 24) & 0xFFU;
+    u32 trgb = tint_argb & 0x00FFFFFFU;
+    u32 ia = 255U - ta;
+    u32 sr_pre = ((trgb >> 16) & 0xFFU) * ta + 128U;
+    u32 sg_pre = ((trgb >> 8) & 0xFFU) * ta + 128U;
+    u32 sb_pre = (trgb & 0xFFU) * ta + 128U;
+    i32 inner_y0 = y + r;
+    i32 inner_y1 = y + h - r;
+    i32 mid_x0 = x + r; if (mid_x0 < c.x) mid_x0 = c.x;
+    i32 mid_x1 = x + w - r; if (mid_x1 > c.x + c.w) mid_x1 = c.x + c.w;
+    float cx = (float)x + (float)w * 0.5f;
+    float cy = (float)y + (float)h * 0.5f;
+    float hw = (float)w * 0.5f;
+    float hh = (float)h * 0.5f;
+    float fr = (float)r;
+
+    for (i32 py = c.y; py < c.y + c.h; py++) {
+        i32 ly = py - c.y;
+        i32 fy_q = (ly << uv_shift) - 128;
+        if (fy_q < 0) fy_q = 0;
+        i32 iy0 = fy_q >> 8;
+        if (iy0 >= qh - 1) iy0 = qh - 1;
+        i32 iy1 = (iy0 + 1 < qh) ? (iy0 + 1) : iy0;
+        u32 wy = (u32)(fy_q & 0xFF);
+        if (iy0 == iy1) wy = 0;
+        u32 iwy = 256U - wy;
+        const u32 *row0 = s_live_a + (usize)iy0 * (usize)qw;
+        const u32 *row1 = s_live_a + (usize)iy1 * (usize)qw;
+        u32 *dst = g_backbuf + (usize)py * g_fb_w;
+        bool in_corner_y = (r > 0) && (py < inner_y0 || py >= inner_y1);
+        float fpy = (float)py + 0.5f;
+
+        for (i32 px = c.x; px < c.x + c.w; px++) {
+            u32 cov = 255U;
+            if (in_corner_y && (px < mid_x0 || px >= mid_x1)) {
+                float d = sdf_rrect((float)px + 0.5f, fpy, cx, cy, hw, hh, fr);
+                cov = (u32)(f_clamp01(0.5f - d) * 255.0f);
+                if (cov == 0U) continue;
+            }
+            i32 lx = px - c.x;
+            i32 fx_q = (lx << uv_shift) - 128;
+            if (fx_q < 0) fx_q = 0;
+            i32 ix0 = fx_q >> 8;
+            if (ix0 >= qw - 1) ix0 = qw - 1;
+            i32 ix1 = (ix0 + 1 < qw) ? (ix0 + 1) : ix0;
+            u32 wx = (u32)(fx_q & 0xFF);
+            if (ix0 == ix1) wx = 0;
+            u32 iwx = 256U - wx;
+            u32 p00 = row0[ix0], p10 = row0[ix1], p01 = row1[ix0], p11 = row1[ix1];
+            u32 w00 = iwx * iwy, w10 = wx * iwy, w01 = iwx * wy, w11 = wx * wy;
+            u32 br = (((p00 >> 16) & 0xFFU) * w00 + ((p10 >> 16) & 0xFFU) * w10 +
+                      ((p01 >> 16) & 0xFFU) * w01 + ((p11 >> 16) & 0xFFU) * w11) >> 16;
+            u32 bg = (((p00 >> 8) & 0xFFU) * w00 + ((p10 >> 8) & 0xFFU) * w10 +
+                      ((p01 >> 8) & 0xFFU) * w01 + ((p11 >> 8) & 0xFFU) * w11) >> 16;
+            u32 bb = ((p00 & 0xFFU) * w00 + (p10 & 0xFFU) * w10 +
+                      (p01 & 0xFFU) * w01 + (p11 & 0xFFU) * w11) >> 16;
+            u32 fr_r = (sr_pre + br * ia) >> 8;
+            u32 fr_g = (sg_pre + bg * ia) >> 8;
+            u32 fr_b = (sb_pre + bb * ia) >> 8;
+            u32 fc = 0xFF000000U | (fr_r << 16) | (fr_g << 8) | fr_b;
+            dst[px] = (cov >= 255U) ? fc : blend_over(dst[px], fc, cov);
+        }
+    }
+}
+
 void gfx_draw_frost_panel(i32 x, i32 y, i32 w, i32 h, i32 r, u32 tint_argb) {
-    gfx_frost_rrect(x, y, w, h, r, tint_argb);
+    gfx_frost_rrect_live(x, y, w, h, r, tint_argb);
     bool light = g_th && g_th->is_light;
     i32 sheen_h = (h * 11) / 20;
     if (sheen_h > 0 && w > 2) {
