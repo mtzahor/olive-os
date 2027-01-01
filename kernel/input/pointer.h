@@ -12,3 +12,4 @@ void input_set_source_status(const char *name, const char *detail);
 u32  input_status_text(char *buf, usize max_len);
 void input_cursor_pos(i32 *x, i32 *y, u32 *buttons);
 void input_screen_size(u32 *w, u32 *h);
+void input_event_counts(u64 *moves, u64 *scrolls, u64 *btns);

@@ -61,6 +61,18 @@ static void push_locked(const OliveInputEvent *ev) {
             return;
         }
     }
+    /* Coalesce consecutive MOUSE_SCROLL events for smooth 2-finger swipes */
+    if (ev->type == OLIVE_EVT_MOUSE_SCROLL && g_count > 0) {
+        u32 last_idx = (g_tail + INPUT_QUEUE_CAP - 1) % INPUT_QUEUE_CAP;
+        if (g_q[last_idx].type == OLIVE_EVT_MOUSE_SCROLL &&
+            g_q[last_idx].buttons == ev->buttons) {
+            i32 sum = g_q[last_idx].dy + ev->dy;
+            if (sum > 127) sum = 127;
+            if (sum < -127) sum = -127;
+            g_q[last_idx].dy = sum;
+            return;
+        }
+    }
     if (g_count >= INPUT_QUEUE_CAP) {
         /* Drop oldest event */
         g_head = (g_head + 1) % INPUT_QUEUE_CAP;
@@ -349,4 +361,12 @@ void input_cursor_pos(i32 *x, i32 *y, u32 *buttons) {
 void input_screen_size(u32 *w, u32 *h) {
     if (w) *w = (u32)g_scr_w;
     if (h) *h = (u32)g_scr_h;
+}
+
+void input_event_counts(u64 *moves, u64 *scrolls, u64 *btns) {
+    u64 flags = spin_lock_irqsave(&g_in_lock);
+    if (moves) *moves = g_move_events;
+    if (scrolls) *scrolls = g_scroll_events;
+    if (btns) *btns = g_btn_events;
+    spin_unlock_irqrestore(&g_in_lock, flags);
 }

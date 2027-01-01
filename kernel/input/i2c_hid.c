@@ -343,10 +343,11 @@ static bool try_bind_hid_desc(const PciDevice *pci, volatile u8 *mmio, u16 addr,
         }
 
         g_dev_count++;
-        kprintf("[I2C]  HID touchpad %04x:%04x %02x:%02x.%u addr=0x%02x desc=0x%04x inlen=%u parsed=%u abs=%u rid=%u alt=%u\n",
+        kprintf("[I2C]  HID touchpad %04x:%04x %02x:%02x.%u addr=0x%02x desc=0x%04x inlen=%u parsed=%u abs=%u rid=%u slots=%u alt=%u\n",
                 d->vid, d->pid, d->bus, d->dev, d->func, d->addr, d->hid_desc_reg,
                 d->max_input_len, d->ptr.layout.valid ? 1U : 0U,
                 d->ptr.layout.is_abs ? 1U : 0U, (u32)d->ptr.layout.report_id,
+                (u32)d->ptr.layout.slot_count,
                 d->ptr.has_alt ? (u32)d->ptr.alt_layout.report_id : 0U);
 
         char st[76];
@@ -422,42 +423,46 @@ static void poll_one_dev(I2cHidDev *d) {
     usize want = d->max_input_len;
     if (want > sizeof(g_rx_scratch)) want = sizeof(g_rx_scratch);
 
-    bool ok;
-    if (!d->use_reg_read) {
-        ok = dw_i2c_xfer(d->mmio, d->addr, NULL, 0, g_rx_scratch, want);
-    } else {
-        u8 tx[2] = { (u8)(d->input_reg & 0xFF), (u8)(d->input_reg >> 8) };
-        ok = dw_i2c_xfer(d->mmio, d->addr, tx, 2, g_rx_scratch, want);
-    }
-    if (!ok) {
-        if (d->read_fail_streak < 10) d->read_fail_streak++;
-        if (d->read_fail_streak == 2) d->use_reg_read = !d->use_reg_read;
+    for (int burst = 0; burst < 4; burst++) {
+        bool ok;
+        if (!d->use_reg_read) {
+            ok = dw_i2c_xfer(d->mmio, d->addr, NULL, 0, g_rx_scratch, want);
+        } else {
+            u8 tx[2] = { (u8)(d->input_reg & 0xFF), (u8)(d->input_reg >> 8) };
+            ok = dw_i2c_xfer(d->mmio, d->addr, tx, 2, g_rx_scratch, want);
+        }
+        if (!ok) {
+            if (d->read_fail_streak < 10) d->read_fail_streak++;
+            if (d->read_fail_streak == 2) d->use_reg_read = !d->use_reg_read;
+            return;
+        }
+        d->read_fail_streak = 0;
+
+        u16 rlen = (u16)g_rx_scratch[0] | ((u16)g_rx_scratch[1] << 8);
+        if (rlen == 0 || rlen == 0xFFFF || rlen < 5 || rlen > want) return;
+
+        const u8 *rep = g_rx_scratch + 2;
+        usize payload = (usize)(rlen - 2);
+
+        if (d->ptr.layout.valid || d->ptr.has_alt) {
+            hid_process_pointer_report(&d->ptr, rep, payload);
+            if (!hid_state_needs_more_packets(&d->ptr)) return;
+            continue;
+        }
+
+        /* Fallback heuristic if report descriptor fetch failed */
+        if (payload == 3 || payload == 4) {
+            u8 off = (payload == 4 && rep[0] != 0) ? 1 : 0;
+            u8 btns = rep[off] & 0x07U;
+            i32 dx = (i32)(i8)rep[off + 1];
+            i32 dy = (i32)(i8)rep[off + 2];
+            u32 ob = 0;
+            if (btns & 1U) ob |= OLIVE_BTN_LEFT;
+            if (btns & 2U) ob |= OLIVE_BTN_RIGHT;
+            if (btns & 4U) ob |= OLIVE_BTN_MIDDLE;
+            input_push_rel(dx, dy, 0, ob);
+        }
         return;
-    }
-    d->read_fail_streak = 0;
-
-    u16 rlen = (u16)g_rx_scratch[0] | ((u16)g_rx_scratch[1] << 8);
-    if (rlen == 0 || rlen == 0xFFFF || rlen < 5 || rlen > want) return;
-
-    const u8 *rep = g_rx_scratch + 2;
-    usize payload = (usize)(rlen - 2);
-
-    if (d->ptr.layout.valid || d->ptr.has_alt) {
-        hid_process_pointer_report(&d->ptr, rep, payload);
-        return;
-    }
-
-    /* Fallback heuristic if report descriptor fetch failed */
-    if (payload == 3 || payload == 4) {
-        u8 off = (payload == 4 && rep[0] != 0) ? 1 : 0;
-        u8 btns = rep[off] & 0x07U;
-        i32 dx = (i32)(i8)rep[off + 1];
-        i32 dy = (i32)(i8)rep[off + 2];
-        u32 ob = 0;
-        if (btns & 1U) ob |= OLIVE_BTN_LEFT;
-        if (btns & 2U) ob |= OLIVE_BTN_RIGHT;
-        if (btns & 4U) ob |= OLIVE_BTN_MIDDLE;
-        input_push_rel(dx, dy, 0, ob);
     }
 }
 

@@ -18,6 +18,12 @@ void input_screen_size(u32 *w, u32 *h) {
     if (w) *w = 1920;
     if (h) *h = 1080;
 }
+void input_event_counts(u64 *moves, u64 *scrolls, u64 *btns) {
+    if (moves) *moves = 0;
+    if (scrolls) *scrolls = 0;
+    if (btns) *btns = 0;
+}
+void input_init(u32 w, u32 h) { (void)w; (void)h; }
 u64 timer_now_ns(void) {
     g_fake_ns += 8000000ULL;
     return g_fake_ns;

@@ -26,6 +26,7 @@ static i32  g_status = 0;
 static u32  g_rtt = 0;
 static char g_err[80];
 static i32  g_scroll = 0;
+static i32  g_content_h = 0;
 static BLine g_lines[MAX_LINES];
 static u32 g_line_cnt = 0;
 static BLink g_links[MAX_LINKS];
@@ -259,6 +260,7 @@ static void br_draw(i32 w, i32 h) {
         }
     }
     agfx_reset_clip();
+    g_content_h = y + g_scroll - 60;
 
     /* Footer */
     agfx_fill_rect(0, h - 24, w, 24, g_th->card_bg_alt);
@@ -297,6 +299,9 @@ static void br_key(u32 key, u32 mods) {
 static void br_scroll(i32 dy) {
     g_scroll -= dy * 28;
     if (g_scroll < 0) g_scroll = 0;
+    i32 view_h = g_h - 72;
+    i32 max_s = (view_h > 0 && g_content_h > view_h) ? (g_content_h - view_h) : 0;
+    if (g_scroll > max_s) g_scroll = max_s;
 }
 
 static const AppCallbacks g_cb = {
