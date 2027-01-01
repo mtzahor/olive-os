@@ -756,6 +756,45 @@ int main(void) {
         }
     }
 
+    /* ---- 6. Bugfix regressions: truncated Ed25519 cert sig & >32 SAN entries ---- */
+    {
+        X509Cert short_sig_cert;
+        X509PubKey ed_root_key;
+        memset(&short_sig_cert, 0, sizeof(short_sig_cert));
+        memset(&ed_root_key, 0, sizeof(ed_root_key));
+        expect(x509_parse_spki(g_tv_ed_root_spki, sizeof(g_tv_ed_root_spki), &ed_root_key),
+               "Parse Ed25519 root SPKI for short-sig test");
+        short_sig_cert.sig_alg = X509_SIG_ED25519;
+        short_sig_cert.tbs_der = g_tv_ed_leaf_der;
+        short_sig_cert.tbs_len = 16;
+        static const u8 tiny_sig[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        short_sig_cert.sig_bytes = tiny_sig;
+        short_sig_cert.sig_len = sizeof(tiny_sig);
+        expect(!x509_verify_cert_sig(&short_sig_cert, &ed_root_key),
+               "Reject truncated Ed25519 certificate signature (< 64 bytes)");
+
+        /* Build a DER SAN SEQUENCE containing 40 dNSName entries; match entry #40 */
+        u8 san_buf[1024];
+        usize sp = 0;
+        for (int i = 0; i < 40; i++) {
+            char hname[32];
+            int hl = snprintf(hname, sizeof(hname), "s%02d.olive.test", i);
+            san_buf[sp++] = 0x82;
+            san_buf[sp++] = (u8)hl;
+            memcpy(san_buf + sp, hname, (usize)hl);
+            sp += (usize)hl;
+        }
+        X509Cert many_san;
+        memset(&many_san, 0, sizeof(many_san));
+        many_san.san_der = san_buf;
+        many_san.san_der_len = sp;
+        many_san.san_dns_count = 32;
+        expect(x509_verify_hostname(&many_san, "s39.olive.test"),
+               "x509_verify_hostname matches SAN entry #40 past old 32-entry cap");
+        expect(!x509_verify_hostname(&many_san, "absent.olive.test"),
+               "x509_verify_hostname rejects absent host with >32 SAN entries");
+    }
+
     printf("=== TLS/X.509 Summary: %d passed, %d failed ===\n", g_passes, g_fails);
     return g_fails == 0 ? 0 : 1;
 }

@@ -13,9 +13,11 @@ static Spinlock g_mmio_lock = SPINLOCK_INIT;
 static u64 g_kernel_pml4 = 0;
 static u64 g_mmio_next = MMIO_VIRT_BASE;
 
-/* Cross-core TLB shootdown rendezvous state */
+/* Cross-core TLB shootdown rendezvous state (generation + per-CPU ack) */
+#define TLB_MAX_TRACKED_CPUS 64U
 static volatile u32   g_tlb_busy = 0;
-static volatile u32   g_tlb_pending = 0;
+static volatile u64   g_tlb_gen = 0;
+static volatile u64   g_tlb_ack[TLB_MAX_TRACKED_CPUS];
 static volatile u64   g_tlb_pml4 = 0;
 static volatile u64   g_tlb_va = 0;
 static volatile usize g_tlb_pages = 0;
@@ -246,6 +248,7 @@ static void local_flush_tlb_range(u64 va, usize num_pages) {
 
 static void tlb_shootdown_isr(InterruptFrame *frame) {
     (void)frame;
+    u64 gen = __atomic_load_n(&g_tlb_gen, __ATOMIC_ACQUIRE);
     u64 pml4 = __atomic_load_n(&g_tlb_pml4, __ATOMIC_ACQUIRE);
     u64 va = __atomic_load_n(&g_tlb_va, __ATOMIC_RELAXED);
     usize pages = __atomic_load_n(&g_tlb_pages, __ATOMIC_RELAXED);
@@ -253,7 +256,10 @@ static void tlb_shootdown_isr(InterruptFrame *frame) {
         local_flush_tlb_range(va, pages);
     }
     apic_eoi();
-    __atomic_fetch_sub(&g_tlb_pending, 1, __ATOMIC_ACQ_REL);
+    CpuLocal *cpu = smp_current();
+    if (cpu && cpu->index < TLB_MAX_TRACKED_CPUS) {
+        __atomic_store_n(&g_tlb_ack[cpu->index], gen, __ATOMIC_RELEASE);
+    }
 }
 
 void vmm_init_tlb_shootdown(void) {
@@ -273,25 +279,39 @@ void vmm_tlb_shootdown(u64 pml4_phys, u64 va, usize num_pages) {
                                         false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             break;
         }
-        /* Keep interrupts enabled while waiting so incoming shootdown IPIs run immediately */
-        sti();
+        /* Keep interrupts enabled while waiting only if caller entered with IF=1 */
+        if (was_if) sti();
         cpu_pause();
     }
     cli();
 
     u32 online = smp_online_count();
     if (online > 1) {
-        u32 others = online - 1;
+        CpuLocal *self = smp_current();
+        u32 self_idx = self ? self->index : TLB_MAX_TRACKED_CPUS;
+        u32 ncpus = smp_cpu_count();
+        if (ncpus > TLB_MAX_TRACKED_CPUS) ncpus = TLB_MAX_TRACKED_CPUS;
+
         __atomic_store_n(&g_tlb_pml4, pml4_phys, __ATOMIC_RELEASE);
         __atomic_store_n(&g_tlb_va, va, __ATOMIC_RELEASE);
         __atomic_store_n(&g_tlb_pages, num_pages, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_tlb_pending, others, __ATOMIC_RELEASE);
+        u64 gen = __atomic_add_fetch(&g_tlb_gen, 1ULL, __ATOMIC_RELEASE);
 
         apic_broadcast_ipi(IRQ_VEC_TLB_SHOOTDOWN);
 
         u64 deadline = timer_now_ns() + 50000000ULL; /* 50ms safety bound */
-        while (__atomic_load_n(&g_tlb_pending, __ATOMIC_ACQUIRE) != 0) {
-            if (timer_now_ns() >= deadline) break;
+        for (;;) {
+            bool all_acked = true;
+            for (u32 i = 0; i < ncpus; i++) {
+                if (i == self_idx) continue;
+                CpuLocal *c = smp_cpu(i);
+                if (!c || !c->online) continue;
+                if (__atomic_load_n(&g_tlb_ack[i], __ATOMIC_ACQUIRE) < gen) {
+                    all_acked = false;
+                    break;
+                }
+            }
+            if (all_acked || timer_now_ns() >= deadline) break;
             cpu_pause();
         }
     }

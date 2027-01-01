@@ -248,16 +248,16 @@ i64 sched_join_thread(Thread *target) {
         cur->state = THREAD_BLOCKED;
         reschedule_locked(false);
         spin_lock(&g_sched_lock);
-        if (cur->kill_pending || (cur->proc && cur->proc->killed)) {
-            Thread **pp = &target->join_waiters;
-            while (*pp) {
-                if (*pp == cur) {
-                    *pp = cur->wait_next;
-                    cur->wait_next = NULL;
-                    break;
-                }
-                pp = &(*pp)->wait_next;
+        Thread **pp = &target->join_waiters;
+        while (*pp) {
+            if (*pp == cur) {
+                *pp = cur->wait_next;
+                cur->wait_next = NULL;
+                break;
             }
+            pp = &(*pp)->wait_next;
+        }
+        if (cur->kill_pending || (cur->proc && cur->proc->killed)) {
             spin_unlock_irqrestore(&g_sched_lock, flags);
             return OLIVE_ERR_CLOSED;
         }

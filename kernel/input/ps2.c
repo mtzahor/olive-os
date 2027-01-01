@@ -22,6 +22,7 @@ static Spinlock g_ps2_lock = SPINLOCK_INIT;
 static bool g_ps2_ok = false;
 static bool g_aux_ok = false;
 static bool g_aux_wheel = false;
+static u8   g_aux_dev_id = 0;
 static u8   g_aux_pkt[4];
 static u8   g_aux_idx = 0;
 static u64  g_aux_pkts = 0;
@@ -68,10 +69,15 @@ static void ps2_aux_byte(u8 b) {
     i32 dy = -(i32)(i8)g_aux_pkt[2]; /* PS/2 Y is up-positive; screen Y is down-positive */
     i32 wheel = 0;
     if (g_aux_wheel) {
-        i8 z = (i8)g_aux_pkt[3];
-        /* Clamp 4-bit IntelliMouse wheel (-8..7) */
-        if (z > 7) z = 7;
-        if (z < -8) z = -8;
+        i8 z;
+        if (g_aux_dev_id == 4U) {
+            u8 raw = g_aux_pkt[3] & 0x0FU;
+            z = (i8)(raw | ((raw & 0x08U) ? 0xF0U : 0U));
+        } else {
+            z = (i8)g_aux_pkt[3];
+            if (z > 7) z = 7;
+            if (z < -8) z = -8;
+        }
         wheel = (i32)z;
     }
     input_push_rel(dx, dy, wheel, buttons);
@@ -181,6 +187,7 @@ void ps2_init(void) {
     /* Probe & initialize AUX mouse/touchpad without spamming failing 0xD4 commands */
     g_aux_ok = false;
     g_aux_wheel = false;
+    g_aux_dev_id = 0;
     g_aux_idx = 0;
     g_aux_pkts = 0;
     bool aux_defaults = ps2_aux_cmd_ack(0xF6); /* Set Defaults */
@@ -190,7 +197,10 @@ void ps2_init(void) {
             ps2_aux_cmd_ack(0xF3) && ps2_aux_cmd_ack(80)) {
             if (ps2_aux_cmd_ack(0xF2) && ps2_wait_read()) {
                 u8 dev_id = inb(PS2_DATA);
-                if (dev_id == 3 || dev_id == 4) g_aux_wheel = true;
+                if (dev_id == 3 || dev_id == 4) {
+                    g_aux_wheel = true;
+                    g_aux_dev_id = dev_id;
+                }
             }
         }
         if (ps2_aux_cmd_ack(0xF3)) (void)ps2_aux_cmd_ack(100);

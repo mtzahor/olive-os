@@ -584,8 +584,10 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
 
     case SYS_VMO_MAP: {
         CapSlot s;
-        u32 req_rights = RIGHT_MAP;
-        if (a2 & VMO_PROT_READ)  req_rights |= RIGHT_READ;
+        u32 req_rights = RIGHT_MAP | RIGHT_READ;
+        if (a2 == 0 || (a2 & ~(VMO_PROT_READ | VMO_PROT_WRITE | VMO_PROT_EXEC)) != 0) {
+            return OLIVE_ERR_INVAL;
+        }
         if (a2 & VMO_PROT_WRITE) req_rights |= RIGHT_WRITE;
         if (a2 & VMO_PROT_EXEC)  req_rights |= RIGHT_EXEC;
         i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_VMO, req_rights, &s);
@@ -1571,7 +1573,10 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         if (op == OLIVE_TIME_OP_SET_TZ) {
             char tzbuf[32];
             memset(tzbuf, 0, sizeof(tzbuf));
-            if (!copy_from_user(proc, tzbuf, a2, sizeof(tzbuf) - 1)) return OLIVE_ERR_FAULT;
+            for (usize i = 0; i < sizeof(tzbuf) - 1; i++) {
+                if (!copy_from_user(proc, &tzbuf[i], a2 + i, 1)) return OLIVE_ERR_FAULT;
+                if (tzbuf[i] == 0) break;
+            }
             tzbuf[sizeof(tzbuf) - 1] = 0;
             return timer_set_timezone(tzbuf);
         }

@@ -140,10 +140,12 @@ i64 ramfs_write_file_mode(u32 caller, const char *name, const char *data, usize 
     if (nlen == 0 || nlen >= RAMFS_MAX_NAME || nlen + 3 >= OLIVE_MSG_MAX_DATA) return -1;
     usize max_first = OLIVE_MSG_MAX_DATA - 3 - nlen;
     usize first = len < max_first ? len : max_first;
+    bool need_chmod = (len > first) && ((mode & 0200U) == 0U);
+    u16 init_mode = need_chmod ? (u16)(mode | 0200U) : mode;
 
     u8 pkt[OLIVE_MSG_MAX_DATA];
-    pkt[0] = (u8)(mode & 0xFFU);
-    pkt[1] = (u8)((mode >> 8) & 0xFFU);
+    pkt[0] = (u8)(init_mode & 0xFFU);
+    pkt[1] = (u8)((init_mode >> 8) & 0xFFU);
     pkt[2] = (u8)nlen;
     g_memcpy(pkt + 3, name, nlen);
     if (first > 0) g_memcpy(pkt + 3 + nlen, data, first);
@@ -172,6 +174,17 @@ i64 ramfs_write_file_mode(u32 caller, const char *name, const char *data, usize 
         if (src != OLIVE_OK) return -1;
         if (rx.tag != RAMFS_TAG_DONE) return ramfs_err_code(&rx);
         off += chunk;
+    }
+    if (need_chmod) {
+        pkt[0] = (u8)(mode & 0xFFU);
+        pkt[1] = (u8)((mode >> 8) & 0xFFU);
+        pkt[2] = (u8)nlen;
+        g_memcpy(pkt + 3, name, nlen);
+        if (ramfs_send_op(caller, RAMFS_OP_CHMOD, pkt, 3 + nlen) != OLIVE_OK) return -1;
+        src = sys_chan_recv(INIT_CAP_RAMFS, &rx);
+        for (usize zi = 0; zi < sizeof(pkt); zi++) vp[zi] = 0;
+        if (src != OLIVE_OK) return -1;
+        if (rx.tag != RAMFS_TAG_DONE) return ramfs_err_code(&rx);
     }
     return OLIVE_OK;
 }
@@ -2773,7 +2786,7 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
         }
         break;
     case ACT_RESTART_APP:
-        if (act->val >= 0 && act->val < APP_COUNT) {
+        if ((meta->needs_sysinfo || act->val == (i32)id) && act->val >= 0 && act->val < APP_COUNT) {
             wm_restart_app((AppId)act->val);
         }
         break;
@@ -2784,7 +2797,9 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
         wm_set_subtitle(id, act->text);
         break;
     case ACT_SET_BRIGHTNESS:
-        wm_set_brightness((u32)act->val);
+        if (meta->needs_sysinfo) {
+            wm_set_brightness((u32)act->val);
+        }
         break;
     case ACT_SET_TIMEZONE:
         if (id == APP_CLOCK || meta->needs_sysinfo) {

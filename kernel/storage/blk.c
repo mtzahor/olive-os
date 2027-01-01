@@ -613,10 +613,14 @@ static i64 vol_acquire(u32 vol_id, bool need_write, MountedVol *snap, Fat32Vol *
     }
 }
 
-static void vol_release(u32 vol_id) {
+static void vol_release(Fat32Vol *fv) {
+    if (!fv) return;
     kmutex_lock(&g_vol_lock);
-    if (vol_id < g_vol_count && g_vols[vol_id].in_flight > 0U) {
-        g_vols[vol_id].in_flight--;
+    for (u32 i = 0; i < g_vol_count; i++) {
+        if (g_vols[i].fs_ctx == fv) {
+            if (g_vols[i].in_flight > 0U) g_vols[i].in_flight--;
+            break;
+        }
     }
     kmutex_unlock(&g_vol_lock);
 }
@@ -629,7 +633,7 @@ i64 blk_list_dir(u32 vol_id, const char *path, OliveDirEntry *out, u32 max_entri
     i64 rc = vol_acquire(vol_id, false, NULL, &fv);
     if (rc != OLIVE_OK) return rc;
     i64 res = fat32_list_dir(fv, (path && path[0]) ? path : "/", out, max_entries);
-    vol_release(vol_id);
+    vol_release(fv);
     return res;
 }
 
@@ -639,7 +643,7 @@ i64 blk_stat_path(u32 vol_id, const char *path, OliveDirEntry *out) {
     i64 rc = vol_acquire(vol_id, false, NULL, &fv);
     if (rc != OLIVE_OK) return rc;
     i64 res = fat32_stat(fv, path, out);
-    vol_release(vol_id);
+    vol_release(fv);
     return res;
 }
 
@@ -649,7 +653,7 @@ i64 blk_read_file(u32 vol_id, const char *path, u32 offset, u8 *out, u32 max_len
     i64 rc = vol_acquire(vol_id, false, NULL, &fv);
     if (rc != OLIVE_OK) return rc;
     i64 res = fat32_read_file(fv, path, offset, out, max_len);
-    vol_release(vol_id);
+    vol_release(fv);
     return res;
 }
 
@@ -662,7 +666,7 @@ i64 blk_write_file(u32 vol_id, const char *path, u32 offset, const u8 *data, u32
     i64 res = blk_esp_path_allowed(&snap, path, false)
                   ? fat32_write_file(fv, path, offset, data, len, flags)
                   : OLIVE_ERR_ACCESS;
-    vol_release(vol_id);
+    vol_release(fv);
     return res;
 }
 
@@ -675,7 +679,7 @@ i64 blk_mkdir(u32 vol_id, const char *path) {
     i64 res = blk_esp_path_allowed(&snap, path, true)
                   ? fat32_mkdir(fv, path)
                   : OLIVE_ERR_ACCESS;
-    vol_release(vol_id);
+    vol_release(fv);
     return res;
 }
 
@@ -688,7 +692,7 @@ i64 blk_unlink(u32 vol_id, const char *path) {
     i64 res = blk_esp_path_allowed(&snap, path, false)
                   ? fat32_unlink(fv, path)
                   : OLIVE_ERR_ACCESS;
-    vol_release(vol_id);
+    vol_release(fv);
     return res;
 }
 
@@ -702,7 +706,7 @@ i64 blk_rename(u32 vol_id, const char *old_path, const char *new_path) {
                blk_esp_path_allowed(&snap, new_path, false))
                   ? fat32_rename(fv, old_path, new_path)
                   : OLIVE_ERR_ACCESS;
-    vol_release(vol_id);
+    vol_release(fv);
     return res;
 }
 
@@ -714,7 +718,7 @@ i64 blk_sync(u32 vol_id, u32 dev_id) {
             Fat32Vol *fv = NULL;
             if (vol_acquire(i, false, &snap, &fv) != OLIVE_OK) continue;
             if (snap.read_only || (dev_id < OLIVE_BLK_MAX_DEVS && snap.dev_id != dev_id)) {
-                vol_release(i);
+                vol_release(fv);
                 continue;
             }
             i64 rc = fat32_sync(fv);
@@ -722,7 +726,7 @@ i64 blk_sync(u32 vol_id, u32 dev_id) {
                 kprintf("[BLK]  sync vol%u (dev%u) FAIL rc=%ld\n", i, snap.dev_id, rc);
                 last_rc = rc;
             }
-            vol_release(i);
+            vol_release(fv);
         }
         if (dev_id < g_dev_count) {
             if (!g_devs[dev_id].read_only && !blk_flush(&g_devs[dev_id])) {
@@ -747,7 +751,7 @@ i64 blk_sync(u32 vol_id, u32 dev_id) {
     if (res != OLIVE_OK) {
         kprintf("[BLK]  sync vol%u FAIL rc=%ld\n", vol_id, res);
     }
-    vol_release(vol_id);
+    vol_release(fv);
     return res;
 }
 
@@ -772,7 +776,7 @@ static bool blk_sync_arrays(MountedVol *vols, u32 vol_cnt, BlkDevice *devs, u32 
             fv = (Fat32Vol *)vols[i].fs_ctx;
         }
         if (snap.read_only) {
-            if (use_locks) vol_release(i);
+            if (use_locks) vol_release(fv);
             continue;
         }
         bool was_dirty = (fv->vol_dirty || fv->fat_cache_dirty);
@@ -786,7 +790,7 @@ static bool blk_sync_arrays(MountedVol *vols, u32 vol_cnt, BlkDevice *devs, u32 
             vols_synced++;
             if (was_dirty) vols_dirty++;
         }
-        if (use_locks) vol_release(i);
+        if (use_locks) vol_release(fv);
     }
 
     /* Phase 2: flush every writable block device cache */

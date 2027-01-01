@@ -538,6 +538,8 @@ typedef struct {
     /* Text pool (all strings: DOM text, attrs, CSS tokens, generated text) */
     char text_pool[WEB_TEXT_POOL];
     u32  text_used;
+    u32  text_parse_end;
+    u32  text_style_end;
 
     /* DOM tree */
     WebNode nodes[WEB_MAX_NODES];
@@ -577,12 +579,12 @@ typedef struct {
     char scratch_a[4096];
     char scratch_b[4096];
     char scratch_c[1024];
-    i32  flex_order[WEB_MAX_FLEX_ITEMS];
-    i32  flex_base[WEB_MAX_FLEX_ITEMS];
-    i32  flex_main[WEB_MAX_FLEX_ITEMS];
-    i32  flex_cross[WEB_MAX_FLEX_ITEMS];
-    i32  flex_grow[WEB_MAX_FLEX_ITEMS];
-    i32  flex_shrink[WEB_MAX_FLEX_ITEMS];
+    i32  flex_order[4][WEB_MAX_FLEX_ITEMS];
+    i32  flex_base[4][WEB_MAX_FLEX_ITEMS];
+    i32  flex_main[4][WEB_MAX_FLEX_ITEMS];
+    i32  flex_cross[4][WEB_MAX_FLEX_ITEMS];
+    i32  flex_grow[4][WEB_MAX_FLEX_ITEMS];
+    i32  flex_shrink[4][WEB_MAX_FLEX_ITEMS];
     i32  grid_col_x[WEB_MAX_GRID_TRACKS];
     i32  grid_col_w[WEB_MAX_GRID_TRACKS];
     i32  tbl_col_w[WEB_MAX_TABLE_COLS];
@@ -691,9 +693,8 @@ static inline bool web_slice_eq_ci2(const char *a, usize alen, const char *b, us
 static inline u32 web_pool_add(WebEngine *eng, const char *s, usize len) {
     if (!eng || !s || len == 0) return 0;
     if (eng->text_used == 0) eng->text_used = 1; /* offset 0 reserved for "empty" */
-    if (eng->text_used + len + 1U > WEB_TEXT_POOL) {
-        if (eng->text_used + 2U >= WEB_TEXT_POOL) return 0;
-        len = WEB_TEXT_POOL - eng->text_used - 1U;
+    if (len >= WEB_TEXT_POOL || eng->text_used + len + 1U > WEB_TEXT_POOL) {
+        return 0;
     }
     u32 off = eng->text_used;
     web_memcpy(eng->text_pool + off, s, len);

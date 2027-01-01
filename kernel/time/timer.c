@@ -15,6 +15,7 @@
 #define HPET_REG_MAIN_COUNT 0x0F0
 
 static volatile u64 *g_hpet = NULL;
+static bool g_hpet_64bit = false;
 static u64 g_hpet_period_fs = 0;
 static u64 g_hpet_freq_hz = 0;
 static u64 g_tsc_freq_hz = 0;
@@ -37,7 +38,7 @@ static void hpet_wait_ns(u64 ns) {
     u64 start = hpet_read(HPET_REG_MAIN_COUNT);
     u64 delta = (ns * 1000000ULL) / g_hpet_period_fs;
     if (delta == 0) delta = 1;
-    while ((hpet_read(HPET_REG_MAIN_COUNT) - start) < delta) {
+    while ((((hpet_read(HPET_REG_MAIN_COUNT) - start) & (g_hpet_64bit ? ~0ULL : 0xFFFFFFFFULL))) < delta) {
         cpu_pause();
     }
 }
@@ -66,6 +67,7 @@ void timer_init(void) {
     if (ac->has_hpet) {
         g_hpet = (volatile u64 *)vmm_map_mmio(ac->hpet_phys, PAGE_SIZE);
         u64 cap = hpet_read(HPET_REG_CAP_ID);
+        g_hpet_64bit = (cap & (1ULL << 13)) != 0;
         g_hpet_period_fs = cap >> 32;
         if (g_hpet_period_fs > 0 && g_hpet_period_fs <= 0x05F5E100ULL) {
             g_hpet_freq_hz = 1000000000000000ULL / g_hpet_period_fs;
@@ -147,7 +149,7 @@ static inline u64 muldiv64(u64 a, u64 b, u64 d) {
 }
 
 u64 timer_now_ns(void) {
-    if (g_hpet && g_hpet_freq_hz > 0) {
+    if (g_hpet && g_hpet_64bit && g_hpet_freq_hz > 0) {
         u64 elapsed = hpet_read(HPET_REG_MAIN_COUNT) - g_hpet_start;
         return muldiv64(elapsed, g_hpet_period_fs, 1000000ULL);
     }

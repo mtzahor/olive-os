@@ -1125,6 +1125,22 @@ static void inst_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, 
                 refresh_storage();
             } else if (!g_sel_is_gap && g_sel_idx < (i32)g_lay.part_count &&
                        !g_lay.parts[g_sel_idx].is_protected) {
+                const OlivePartEntry *sp = &g_lay.parts[g_sel_idx];
+                u32 matched_vol = 0xFFFFFFFFU;
+                for (u32 vi = 0; vi < g_si.vol_count; vi++) {
+                    if (g_si.vols[vi].dev_id == g_sel_disk &&
+                        g_si.vols[vi].part_idx == sp->part_idx &&
+                        g_si.vols[vi].fs_type == OLIVE_FS_FAT32 &&
+                        !g_si.vols[vi].read_only) {
+                        matched_vol = vi;
+                        break;
+                    }
+                }
+                if (g_target_esp_vol == 0xFFFFFFFFU) {
+                    a_strcpy(g_status_msg, "No writable EFI System Partition found on disk", sizeof(g_status_msg));
+                    return;
+                }
+                if (matched_vol != 0xFFFFFFFFU) g_target_data_vol = matched_vol;
                 g_mode = INST_MODE_DUAL_FULL;
                 g_step = INST_STEP_DUALBOOT;
             }

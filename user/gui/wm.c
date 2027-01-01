@@ -1523,10 +1523,18 @@ void wm_tick(u64 now_ns) {
                 w->rect = w->target_rect;
                 w->animating_rect = false;
             } else {
-                w->rect.x += (i32)((float)dx * k_win);
-                w->rect.y += (i32)((float)dy * k_win);
-                w->rect.w += (i32)((float)dw * k_win);
-                w->rect.h += (i32)((float)dh * k_win);
+                i32 sx = (i32)((float)dx * k_win);
+                i32 sy = (i32)((float)dy * k_win);
+                i32 sw = (i32)((float)dw * k_win);
+                i32 sh = (i32)((float)dh * k_win);
+                if (dx != 0 && sx == 0) sx = (dx > 0) ? 1 : -1;
+                if (dy != 0 && sy == 0) sy = (dy > 0) ? 1 : -1;
+                if (dw != 0 && sw == 0) sw = (dw > 0) ? 1 : -1;
+                if (dh != 0 && sh == 0) sh = (dh > 0) ? 1 : -1;
+                w->rect.x += sx;
+                w->rect.y += sy;
+                w->rect.w += sw;
+                w->rect.h += sh;
             }
             g_dirty_all = true;
         }
@@ -2499,7 +2507,7 @@ void wm_render(void) {
     if (full_scene || clip.y <= MENUBAR_H + 2) draw_menubar();
     if (full_scene || rect_intersect(dock_redraw_rect(), clip).w > 0) draw_dock();
     if (g_launcher_open) draw_launcher();
-    if (g_power_menu || g_theme_menu || g_battery_menu || g_ctx_menu) draw_menus();
+    if (g_power_menu || g_theme_menu || g_battery_menu || g_clock_menu || g_ctx_menu) draw_menus();
 
     if (g_toast_until_ns != 0) {
         u64 now = sys_get_time_ns();

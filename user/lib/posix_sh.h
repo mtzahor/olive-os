@@ -21,8 +21,8 @@
 #define PSH_MAX_ARGS       64U
 #define PSH_ARG_BUF_MAX    2048U
 #define PSH_MAX_PIPE       8U
-#define PSH_MAX_DEPTH          6U
-#define PSH_MAX_COMPOUND_DEPTH 12U
+#define PSH_MAX_DEPTH          8U
+#define PSH_MAX_COMPOUND_DEPTH 8U
 #define PSH_MAX_EXPAND_DEPTH   8U
 #define PSH_MAX_LOOP_ITERS 512U
 #define PSH_MAX_STEPS      4096U

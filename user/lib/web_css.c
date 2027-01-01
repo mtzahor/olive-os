@@ -240,13 +240,13 @@ static bool css_parse_color(const char *s, usize len, u32 current_col, u32 *out_
         if (n < 3) return false;
         u32 a = 255;
         if (n == 4) {
-            if (pcts[3]) a = (u32)css_clamp_i32((vals[3] * 255) / 10000, 0, 255);
-            else a = (u32)css_clamp_i32((vals[3] * 255) / 100, 0, 255);
+            if (pcts[3]) a = (u32)css_clamp_i32((i32)(((i64)vals[3] * 255LL) / 10000LL), 0, 255);
+            else a = (u32)css_clamp_i32((i32)(((i64)vals[3] * 255LL) / 100LL), 0, 255);
         }
         if (is_rgb) {
-            i32 r = pcts[0] ? (vals[0] * 255) / 10000 : vals[0] / 100;
-            i32 g = pcts[1] ? (vals[1] * 255) / 10000 : vals[1] / 100;
-            i32 b = pcts[2] ? (vals[2] * 255) / 10000 : vals[2] / 100;
+            i32 r = pcts[0] ? (i32)(((i64)vals[0] * 255LL) / 10000LL) : vals[0] / 100;
+            i32 g = pcts[1] ? (i32)(((i64)vals[1] * 255LL) / 10000LL) : vals[1] / 100;
+            i32 b = pcts[2] ? (i32)(((i64)vals[2] * 255LL) / 10000LL) : vals[2] / 100;
             *out_argb = WEB_ARGB(a, (u32)css_clamp_i32(r, 0, 255),
                                     (u32)css_clamp_i32(g, 0, 255),
                                     (u32)css_clamp_i32(b, 0, 255));
@@ -285,10 +285,10 @@ static bool css_parse_single_len(const char *s, usize len, i32 font_px, i32 vp_w
         return false;
     }
     if (web_slice_eq_ci(u, ulen, "px"))  { out->val = v100 / 100; out->unit = WEB_UNIT_PX; return true; }
-    if (web_slice_eq_ci(u, ulen, "rem")) { out->val = (v100 * 16) / 100; out->unit = WEB_UNIT_PX; return true; }
-    if (web_slice_eq_ci(u, ulen, "em"))  { out->val = (v100 * (font_px > 0 ? font_px : 14)) / 100; out->unit = WEB_UNIT_PX; return true; }
-    if (web_slice_eq_ci(u, ulen, "ch"))  { out->val = (v100 * ((font_px > 0 ? font_px : 14) / 2)) / 100; out->unit = WEB_UNIT_PX; return true; }
-    if (web_slice_eq_ci(u, ulen, "pt"))  { out->val = (v100 * 4) / 300; out->unit = WEB_UNIT_PX; return true; }
+    if (web_slice_eq_ci(u, ulen, "rem")) { out->val = (i32)css_clamp_i32((i32)(((i64)v100 * 16LL) / 100LL), -100000, 100000); out->unit = WEB_UNIT_PX; return true; }
+    if (web_slice_eq_ci(u, ulen, "em"))  { out->val = (i32)css_clamp_i32((i32)(((i64)v100 * (font_px > 0 ? font_px : 14)) / 100LL), -100000, 100000); out->unit = WEB_UNIT_PX; return true; }
+    if (web_slice_eq_ci(u, ulen, "ch"))  { out->val = (i32)css_clamp_i32((i32)(((i64)v100 * ((font_px > 0 ? font_px : 14) / 2)) / 100LL), -100000, 100000); out->unit = WEB_UNIT_PX; return true; }
+    if (web_slice_eq_ci(u, ulen, "pt"))  { out->val = (i32)css_clamp_i32((i32)(((i64)v100 * 4LL) / 300LL), -100000, 100000); out->unit = WEB_UNIT_PX; return true; }
     if (web_slice_eq_ci(u, ulen, "%"))   { out->val = v100 / 10; out->unit = WEB_UNIT_PCT; return true; }
     if (web_slice_eq_ci(u, ulen, "vw"))  { out->val = (i32)(((i64)v100 * vp_w) / 10000LL); out->unit = WEB_UNIT_PX; return true; }
     if (web_slice_eq_ci(u, ulen, "vh"))  { out->val = (i32)(((i64)v100 * vp_h) / 10000LL); out->unit = WEB_UNIT_PX; return true; }
@@ -300,8 +300,9 @@ static i32 css_eval_calc_expr(const char *s, usize len, i32 font_px, i32 vp_w, i
     if (depth > 6) return 0;
     len = css_trim(s, len, &s);
     if (len == 0) return 0;
-    /* Handle min/max/clamp/calc wrappers */
-    if (len > 5 && web_slice_eq_ci(s, 5, "calc(") && s[len - 1] == ')') {
+    /* Handle min/max/clamp/calc wrappers only when they span the entire expression */
+    if (len > 5 && web_slice_eq_ci(s, 5, "calc(") &&
+        css_find_matching(s, len, 4, '(', ')') == len - 1) {
         return css_eval_calc_expr(s + 5, len - 6, font_px, vp_w, vp_h, depth + 1);
     }
     if ((len > 4 && web_slice_eq_ci(s, 4, "min(")) ||
@@ -311,7 +312,7 @@ static i32 css_eval_calc_expr(const char *s, usize len, i32 font_px, i32 vp_w, i
         bool is_clamp = web_slice_eq_ci(s, 6, "clamp(");
         usize lp = is_clamp ? 5 : 3;
         usize rp = css_find_matching(s, len, lp, '(', ')');
-        if (rp < len) {
+        if (rp == len - 1) {
             const char *inner = s + lp + 1;
             usize ilen = rp - lp - 1;
             i32 vals[4] = { 0, 0, 0, 0 };
@@ -346,16 +347,20 @@ static i32 css_eval_calc_expr(const char *s, usize len, i32 font_px, i32 vp_w, i
     while (i < len) {
         while (i < len && web_isspace(s[i])) i++;
         if (i >= len) break;
-        if (s[i] == '+' && i > 0) { sign = 1; i++; continue; }
-        if (s[i] == '-' && i > 0 && web_isspace(s[i - 1])) { sign = -1; i++; continue; }
+        if (s[i] == '+') { i++; continue; }
+        if (s[i] == '-' && (i == 0 || web_isspace(s[i - 1])) &&
+            i + 1 < len && (web_isspace(s[i + 1]) || s[i + 1] == '-' || s[i + 1] == '+')) {
+            sign = -sign; i++; continue;
+        }
         usize ts = i;
         i32 pdep = 0;
         while (i < len) {
             if (s[i] == '(') pdep++;
             else if (s[i] == ')') pdep--;
-            else if (pdep == 0 && (s[i] == '+' || (s[i] == '-' && i > ts && web_isspace(s[i - 1])))) break;
+            else if (pdep == 0 && i > ts && (s[i] == '+' || (s[i] == '-' && web_isspace(s[i - 1])))) break;
             i++;
         }
+        if (i == ts) { i++; continue; }
         const char *tok;
         usize tlen = css_trim(s + ts, i - ts, &tok);
         if (tlen > 0) {
@@ -389,9 +394,10 @@ static bool css_parse_len(const char *s, usize len, i32 font_px, i32 vp_w, i32 v
 
 /* ==================== Specificity & Selector Parsing ==================== */
 
-static void compute_specificity(const char *sel, usize len, u16 *out_a, u16 *out_b, u16 *out_c, u8 *out_pe) {
+static void compute_specificity_d(const char *sel, usize len, u16 *out_a, u16 *out_b, u16 *out_c, u8 *out_pe, u32 depth) {
     u16 a = 0, b = 0, c = 0;
     u8 pe = 0;
+    if (depth > 8) { *out_a = 0; *out_b = 0; *out_c = 0; *out_pe = 0; return; }
     usize i = 0;
     while (i < len) {
         char ch = sel[i];
@@ -425,9 +431,22 @@ static void compute_specificity(const char *sel, usize len, u16 *out_a, u16 *out
                     usize close = css_find_matching(sel, len, i, '(', ')');
                     if (!is_where && (web_slice_eq_ci(sel + ns, nlen, "not") ||
                                       web_slice_eq_ci(sel + ns, nlen, "is"))) {
-                        u16 sa = 0, sb = 0, sc = 0; u8 spe = 0;
-                        compute_specificity(sel + i + 1, (close > i + 1) ? (close - i - 1) : 0, &sa, &sb, &sc, &spe);
-                        a = (u16)(a + sa); b = (u16)(b + sb); c = (u16)(c + sc);
+                        const char *arg = sel + i + 1;
+                        usize argl = (close > i + 1) ? (close - i - 1) : 0;
+                        u16 ma = 0, mb = 0, mc = 0;
+                        u32 best = 0;
+                        usize st = 0; i32 pd = 0;
+                        for (usize k = 0; k <= argl; k++) {
+                            if (k < argl) { if (arg[k] == '(') pd++; else if (arg[k] == ')') pd--; }
+                            if (k == argl || (arg[k] == ',' && pd == 0)) {
+                                u16 sa = 0, sb = 0, sc = 0; u8 spe = 0;
+                                compute_specificity_d(arg + st, k - st, &sa, &sb, &sc, &spe, depth + 1);
+                                u32 pack = ((u32)sa << 16) | ((u32)sb << 8) | (u32)sc;
+                                if (pack >= best) { best = pack; ma = sa; mb = sb; mc = sc; }
+                                st = k + 1;
+                            }
+                        }
+                        a = (u16)(a + ma); b = (u16)(b + mb); c = (u16)(c + mc);
                     } else if (!is_where) {
                         b++;
                     }
@@ -446,6 +465,10 @@ static void compute_specificity(const char *sel, usize len, u16 *out_a, u16 *out
         }
     }
     *out_a = a; *out_b = b; *out_c = c; *out_pe = pe;
+}
+
+static void compute_specificity(const char *sel, usize len, u16 *out_a, u16 *out_b, u16 *out_c, u8 *out_pe) {
+    compute_specificity_d(sel, len, out_a, out_b, out_c, out_pe, 0);
 }
 
 /* ==================== @media & @supports Evaluation ==================== */
@@ -529,9 +552,30 @@ static bool eval_media_query_list(const WebEngine *eng, const char *q, usize len
 static bool eval_supports(const char *q, usize len) {
     len = css_trim(q, len, &q);
     if (len == 0) return false;
+    /* Handle top-level 'or' and 'and' combinators */
+    i32 pd = 0;
+    for (usize i = 0; i + 4 <= len; i++) {
+        if (q[i] == '(') pd++;
+        else if (q[i] == ')') pd--;
+        else if (pd == 0 && i > 0 && web_isspace(q[i - 1]) &&
+                 web_slice_eq_ci(q + i, 2, "or") && web_isspace(q[i + 2])) {
+            return eval_supports(q, i) || eval_supports(q + i + 2, len - i - 2);
+        }
+    }
+    pd = 0;
+    for (usize i = 0; i + 5 <= len; i++) {
+        if (q[i] == '(') pd++;
+        else if (q[i] == ')') pd--;
+        else if (pd == 0 && i > 0 && web_isspace(q[i - 1]) &&
+                 web_slice_eq_ci(q + i, 3, "and") && web_isspace(q[i + 3])) {
+            return eval_supports(q, i) && eval_supports(q + i + 3, len - i - 3);
+        }
+    }
     bool neg = false;
     if (len > 4 && web_slice_eq_ci(q, 4, "not ")) { neg = true; q += 4; len -= 4; len = css_trim(q, len, &q); }
-    if (len >= 2 && q[0] == '(' && q[len - 1] == ')') { q++; len -= 2; len = css_trim(q, len, &q); }
+    if (len >= 2 && q[0] == '(' && css_find_matching(q, len, 0, '(', ')') == len - 1) {
+        q++; len -= 2; len = css_trim(q, len, &q);
+    }
     usize colon = len;
     for (usize i = 0; i < len; i++) if (q[i] == ':') { colon = i; break; }
     bool res = false;
@@ -554,8 +598,8 @@ static u8 css_layer_index(WebEngine *eng, const char *name, usize len) {
     len = css_trim(name, len, &name);
     if (len == 0) return 255;
     for (u32 i = 0; i < eng->css_layer_cnt; i++) {
-        if (web_slice_eq_ci(eng->css_layers[i], web_strlen(eng->css_layers[i]), name) &&
-            web_strlen(eng->css_layers[i]) == len) {
+        usize ll = web_strlen(eng->css_layers[i]);
+        if (web_slice_eq_ci2(eng->css_layers[i], ll, name, len)) {
             return (u8)i;
         }
     }
@@ -849,7 +893,7 @@ static void parse_css_block(WebEngine *eng, const char *css, usize len, u8 origi
                 usize nblen = (nc > j + 1) ? (nc - j - 1) : 0;
                 j = (nc < blen) ? (nc + 1) : blen;
                 if (nsl > 0) {
-                    if (nsel[0] == '@' && web_slice_eq_ci(nsel, 6, "@media")) {
+                    if (nsl >= 6 && nsel[0] == '@' && web_slice_eq_ci(nsel, 6, "@media")) {
                         if (eval_media_query_list(eng, nsel + 6, nsl - 6)) {
                             emit_css_rule(eng, pbuf, plen, nbody, nblen, origin, NULL, 0);
                         }
@@ -1002,7 +1046,16 @@ static bool match_nth(i32 idx1, const char *expr, usize len) {
     else { usize p = 0; i32 v = 0; if (!css_parse_i32_x100(ap, al, &p, &v)) return false; a = v / 100; }
     if (np + 1 < len) {
         const char *bp; usize bl = css_trim(expr + np + 1, len - np - 1, &bp);
-        if (bl > 0) { usize p = 0; i32 v = 0; if (css_parse_i32_x100(bp, bl, &p, &v)) b = v / 100; }
+        if (bl > 0) {
+            i32 bsign = 1;
+            usize k = 0;
+            if (bp[k] == '+') { bsign = 1; k++; }
+            else if (bp[k] == '-') { bsign = -1; k++; }
+            while (k < bl && web_isspace(bp[k])) k++;
+            usize p = 0; i32 v = 0;
+            if (k >= bl || !css_parse_i32_x100(bp + k, bl - k, &p, &v) || p != bl - k) return false;
+            b = bsign * (v / 100);
+        }
     }
     if (a == 0) return idx1 == b;
     i32 diff = idx1 - b;
@@ -1119,7 +1172,14 @@ static bool match_compound(const WebEngine *eng, i32 node_idx, const char *sel, 
             } else if (web_slice_eq_ci(sel + ns, nlen, "before") || web_slice_eq_ci(sel + ns, nlen, "after")) {
                 continue;
             } else if (web_slice_eq_ci(sel + ns, nlen, "not") && arg) {
-                if (match_selector_full(eng, node_idx, arg, argl, depth + 1)) return false;
+                usize st = 0; i32 pd = 0;
+                for (usize k = 0; k <= argl; k++) {
+                    if (k < argl) { if (arg[k] == '(') pd++; else if (arg[k] == ')') pd--; }
+                    if (k == argl || (arg[k] == ',' && pd == 0)) {
+                        if (match_selector_full(eng, node_idx, arg + st, k - st, depth + 1)) return false;
+                        st = k + 1;
+                    }
+                }
             } else if ((web_slice_eq_ci(sel + ns, nlen, "is") || web_slice_eq_ci(sel + ns, nlen, "where")) && arg) {
                 bool any = false;
                 usize st = 0; i32 pd = 0;
@@ -1184,6 +1244,8 @@ static bool match_selector_full(const WebEngine *eng, i32 node_idx, const char *
             pcnt++;
         }
     }
+    while (i < len && web_isspace(sel[i])) i++;
+    if (i < len) return false; /* selector exceeded WEB_MAX_SEL_PARTS */
     if (pcnt == 0) return false;
     if (!match_compound(eng, node_idx, parts[pcnt - 1], plens[pcnt - 1], depth + 1)) return false;
 
@@ -1342,7 +1404,12 @@ static void parse_grid_tracks(const char *val, usize len, i32 font_px, i32 vp_w,
                     if (trk_l > 7 && web_slice_eq_ci(trk_s, 7, "minmax(")) {
                         usize cm = trk_l;
                         for (usize k = 7; k < trk_l; k++) if (trk_s[k] == ',') { cm = k; break; }
-                        if (cm < trk_l) css_parse_len(trk_s + cm + 1, trk_l - cm - 2, font_px, vp_w, vp_h, &tw);
+                        if (cm + 1 < trk_l) {
+                            usize sub_l = (trk_s[trk_l - 1] == ')') ? (trk_l - cm - 2) : (trk_l - cm - 1);
+                            if (sub_l > 0 && cm + 1 + sub_l <= trk_l) {
+                                css_parse_len(trk_s + cm + 1, sub_l, font_px, vp_w, vp_h, &tw);
+                            }
+                        }
                     } else {
                         css_parse_len(trk_s, trk_l, font_px, vp_w, vp_h, &tw);
                     }
@@ -1357,7 +1424,12 @@ static void parse_grid_tracks(const char *val, usize len, i32 font_px, i32 vp_w,
         if (tl[i] > 7 && web_slice_eq_ci(toks[i], 7, "minmax(")) {
             usize cm = tl[i];
             for (usize k = 7; k < tl[i]; k++) if (toks[i][k] == ',') { cm = k; break; }
-            if (cm < tl[i]) css_parse_len(toks[i] + cm + 1, tl[i] - cm - 2, font_px, vp_w, vp_h, &tw);
+            if (cm + 1 < tl[i]) {
+                usize sub_l = (toks[i][tl[i] - 1] == ')') ? (tl[i] - cm - 2) : (tl[i] - cm - 1);
+                if (sub_l > 0 && cm + 1 + sub_l <= tl[i]) {
+                    css_parse_len(toks[i] + cm + 1, sub_l, font_px, vp_w, vp_h, &tw);
+                }
+            }
         } else {
             css_parse_len(toks[i], tl[i], font_px, vp_w, vp_h, &tw);
         }
@@ -1435,7 +1507,7 @@ static void apply_decl(WebEngine *eng, WebStyle *st, const char *prop, usize ple
         if (css_parse_i32_x100(val, vlen, &p, &z)) { st->z_index = (i16)css_clamp_i32(z / 100, -1000, 1000); st->has_z_index = 1; }
     } else if (web_slice_eq_ci(prop, plen, "opacity")) {
         usize p = 0; i32 o = 100;
-        if (css_parse_i32_x100(val, vlen, &p, &o)) st->opacity = (u8)css_clamp_i32((o * 255) / 100, 0, 255);
+        if (css_parse_i32_x100(val, vlen, &p, &o)) st->opacity = (u8)css_clamp_i32((i32)(((i64)o * 255LL) / 100LL), 0, 255);
     } else if (web_slice_eq_ci(prop, plen, "color")) {
         u32 col; if (css_parse_color(val, vlen, st->color, &col)) st->color = col;
     } else if (web_slice_eq_ci(prop, plen, "background-color")) {
@@ -1579,7 +1651,7 @@ static void apply_decl(WebEngine *eng, WebStyle *st, const char *prop, usize ple
     } else if (web_slice_eq_ci(prop, plen, "font-size")) {
         WebLen wl;
         if (css_parse_len(val, vlen, fpx, vw, vh, &wl)) {
-            i32 px = (wl.unit == WEB_UNIT_PCT) ? (fpx * wl.val) / 1000 : wl.val;
+            i32 px = (wl.unit == WEB_UNIT_PCT) ? (i32)(((i64)fpx * wl.val) / 1000LL) : wl.val;
             st->font_size = (i16)css_clamp_i32(px, 10, 48);
             st->line_height = (i16)(st->font_size + (st->font_size / 3) + 2);
         }
@@ -1599,11 +1671,11 @@ static void apply_decl(WebEngine *eng, WebStyle *st, const char *prop, usize ple
     } else if (web_slice_eq_ci(prop, plen, "line-height")) {
         WebLen wl;
         if (css_parse_len(val, vlen, fpx, vw, vh, &wl)) {
-            i32 lh = (wl.unit == WEB_UNIT_PCT) ? (fpx * wl.val) / 1000 : wl.val;
+            i32 lh = (wl.unit == WEB_UNIT_PCT) ? (i32)(((i64)fpx * wl.val) / 1000LL) : wl.val;
             st->line_height = (i16)css_clamp_i32(lh, 10, 80);
         } else {
             usize p = 0; i32 m100 = 140;
-            if (css_parse_i32_x100(val, vlen, &p, &m100)) st->line_height = (i16)css_clamp_i32((fpx * m100) / 100, 10, 80);
+            if (css_parse_i32_x100(val, vlen, &p, &m100)) st->line_height = (i16)css_clamp_i32((i32)(((i64)fpx * m100) / 100LL), 10, 80);
         }
     } else if (web_slice_eq_ci(prop, plen, "text-align")) {
         if (web_slice_eq_ci(val, vlen, "center")) st->text_align = WEB_ALIGN_CENTER;
@@ -1669,7 +1741,10 @@ static void apply_decl(WebEngine *eng, WebStyle *st, const char *prop, usize ple
             const char *toks[3]; usize tl[3];
             usize nt = split_ws_tokens(val, vlen, toks, tl, 3);
             usize p = 0; i32 g = 0;
-            if (nt >= 1 && css_parse_i32_x100(toks[0], tl[0], &p, &g)) st->flex_grow = (i16)css_clamp_i32(g, 0, 10000);
+            if (nt >= 1) {
+                if (css_parse_i32_x100(toks[0], tl[0], &p, &g) && p == tl[0]) st->flex_grow = (i16)css_clamp_i32(g, 0, 10000);
+                else css_parse_len(toks[0], tl[0], fpx, vw, vh, &st->flex_basis);
+            }
             if (nt >= 2) {
                 p = 0;
                 if (css_parse_i32_x100(toks[1], tl[1], &p, &g) && p == tl[1]) st->flex_shrink = (i16)css_clamp_i32(g, 0, 10000);
@@ -1765,8 +1840,10 @@ static void compute_node_style(WebEngine *eng, i32 node_idx) {
                     const char *cv; usize cl = css_trim(eng->text_pool + cd->val_off, cd->val_len, &cv);
                     if (cl >= 2 && ((cv[0] == '"' && cv[cl - 1] == '"') || (cv[0] == '\'' && cv[cl - 1] == '\''))) {
                         u32 po = web_pool_add(eng, cv + 1, cl - 2);
-                        if (hit_pe == 1) { st->before_off = po; st->before_len = (u32)(cl - 2); }
-                        else { st->after_off = po; st->after_len = (u32)(cl - 2); }
+                        if (po != 0) {
+                            if (hit_pe == 1) { st->before_off = po; st->before_len = (u32)(cl - 2); }
+                            else { st->after_off = po; st->after_len = (u32)(cl - 2); }
+                        }
                     }
                 }
             }
@@ -1831,13 +1908,17 @@ static void compute_node_style(WebEngine *eng, i32 node_idx) {
                 usize pnl = css_trim(inl + p, colon - p, &pn);
                 usize pvl = css_trim(inl + colon + 1, end - colon - 1, &pv);
                 if (pnl >= 2 && pn[0] == '-' && pn[1] == '-' && eng->css_var_cnt < WEB_MAX_CSS_VARS) {
-                    WebCssVar *v = &eng->css_vars[eng->css_var_cnt++];
-                    v->name_off = web_pool_add(eng, pn, pnl);
-                    v->name_len = (u16)pnl;
-                    v->val_off = web_pool_add(eng, pv, pvl);
-                    v->val_len = (u16)pvl;
-                    v->owner_node = (i16)node_idx;
-                    nd->var_count++;
+                    u32 no = web_pool_add(eng, pn, pnl);
+                    u32 vo = pvl > 0 ? web_pool_add(eng, pv, pvl) : 0;
+                    if (no != 0 && (pvl == 0 || vo != 0)) {
+                        WebCssVar *v = &eng->css_vars[eng->css_var_cnt++];
+                        v->name_off = no;
+                        v->name_len = (u16)pnl;
+                        v->val_off = vo;
+                        v->val_len = (u16)(vo ? pvl : 0);
+                        v->owner_node = (i16)node_idx;
+                        nd->var_count++;
+                    }
                 }
             }
             p = end + 1;
@@ -1883,6 +1964,8 @@ static void compute_node_style(WebEngine *eng, i32 node_idx) {
 
 void web_compute_styles(WebEngine *eng, i32 hover_node) {
     if (!eng || eng->node_cnt == 0) return;
+    if (eng->text_parse_end == 0) eng->text_parse_end = eng->text_used;
+    else eng->text_used = eng->text_parse_end;
     eng->hover_node = hover_node;
     eng->css_var_cnt = 0;
 
@@ -1898,18 +1981,18 @@ void web_compute_styles(WebEngine *eng, i32 hover_node) {
         steps++;
     }
 
-    /* Iterative pre-order DFS traversal (zero recursion risk on 64 KiB stack) */
-    i16 stack[WEB_MAX_DEPTH];
-    u32 sp = 0;
-    stack[sp++] = 0;
-    while (sp > 0) {
-        i16 cur = stack[--sp];
+    /* O(1)-space parent-pointer pre-order DFS (never drops siblings on wide DOMs) */
+    i16 cur = 0;
+    while (cur >= 0 && (u32)cur < eng->node_cnt) {
         compute_node_style(eng, cur);
-        /* Push children in reverse order so first_child is processed first */
-        i16 ch = eng->nodes[cur].last_child;
-        while (ch >= 0 && sp < WEB_MAX_DEPTH) {
-            stack[sp++] = ch;
-            ch = eng->nodes[ch].prev_sib;
+        if (eng->nodes[cur].first_child >= 0) {
+            cur = eng->nodes[cur].first_child;
+        } else {
+            while (cur >= 0 && eng->nodes[cur].next_sib < 0) {
+                cur = eng->nodes[cur].parent;
+            }
+            if (cur >= 0) cur = eng->nodes[cur].next_sib;
         }
     }
+    eng->text_style_end = eng->text_used;
 }

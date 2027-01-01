@@ -260,6 +260,8 @@ typedef struct {
 
 typedef bool (*Fat32WalkCb)(const Fat32WalkEntry *ent, void *arg);
 
+static u8 lfn_checksum(const u8 short11[11]);
+
 static bool fat32_walk_dir(const Fat32Vol *vol, u32 dir_cluster, Fat32WalkCb cb, void *arg) {
     if (dir_cluster < 2U) return false;
     u8 *cbuf = (u8 *)kzalloc(vol->cluster_bytes);
@@ -267,6 +269,8 @@ static bool fat32_walk_dir(const Fat32Vol *vol, u32 dir_cluster, Fat32WalkCb cb,
 
     char lfn[64];
     bool has_lfn = false;
+    u8 lfn_csum = 0;
+    u8 lfn_expect_seq = 0;
     u32 lfn_run = 0;
     memset(lfn, 0, sizeof(lfn));
 
@@ -284,6 +288,8 @@ static bool fat32_walk_dir(const Fat32Vol *vol, u32 dir_cluster, Fat32WalkCb cb,
             }
             if (e[0] == 0xE5U) {
                 has_lfn = false;
+                lfn_csum = 0;
+                lfn_expect_seq = 0;
                 lfn_run = 0;
                 memset(lfn, 0, sizeof(lfn));
                 continue;
@@ -291,26 +297,47 @@ static bool fat32_walk_dir(const Fat32Vol *vol, u32 dir_cluster, Fat32WalkCb cb,
             u8 attr = e[11];
             if (attr == 0x0FU) {
                 u8 seq = e[0];
+                u8 idx = (u8)(seq & 0x3FU);
                 if (seq & 0x40U) {
                     memset(lfn, 0, sizeof(lfn));
-                    has_lfn = true;
+                    if (idx >= 1U && idx <= 20U) {
+                        has_lfn = true;
+                        lfn_csum = e[13];
+                        lfn_expect_seq = (u8)(idx - 1U);
+                        lfn_run = 0;
+                    } else {
+                        has_lfn = false;
+                        lfn_csum = 0;
+                        lfn_expect_seq = 0;
+                        lfn_run = 0;
+                    }
+                } else if (!has_lfn || idx == 0U || idx != lfn_expect_seq || e[13] != lfn_csum) {
+                    has_lfn = false;
+                    lfn_csum = 0;
+                    lfn_expect_seq = 0;
                     lfn_run = 0;
+                    continue;
+                } else {
+                    lfn_expect_seq = (u8)(idx - 1U);
                 }
-                u8 idx = (u8)(seq & 0x3FU);
-                if (idx >= 1U && idx <= 5U && has_lfn) {
-                    static const int o1[5] = { 1, 3, 5, 7, 9 };
-                    static const int o2[6] = { 14, 16, 18, 20, 22, 24 };
-                    static const int o3[2] = { 28, 30 };
-                    int base = ((int)idx - 1) * 13;
-                    lfn_append_utf16(lfn, base, e, o1, 5);
-                    lfn_append_utf16(lfn, base + 5, e, o2, 6);
-                    lfn_append_utf16(lfn, base + 11, e, o3, 2);
+                if (has_lfn) {
                     lfn_run++;
+                    if (idx >= 1U && idx <= 5U) {
+                        static const int o1[5] = { 1, 3, 5, 7, 9 };
+                        static const int o2[6] = { 14, 16, 18, 20, 22, 24 };
+                        static const int o3[2] = { 28, 30 };
+                        int base = ((int)idx - 1) * 13;
+                        lfn_append_utf16(lfn, base, e, o1, 5);
+                        lfn_append_utf16(lfn, base + 5, e, o2, 6);
+                        lfn_append_utf16(lfn, base + 11, e, o3, 2);
+                    }
                 }
                 continue;
             }
             if (attr & 0x08U) {
                 has_lfn = false;
+                lfn_csum = 0;
+                lfn_expect_seq = 0;
                 lfn_run = 0;
                 memset(lfn, 0, sizeof(lfn));
                 continue;
@@ -318,14 +345,17 @@ static bool fat32_walk_dir(const Fat32Vol *vol, u32 dir_cluster, Fat32WalkCb cb,
 
             Fat32WalkEntry we;
             memset(&we, 0, sizeof(we));
-            if (has_lfn && lfn[0]) {
+            bool lfn_ok = has_lfn && lfn_expect_seq == 0U && lfn_csum == lfn_checksum(e);
+            if (lfn_ok && lfn[0]) {
                 strncpy(we.name, lfn, sizeof(we.name) - 1);
                 we.lfn_count = lfn_run;
             } else {
                 decode_short_name(e, we.name, sizeof(we.name));
-                we.lfn_count = 0;
+                we.lfn_count = lfn_ok ? lfn_run : 0U;
             }
             has_lfn = false;
+            lfn_csum = 0;
+            lfn_expect_seq = 0;
             lfn_run = 0;
             memset(lfn, 0, sizeof(lfn));
 
@@ -589,6 +619,7 @@ static bool fat32_insert_dir_entries(Fat32Vol *vol, u32 dir_cluster,
 
     u32 cur = dir_cluster & 0x0FFFFFFFU;
     u32 prev = cur;
+    bool at_eoc = false;
     for (u32 hop = 0; hop < 256U && cur >= 2U && cur < max_c; hop++) {
         if (!blk_read_bytes(vol->dev, cluster_byte_off(vol, cur), cbuf, vol->cluster_bytes)) {
             kfree(cbuf);
@@ -619,7 +650,14 @@ static bool fat32_insert_dir_entries(Fat32Vol *vol, u32 dir_cluster,
         }
         prev = cur;
         u32 nxt = fat32_next_cluster(vol, cur);
-        if (nxt >= 0x0FFFFFF8U || nxt < 2U) break;
+        if (nxt >= 0x0FFFFFF8U) {
+            at_eoc = true;
+            break;
+        }
+        if (nxt < 2U || nxt >= max_c) {
+            at_eoc = false;
+            break;
+        }
         bool patched = false;
         for (u32 j = 0; j < per_clus; j++) {
             if (cbuf[j * 32U] == 0x00U) {
@@ -635,6 +673,10 @@ static bool fat32_insert_dir_entries(Fat32Vol *vol, u32 dir_cluster,
         cur = nxt;
     }
 
+    if (!at_eoc) {
+        kfree(cbuf);
+        return false;
+    }
     /* Directory full — allocate and link a new zeroed cluster */
     if (need > per_clus) {
         kfree(cbuf);
@@ -873,6 +915,7 @@ bool fat32_mount_ctx(BlkDevice *dev, u64 part_byte_off, u64 part_size_bytes, Fat
     u32 fatsz32 = le32(bpb + 36);
     u32 root_clus = le32(bpb + 44);
     u32 fsinfo = le16(bpb + 48);
+    u16 bk_boot_sec = le16(bpb + 50);
 
     char bpb_label[16];
     trim_copy(bpb_label, bpb + 71, 11, sizeof(bpb_label));
@@ -912,6 +955,7 @@ bool fat32_mount_ctx(BlkDevice *dev, u64 part_byte_off, u64 part_size_bytes, Fat
     out->fat_sz_sectors = fatsz32;
     out->root_cluster = root_clus;
     out->fsinfo_sector = fsinfo;
+    out->bk_boot_sec = bk_boot_sec;
     out->fat_byte_off = part_byte_off + (u64)resv * (u64)bps;
     out->data_byte_off = part_byte_off + (u64)data_start_sec * (u64)bps;
     out->total_clusters = tot_clus;
@@ -1189,12 +1233,18 @@ static i64 fat32_write_file_locked(Fat32Vol *vol, const char *path, u32 offset, 
     }
 
     u32 max_c = vol->total_clusters + 2U;
-    u32 needed_clus = (end_pos + vol->cluster_bytes - 1U) / vol->cluster_bytes;
+    u64 needed_clus_u64 = ((u64)end_pos + (u64)vol->cluster_bytes - 1ULL) / (u64)vol->cluster_bytes;
+    if (needed_clus_u64 > (u64)vol->total_clusters) {
+        (void)fat32_fat_flush(vol);
+        return OLIVE_ERR_FULL;
+    }
+    u32 needed_clus = (u32)needed_clus_u64;
     if (ent.first_cluster < 2U) {
         u32 nc = fat32_alloc_cluster(vol, offset > 0);
         if (nc == 0) { (void)fat32_fat_flush(vol); return OLIVE_ERR_FULL; }
         ent.first_cluster = nc;
         if (!fat32_update_short_entry(vol, ent.entry_cluster, ent.entry_off, ent.first_cluster, ent.size)) {
+            fat32_free_chain(vol, nc);
             (void)fat32_fat_flush(vol);
             return OLIVE_ERR_FAULT;
         }
@@ -1262,7 +1312,15 @@ static i64 fat32_write_file_locked(Fat32Vol *vol, const char *path, u32 offset, 
         if (chunk > len - done) chunk = len - done;
         if (!blk_write_bytes(vol->dev, cluster_byte_off(vol, run_start) + in_off, data + done, chunk)) {
             (void)fat32_fat_flush(vol);
-            return done > 0 ? (i64)done : OLIVE_ERR_FAULT;
+            if (done > 0) {
+                u32 part_end = offset + done;
+                if (part_end > ent.size) {
+                    (void)fat32_update_short_entry(vol, ent.entry_cluster, ent.entry_off,
+                                                   ent.first_cluster, part_end);
+                }
+                return (i64)done;
+            }
+            return OLIVE_ERR_FAULT;
         }
         done += chunk;
         in_off = 0;
@@ -1443,15 +1501,37 @@ static i64 fat32_rename_locked(Fat32Vol *vol, const char *old_path, const char *
     FindCtx nfc;
     memset(&nfc, 0, sizeof(nfc));
     nfc.want = nb;
-    if (fat32_walk_dir(vol, np_clus, find_cb, &nfc) && nfc.found) {
+    bool has_dst = fat32_walk_dir(vol, np_clus, find_cb, &nfc) && nfc.found;
+    if (has_dst) {
+        if (op_clus == np_clus &&
+            nfc.ent.entry_cluster == ofc.ent.entry_cluster &&
+            nfc.ent.entry_off == ofc.ent.entry_off) {
+            return OLIVE_OK;
+        }
         if (nfc.ent.is_dir) return OLIVE_ERR_BUSY;
-        fat32_mark_entries_deleted(vol, np_clus, nfc.ent.entry_cluster, nfc.ent.entry_off, nfc.ent.lfn_count);
-        if (nfc.ent.first_cluster >= 2U) fat32_free_chain(vol, nfc.ent.first_cluster);
+    }
+
+    /* Prevent moving a directory into a subdirectory of itself */
+    if (ofc.ent.is_dir && ofc.ent.first_cluster >= 2U && op_clus != np_clus) {
+        u32 anc = np_clus;
+        for (u32 hop = 0; hop < 128U && anc >= 2U && anc != vol->root_cluster; hop++) {
+            if (anc == ofc.ent.first_cluster) return OLIVE_ERR_INVAL;
+            u8 dd[32];
+            u64 off = cluster_byte_off(vol, anc) + 32ULL;
+            if (!blk_read_bytes(vol->dev, off, dd, 32)) break;
+            u32 parent = (((u32)le16(dd + 20) << 16) | (u32)le16(dd + 26)) & 0x0FFFFFFFU;
+            if (parent == 0U || parent == anc) break;
+            anc = parent;
+        }
     }
 
     if (!fat32_create_entry(vol, np_clus, nb, ofc.ent.attr, ofc.ent.first_cluster, ofc.ent.size, NULL)) {
         (void)fat32_fat_flush(vol);
         return OLIVE_ERR_FULL;
+    }
+    if (has_dst) {
+        fat32_mark_entries_deleted(vol, np_clus, nfc.ent.entry_cluster, nfc.ent.entry_off, nfc.ent.lfn_count);
+        if (nfc.ent.first_cluster >= 2U) fat32_free_chain(vol, nfc.ent.first_cluster);
     }
     fat32_mark_entries_deleted(vol, op_clus, ofc.ent.entry_cluster, ofc.ent.entry_off, ofc.ent.lfn_count);
 
@@ -1501,8 +1581,8 @@ i64 fat32_sync(Fat32Vol *vol) {
         if (!blk_write_bytes(vol->dev, off, fsi, 512)) {
             fsi_ok = false;
         }
-        if (vol->fsinfo_sector == 1U && vol->reserved_sectors >= 8U) {
-            u64 boff = vol->part_byte_off + 7ULL * (u64)vol->bytes_per_sector;
+        if (vol->bk_boot_sec > 0U && (u32)vol->bk_boot_sec + 1U < vol->reserved_sectors) {
+            u64 boff = vol->part_byte_off + (u64)(vol->bk_boot_sec + 1U) * (u64)vol->bytes_per_sector;
             if (!blk_write_bytes(vol->dev, boff, fsi, 512)) {
                 fsi_ok = false;
             }
@@ -1760,6 +1840,7 @@ bool fat32_selftest(void) {
     f1[11] = 0x20;
     wr16(f1 + 26, 3);
     wr32(f1 + 28, 12);
+    lfn[13] = lfn_checksum(f1);
 
     u8 *sd = root + 64;
     memcpy(sd, "DOCS       ", 11);

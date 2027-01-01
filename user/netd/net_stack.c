@@ -29,6 +29,7 @@ static u32  g_udp_len = 0;
 static bool g_udp_got = false;
 
 static TcpConn *g_active_tcp = NULL;
+static bool g_in_arp_lookup = false;
 
 static u16 ip_checksum(const u8 *data, usize len) {
     u32 sum = 0;
@@ -170,7 +171,9 @@ static bool arp_lookup(u32 ip, u8 out_mac[6]) {
         eth_send(bcast, 0x0806, pkt, 28);
         u64 dl = sys_get_time_ns() + 250000000ULL;
         while (sys_get_time_ns() < dl) {
+            g_in_arp_lookup = true;
             net_poll_once(15);
+            g_in_arp_lookup = false;
             for (int i = 0; i < 8; i++) {
                 if (g_arp[i].valid && g_arp[i].ip == target) {
                     n_memcpy(out_mac, g_arp[i].mac, 6);
@@ -422,7 +425,7 @@ static void net_process_frame(const u8 *frame, usize n) {
         if (proto == 1 && l4_len >= 8) { /* ICMP */
             if (l4[0] == 0 && g_icmp_wait && be16(l4 + 4) == g_icmp_id && be16(l4 + 6) == g_icmp_seq) {
                 g_icmp_got = true;
-            } else if (l4[0] == 8 && g_net.ip != 0) {
+            } else if (l4[0] == 8 && g_net.ip != 0 && !g_in_arp_lookup) {
                 u8 rep[1480];
                 if (l4_len <= sizeof(rep)) {
                     n_memcpy(rep, l4, l4_len);
@@ -444,7 +447,7 @@ static void net_process_frame(const u8 *frame, usize n) {
                 g_udp_len = (u32)copy;
                 g_udp_got = true;
             }
-        } else if (proto == 6) { /* TCP */
+        } else if (proto == 6 && !g_in_arp_lookup) { /* TCP */
             tcp_handle_rx(sip, l4, l4_len);
         }
     }
@@ -462,9 +465,9 @@ void net_poll_once(u64 timeout_ms) {
             net_process_frame(frame, (usize)nb);
         }
     }
-    if (g_active_tcp && g_active_tcp->open && g_active_tcp->ack_pending > 0) {
-        tcp_emit(g_active_tcp, 0x10 /* ACK */, NULL, 0);
+    if (!g_in_arp_lookup && g_active_tcp && g_active_tcp->open && g_active_tcp->ack_pending > 0) {
         g_active_tcp->ack_pending = 0;
+        tcp_emit(g_active_tcp, 0x10 /* ACK */, NULL, 0);
     }
 }
 
@@ -777,7 +780,8 @@ i64 tcp_send(TcpConn *c, const u8 *data, usize len) {
 i64 tcp_recv(TcpConn *c, u8 *out, usize max_len, u32 timeout_ms) {
     u64 dl = sys_get_time_ns() + (u64)timeout_ms * 1000000ULL;
     while (c->rx_count == 0) {
-        if (!c->open || c->peer_fin || c->rst) return 0;
+        if (c->rst && !c->peer_fin) return -1;
+        if (!c->open || c->peer_fin) return 0;
         if (sys_get_time_ns() >= dl) return -2; /* timeout */
         tcp_maybe_retransmit(c);
         net_poll_once(10);

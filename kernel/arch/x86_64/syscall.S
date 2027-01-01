@@ -27,6 +27,7 @@ syscall_entry:
 
     mov %rsp, %rdi
     cld
+    sti
     call syscall_dispatch
     /* Return value is in %rax; skip saved rax slot */
     addq $8, %rsp

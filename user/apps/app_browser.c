@@ -198,6 +198,14 @@ static bool ensure_arenas(void) {
     return true;
 }
 
+static void clamp_scroll(void) {
+    if (g_scroll < 0) g_scroll = 0;
+    i32 view_h = g_h - BR_TOOLBAR_H - BR_FOOTER_H;
+    i32 ch = g_eng ? g_eng->content_h : 0;
+    i32 max_s = (view_h > 0 && ch > view_h) ? (ch - view_h) : 0;
+    if (g_scroll > max_s) g_scroll = max_s;
+}
+
 static void br_relayout(void) {
     if (!g_eng || !g_has_page) return;
     bool dark = !g_th->is_light;
@@ -214,6 +222,7 @@ static void br_relayout(void) {
     }
     web_compute_styles(g_eng, g_hover_node);
     web_layout_and_paint(g_eng, br_measure_text, NULL);
+    clamp_scroll();
     g_last_theme_dark = dark ? 1 : 0;
     if (g_eng->title[0]) {
         char sub[24];
@@ -241,7 +250,7 @@ static void set_page_html(const char *html, usize len, bool fetch_ext_css) {
         if (n > WEB_MAX_EXT_SHEETS) n = WEB_MAX_EXT_SHEETS;
         for (u32 i = 0; i < n; i++) {
             char abs_url[256];
-            web_resolve_url(g_url, g_eng->ext_sheets[i], abs_url, sizeof(abs_url));
+            web_resolve_url(g_eng->base_href, g_eng->ext_sheets[i], abs_url, sizeof(abs_url));
             if (u_strncmp(abs_url, "http://", 7) != 0 && u_strncmp(abs_url, "https://", 8) != 0) continue;
             OliveHttpResp *r = (OliveHttpResp *)g_fetch_va;
             if (rpc_net_fetch_vmo(abs_url, g_fetch_vmo, r) && r->status_code == 200 && r->body_len > 0) {
@@ -303,7 +312,7 @@ static void navigate_internal(const char *raw_url, bool push_hist) {
     else if (raw_url[0] == '#') {
         if (g_eng) {
             i32 ay = web_find_anchor_y(g_eng, raw_url + 1);
-            if (ay >= 0) g_scroll = ay;
+            if (ay >= 0) { g_scroll = ay; clamp_scroll(); }
         }
         return;
     } else if (u_strncmp(raw_url, "olive://", 8) == 0 || u_strncmp(raw_url, "file://", 7) == 0 ||
@@ -313,6 +322,24 @@ static void navigate_internal(const char *raw_url, bool push_hist) {
         a_strcpy(url, "https://", sizeof(url));
         usize ul = u_strlen(url);
         a_strcpy(url + ul, raw_url, sizeof(url) - ul);
+    }
+
+    /* Handle same-page #fragment navigation without re-fetching */
+    {
+        const char *hash = NULL;
+        for (usize k = 0; url[k]; k++) {
+            if (url[k] == '#') { hash = url + k; break; }
+        }
+        if (hash) {
+            usize base_len = (usize)(hash - url);
+            usize cur_len = 0;
+            while (g_url[cur_len] && g_url[cur_len] != '#') cur_len++;
+            if (base_len == cur_len && u_strncmp(url, g_url, base_len) == 0 && g_has_page && g_eng) {
+                i32 ay = web_find_anchor_y(g_eng, hash + 1);
+                if (ay >= 0) { g_scroll = ay; clamp_scroll(); }
+                return;
+            }
+        }
     }
 
     a_strcpy(g_url, url, sizeof(g_url));
@@ -454,22 +481,43 @@ static void br_draw(i32 w, i32 h) {
     if (view_h < 20) view_h = 20;
     agfx_set_clip((ARect){ 0, view_y, w - 8, view_h });
     if (g_eng) {
+        ARect cur_clip = { 0, view_y, w - 8, view_h };
         ARect clip_stack[8];
-        int csp = 0;
+        int clip_depth = 0;
         for (u32 i = 0; i < g_eng->dl_cnt; i++) {
             const WebDisplayCmd *c = &g_eng->dl[i];
             i32 dy = view_y + c->y - g_scroll;
             if (c->kind == WEB_DL_CLIP_PUSH) {
-                if (csp < 8) clip_stack[csp++] = (ARect){ 0, view_y, w - 8, view_h };
-                agfx_set_clip((ARect){ c->x, dy, c->w, c->h });
+                if (clip_depth < 8) {
+                    clip_stack[clip_depth] = cur_clip;
+                    i32 nx0 = c->x > cur_clip.x ? c->x : cur_clip.x;
+                    i32 ny0 = dy > cur_clip.y ? dy : cur_clip.y;
+                    i32 nx1 = (c->x + c->w) < (cur_clip.x + cur_clip.w) ? (c->x + c->w) : (cur_clip.x + cur_clip.w);
+                    i32 ny1 = (dy + c->h) < (cur_clip.y + cur_clip.h) ? (dy + c->h) : (cur_clip.y + cur_clip.h);
+                    cur_clip = (ARect){ nx0, ny0, nx1 > nx0 ? (nx1 - nx0) : 0, ny1 > ny0 ? (ny1 - ny0) : 0 };
+                    agfx_set_clip(cur_clip);
+                }
+                clip_depth++;
                 continue;
             }
             if (c->kind == WEB_DL_CLIP_POP) {
-                if (csp > 0) { csp--; agfx_set_clip(clip_stack[csp]); }
-                else agfx_set_clip((ARect){ 0, view_y, w - 8, view_h });
+                if (clip_depth > 0) {
+                    clip_depth--;
+                    if (clip_depth < 8) {
+                        cur_clip = clip_stack[clip_depth];
+                        agfx_set_clip(cur_clip);
+                    }
+                } else {
+                    cur_clip = (ARect){ 0, view_y, w - 8, view_h };
+                    agfx_set_clip(cur_clip);
+                }
                 continue;
             }
-            if (c->kind != WEB_DL_LINE && (dy + c->h < view_y - 4 || dy > view_y + view_h + 4)) continue;
+            if (c->kind == WEB_DL_CIRCLE) {
+                if (dy + c->r < view_y - 4 || dy - c->r > view_y + view_h + 4) continue;
+            } else if (c->kind != WEB_DL_LINE && (dy + c->h < view_y - 4 || dy > view_y + view_h + 4)) {
+                continue;
+            }
             u32 col = apply_opacity(c->color, c->opacity);
             switch (c->kind) {
             case WEB_DL_RECT:
@@ -571,6 +619,7 @@ static void br_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u3
                 g_hist_pos--;
                 navigate_internal(g_hist[g_hist_pos].url, false);
                 g_scroll = g_hist[g_hist_pos].scroll;
+                clamp_scroll();
             }
             return;
         }
@@ -580,6 +629,7 @@ static void br_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u3
                 g_hist_pos++;
                 navigate_internal(g_hist[g_hist_pos].url, false);
                 g_scroll = g_hist[g_hist_pos].scroll;
+                clamp_scroll();
             }
             return;
         }
@@ -602,6 +652,7 @@ static void br_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u3
             if (ct->kind == WEB_CTRL_DETAILS && web_toggle_details(g_eng, ct->node_idx)) {
                 web_compute_styles(g_eng, g_hover_node);
                 web_layout_and_paint(g_eng, br_measure_text, NULL);
+                clamp_scroll();
                 return;
             }
             if ((ct->kind == WEB_CTRL_CHECKBOX || ct->kind == WEB_CTRL_RADIO) &&
@@ -609,6 +660,7 @@ static void br_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u3
                 g_eng->nodes[ct->node_idx].checked = g_eng->nodes[ct->node_idx].checked ? 0 : 1;
                 web_compute_styles(g_eng, g_hover_node);
                 web_layout_and_paint(g_eng, br_measure_text, NULL);
+                clamp_scroll();
                 return;
             }
             return;
@@ -617,9 +669,13 @@ static void br_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u3
 
     i32 li = web_hit_test_link(g_eng, doc_x, doc_y);
     if (li >= 0) {
-        char target[256];
-        web_resolve_url(g_eng->base_href, g_eng->links[li].href, target, sizeof(target));
-        navigate_internal(target, true);
+        if (g_eng->links[li].href[0] == '#') {
+            navigate_internal(g_eng->links[li].href, false);
+        } else {
+            char target[256];
+            web_resolve_url(g_eng->base_href, g_eng->links[li].href, target, sizeof(target));
+            navigate_internal(target, true);
+        }
     }
 }
 

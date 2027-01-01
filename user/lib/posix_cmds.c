@@ -2031,7 +2031,7 @@ bool psh_is_builtin_or_util(const char *name) {
         "head", "tail", "wc", "grep", "egrep", "fgrep", "sed", "cut", "tr",
         "sort", "uniq", "tee", "nl", "rev", "tac", "fold", "hexdump", "od", "xxd",
         "strings", "seq", "yes", "xargs", "awk", "base64",
-        "uname", "hostname", "whoami", "id", "nproc", "free", "uptime", "date",
+        "uname", "hostname", "whoami", "id", "nproc", "free", "uptime", "date", "timedatectl", "tz",
         "dmesg", "reboot", "poweroff", "shutdown",
         "man", "apropos", "whatis", "vi", "view", "ex", "cc", "occ",
         NULL

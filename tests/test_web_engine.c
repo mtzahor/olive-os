@@ -160,11 +160,107 @@ static void test_layout_flex_grid_table_details(void) {
     printf("  [PASS] Flexbox, Grid (1fr/2fr), Table, Links & <details> toggle\n");
 }
 
+static void run_doc(WebEngine *e, const char *html, i32 w, i32 h, bool dark) {
+    web_engine_reset(e, w, h, dark);
+    web_css_load_ua(e);
+    web_parse_html(e, html, strlen(html));
+    for (u32 i = 0; i < e->inline_sheet_cnt; i++) {
+        web_parse_css(e, e->text_pool + e->inline_sheets[i].off, e->inline_sheets[i].len, 1);
+    }
+    web_compute_styles(e, WEB_NODE_NONE);
+    web_layout_and_paint(e, NULL, NULL);
+}
+
+static void test_bugfix_regressions(void) {
+    WebEngine *e = (WebEngine *)malloc(sizeof(WebEngine));
+    assert(e != NULL);
+
+    /* 1. Malformed minmax(), calc(+10px), calc(min()+10px), calc(100px - -20px),
+     *    deeply nested :is(:is(...)), short nested @-rule, and comment tail */
+    const char *edge_html =
+        "<!DOCTYPE html><html><head><style>"
+        ".mm{display:grid;grid-template-columns:minmax(100px,}"
+        ".c1{width:calc(+10px)}.c2{width:calc(min(100px,200px) + 10px)}.c3{width:calc(100px - -20px)}"
+        ":is(:is(:is(:is(:is(:is(:is(:is(:is(:is(div)))))))))){color:red}"
+        ".a{@x{}}"
+        "@layer base, theme;"
+        "@layer theme{.lay{color:#445566}}"
+        "@layer base{.lay{color:#112233}}"
+        ".nth p:nth-child(2n + 1){color:#00aa00}"
+        ".m1{margin:10px 0}.m2{margin:10px 0}"
+        ".hov:hover{color:#ff0000}"
+        "</style></head><body>"
+        "<div id='mm' class='mm'><p>ok</p></div>"
+        "<div id='c1' class='c1'></div><div id='c2' class='c2'></div><div id='c3' class='c3'></div>"
+        "<div id='lay' class='lay'>layer</div>"
+        "<div class='nth'><p id='n1'>1</p><p id='n2'>2</p><p id='n3'>3</p></div>"
+        "<div id='m1' class='m1'>A</div><div id='m2' class='m2'>B</div>"
+        "<div id='hov' class='hov'>Hover me</div>"
+        "<!--ok-->ab"
+        "</body></html>";
+    run_doc(e, edge_html, 800, 600, false);
+
+    assert(e->styles[find_node_by_id(e, "c1")].width.val == 10);
+    assert(e->styles[find_node_by_id(e, "c2")].width.val == 110);
+    assert(e->styles[find_node_by_id(e, "c3")].width.val == 120);
+
+    /* @layer order: theme (index 1) overrides base (index 0) even when theme appears earlier */
+    assert(e->styles[find_node_by_id(e, "lay")].color == WEB_RGB(0x44, 0x55, 0x66));
+
+    /* :nth-child(2n + 1) matches 1st and 3rd, not 2nd */
+    assert(e->styles[find_node_by_id(e, "n1")].color == WEB_RGB(0x00, 0xaa, 0x00));
+    assert(e->styles[find_node_by_id(e, "n2")].color != WEB_RGB(0x00, 0xaa, 0x00));
+    assert(e->styles[find_node_by_id(e, "n3")].color == WEB_RGB(0x00, 0xaa, 0x00));
+
+    /* Vertical sibling margin collapse: m1 (mb=10) and m2 (mt=10) have 10px gap, not 0px */
+    i32 m1b = e->nodes[find_node_by_id(e, "m1")].box_idx;
+    i32 m2b = e->nodes[find_node_by_id(e, "m2")].box_idx;
+    assert(m1b >= 0 && m2b >= 0);
+    assert(e->boxes[m2b].y == e->boxes[m1b].y + e->boxes[m1b].h + 10);
+
+    /* Pre-order hit testing returns deepest element (#hov), not <html> */
+    i32 hov_id = find_node_by_id(e, "hov");
+    i32 hov_b = e->nodes[hov_id].box_idx;
+    assert(hov_b >= 0);
+    assert(web_hit_test_node(e, e->boxes[hov_b].x + 2, e->boxes[hov_b].y + 2) == hov_id);
+
+    /* Repeated relayouts do not leak text_pool */
+    u32 base_used = e->text_used;
+    for (int i = 0; i < 50; i++) {
+        web_compute_styles(e, (i & 1) ? hov_id : WEB_NODE_NONE);
+        web_layout_and_paint(e, NULL, NULL);
+    }
+    assert(e->text_used == base_used);
+
+    /* Wide DOM (>50 children) styles every child including the first */
+    static char wide[8192];
+    size_t wp = 0;
+    wp += (size_t)snprintf(wide + wp, sizeof(wide) - wp,
+                           "<!DOCTYPE html><html><head><style>.w{color:#223344}</style></head><body>");
+    for (int i = 0; i < 60; i++) {
+        wp += (size_t)snprintf(wide + wp, sizeof(wide) - wp, "<div id='w%d' class='w'>%d</div>", i, i);
+    }
+    wp += (size_t)snprintf(wide + wp, sizeof(wide) - wp, "</body></html>");
+    run_doc(e, wide, 800, 600, false);
+    assert(e->styles[find_node_by_id(e, "w0")].opacity == 255);
+    assert(e->styles[find_node_by_id(e, "w0")].color == WEB_RGB(0x22, 0x33, 0x44));
+    assert(e->styles[find_node_by_id(e, "w59")].color == WEB_RGB(0x22, 0x33, 0x44));
+
+    /* Query-relative URL resolution */
+    char uout[256];
+    web_resolve_url("https://example.com/list", "?page=2", uout, sizeof(uout));
+    assert(strcmp(uout, "https://example.com/list?page=2") == 0);
+
+    free(e);
+    printf("  [PASS] Bugfix regressions (calc/minmax/:is/@layer/:nth/margin/hover/pool/wide-DOM/URL)\n");
+}
+
 int main(void) {
     printf("[WEB-TEST] Running HTML5 + CSS3/CSS4 engine unit tests...\n");
     test_html5_parser_and_entities();
     test_css_cascade_vars_color_media();
     test_layout_flex_grid_table_details();
+    test_bugfix_regressions();
     printf("[WEB-TEST] ALL CHECKS PASSED\n");
     return 0;
 }

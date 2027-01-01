@@ -622,32 +622,32 @@ i64 xe_bcs_bench(OliveGpuBenchResult *out) {
     if (g_bcs.ready && g_bcs.bencha_pages && g_bcs.benchb_pages) {
         const u32 iters = 32U;
         const u32 pat = 0xFF7CA854U;
-        u64 flags = spin_lock_irqsave(&g_bcs.lock);
         u32 cmds[10];
 
         u64 t0 = timer_now_ns();
         for (u32 i = 0; i < iters; i++) {
+            u64 flags = spin_lock_irqsave(&g_bcs.lock);
             usize n = xe_bcs_emit_color_blt(cmds, XE_PPGTT_BENCHA_VA, BCS_BENCH_W * 4U,
                                             0, 0, BCS_BENCH_W, BCS_BENCH_H, pat);
-            if (!bcs_submit_locked(cmds, n, 40)) {
-                spin_unlock_irqrestore(&g_bcs.lock, flags);
-                return OLIVE_ERR_AGAIN;
-            }
+            bool ok = bcs_submit_locked(cmds, n, 40);
+            if (ok) g_bcs.blit_count++;
+            spin_unlock_irqrestore(&g_bcs.lock, flags);
+            if (!ok) return OLIVE_ERR_AGAIN;
         }
         u64 fill_ns = timer_now_ns() - t0;
 
         t0 = timer_now_ns();
         for (u32 i = 0; i < iters; i++) {
+            u64 flags = spin_lock_irqsave(&g_bcs.lock);
             usize n = xe_bcs_emit_fast_copy(cmds, XE_PPGTT_BENCHB_VA, BCS_BENCH_W * 4U,
                                             0, 0, BCS_BENCH_W, BCS_BENCH_H,
                                             XE_PPGTT_BENCHA_VA, BCS_BENCH_W * 4U, 0, 0);
-            if (!bcs_submit_locked(cmds, n, 40)) {
-                spin_unlock_irqrestore(&g_bcs.lock, flags);
-                return OLIVE_ERR_AGAIN;
-            }
+            bool ok = bcs_submit_locked(cmds, n, 40);
+            if (ok) g_bcs.blit_count++;
+            spin_unlock_irqrestore(&g_bcs.lock, flags);
+            if (!ok) return OLIVE_ERR_AGAIN;
         }
         u64 copy_ns = timer_now_ns() - t0;
-        g_bcs.blit_count += iters * 2ULL;
 
         xe_clflush_range(phys_to_virt(g_bcs.benchb_pages[0]), 64);
         xe_clflush_range(phys_to_virt(g_bcs.benchb_pages[BCS_BENCH_PAGES - 1]), PAGE_SIZE);
@@ -661,6 +661,7 @@ i64 xe_bcs_bench(OliveGpuBenchResult *out) {
         u32 fill_mbs = (u32)((total_b * 1000000ULL) / (fill_us * 1048576ULL));
         u32 copy_mbs = (u32)((total_b * 1000000ULL) / (copy_us * 1048576ULL));
 
+        u64 flags = spin_lock_irqsave(&g_bcs.lock);
         g_bcs.last_fill_mbs = fill_mbs;
         g_bcs.last_copy_mbs = copy_mbs;
         spin_unlock_irqrestore(&g_bcs.lock, flags);

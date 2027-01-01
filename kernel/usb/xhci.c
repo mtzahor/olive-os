@@ -393,14 +393,20 @@ static bool ep0_control(XhciCtrl *c, u8 slot, XhciTrb *ring, u64 ring_phys, u32 
         ep0_push(ring, ring_phys, enq, cyc, data_phys, len, (TRB_DATA << 10) | dir);
     }
     u32 sdir = (len > 0 && (req_type & 0x80)) ? 0 : (1U << 16);
+    u64 status_trb_phys = ring_phys + (u64)(*enq) * sizeof(XhciTrb);
     ep0_push(ring, ring_phys, enq, cyc, 0, 0,
              (TRB_STATUS << 10) | sdir | (1U << 5) /* IOC */);
     __asm__ volatile("mfence" ::: "memory");
     ring_doorbell(c, slot, 1);
 
     XhciTrb ev;
-    if (!wait_event(c, TRB_TRANSFER_EVENT, slot, &ev, 500)) return false;
+    if (!wait_transfer_event(c, slot, 1, &ev, 500)) return false;
     u8 cc = (u8)((ev.status >> 24) & 0xFF);
+    if (cc == 13 && len > 0 && ev.param != status_trb_phys) {
+        /* Short packet on Data stage: consume the trailing Status stage IOC event */
+        if (!wait_transfer_event(c, slot, 1, &ev, 500)) return false;
+        cc = (u8)((ev.status >> 24) & 0xFF);
+    }
     if (cc == 1 || cc == 13) return true;
 
     /* Recover halted EP0 on STALL (cc == 6) so subsequent transfers succeed */
@@ -706,7 +712,8 @@ static bool msc_scsi_read_locked(MscDev *m, const u8 *cdb, u8 cdb_len,
 static bool msc_blk_write(void *ctx, u64 lba, u32 count, const void *buf) {
     MscDev *m = (MscDev *)ctx;
     XhciCtrl *c = m->ctrl;
-    if (!m->active || !c || lba > 0xFFFFFFFFULL) return false;
+    if (!m->active || !c || count == 0 || lba > 0xFFFFFFFFULL ||
+        (u64)count > (0x100000000ULL - lba)) return false;
     u32 max_per_cmd = PAGE_SIZE / m->sector_size;
     if (max_per_cmd == 0) return false;
 
@@ -778,7 +785,8 @@ static bool msc_blk_flush(void *ctx) {
 static bool msc_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
     MscDev *m = (MscDev *)ctx;
     XhciCtrl *c = m->ctrl;
-    if (!m->active || !c || lba > 0xFFFFFFFFULL) return false;
+    if (!m->active || !c || count == 0 || lba > 0xFFFFFFFFULL ||
+        (u64)count > (0x100000000ULL - lba)) return false;
     u32 max_per_cmd = PAGE_SIZE / m->sector_size;
     if (max_per_cmd == 0) return false;
 

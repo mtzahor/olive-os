@@ -991,9 +991,15 @@ static void handle_visual_op(ViEditor *ed, char op) {
         vi_yank_range(ed, r0, r1, true);
         vi_set_status_fmt(ed, "", r1 - r0 + 1, " lines yanked", false);
     } else if (op == 'd' || op == 'c') {
-        vi_delete_lines(ed, r0, r1 - r0 + 1);
+        i32 orig_count = ed->line_count;
+        i32 del_n = r1 - r0 + 1;
+        vi_delete_lines(ed, r0, del_n);
         if (op == 'c' && !ed->readonly) {
-            (void)vi_insert_line_raw(ed, r0, "");
+            if (orig_count > del_n) {
+                if (vi_insert_line_raw(ed, r0, "")) {
+                    vi_undo_push(ed, VI_UNDO_INSERT_LINE, r0, "");
+                }
+            }
             ed->cur_row = r0; ed->cur_col = 0;
             ed->mode = VI_MODE_INSERT;
             vi_clamp_cursor(ed);

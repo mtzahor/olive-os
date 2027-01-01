@@ -532,8 +532,12 @@ static i64 gpt_create_partition_locked(BlkDevice *dev, const OlivePartCreateReq 
         }
         end = max_end;
     } else {
+        if (req->size_mb > (~0ULL) / (1024ULL * 1024ULL)) {
+            kfree(entries);
+            return OLIVE_ERR_INVAL;
+        }
         u64 lbas = (req->size_mb * 1024ULL * 1024ULL) / (u64)lsz;
-        if (lbas < min_lbas) {
+        if (lbas < min_lbas || start > last_u || lbas > (last_u - start + 1ULL)) {
             kfree(entries);
             return OLIVE_ERR_INVAL;
         }

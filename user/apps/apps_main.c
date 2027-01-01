@@ -100,7 +100,7 @@ static bool ev_pop(OliveMsg *out) {
     return true;
 }
 
-static void send_wm_msg(u64 tag, const void *payload, usize len, u32 cap0) {
+static i64 send_wm_msg(u64 tag, const void *payload, usize len, u32 cap0) {
     OliveMsg m;
     a_memset(&m, 0, sizeof(m));
     m.tag = tag;
@@ -108,7 +108,13 @@ static void send_wm_msg(u64 tag, const void *payload, usize len, u32 cap0) {
     m.data_len = (u32)len;
     if (len > 0 && payload) a_memcpy(m.data, payload, len);
     if (cap0) { m.cap_count = 1; m.caps[0] = cap0; }
-    sys_chan_send(APP_CAP_WM_CHAN, &m);
+    i64 rc = OLIVE_ERR_FULL;
+    for (int tries = 0; tries < 200; tries++) {
+        rc = sys_chan_send(APP_CAP_WM_CHAN, &m);
+        if (rc != OLIVE_ERR_FULL) break;
+        sys_sleep_ms(1);
+    }
+    return rc;
 }
 
 void app_commit_rect(i32 x, i32 y, i32 w, i32 h) {
@@ -153,7 +159,7 @@ static bool rpc_call_mode(u32 op, const char *arg, u32 len, u32 mode, u32 cap0, 
     req.len = len;
     req.mode = mode;
     if (arg) a_strcpy(req.arg, arg, sizeof(req.arg));
-    send_wm_msg(APP_MSG_RPC_REQ, &req, sizeof(req), cap0);
+    if (send_wm_msg(APP_MSG_RPC_REQ, &req, sizeof(req), cap0) != OLIVE_OK) return false;
 
     for (;;) {
         OliveMsg m;

@@ -347,10 +347,19 @@ i64 endpoint_call(EndpointObj *ep, const OliveIpcMsg *req, OliveIpcMsg *resp) {
         spin_lock(&ep->lock);
         waitq_remove(&ep->callers, cur);
         if (ep->active_caller == cur) {
+            Thread *srv = ep->active_server;
+            bool drop_srv_ref = false;
             ep->active_caller = NULL;
             ep->active_server = NULL;
-            Thread *srv = waitq_pop(&ep->servers);
-            if (srv) sched_wake(srv);
+            if (srv && srv->active_ep == ep) {
+                srv->active_ep = NULL;
+                drop_srv_ref = true;
+            }
+            Thread *w = waitq_pop(&ep->servers);
+            if (w) sched_wake(w);
+            spin_unlock_irqrestore(&ep->lock, flags);
+            if (drop_srv_ref) cap_obj_unref(&ep->header);
+            return OLIVE_ERR_CLOSED;
         }
         spin_unlock_irqrestore(&ep->lock, flags);
         return OLIVE_ERR_CLOSED;
@@ -367,6 +376,10 @@ i64 endpoint_recv(EndpointObj *ep, OliveIpcMsg *out) {
         if (!cur || ep->closed || cur->kill_pending || (cur->proc && cur->proc->killed)) {
             spin_unlock_irqrestore(&ep->lock, flags);
             return OLIVE_ERR_CLOSED;
+        }
+        if (cur->active_ep != NULL) {
+            spin_unlock_irqrestore(&ep->lock, flags);
+            return OLIVE_ERR_BUSY;
         }
         if (!ep->active_caller) {
             Thread *caller = waitq_pop(&ep->callers);
@@ -404,7 +417,10 @@ i64 endpoint_reply(EndpointObj *ep, const OliveIpcMsg *resp) {
         return OLIVE_ERR_EMPTY;
     }
     if (ep->active_server && cur != ep->active_server) {
+        bool release_ep = (cur && cur->active_ep == ep);
+        if (release_ep) cur->active_ep = NULL;
         spin_unlock_irqrestore(&ep->lock, flags);
+        if (release_ep) cap_obj_unref(&ep->header);
         return OLIVE_ERR_ACCESS;
     }
     bool release_ep = (cur && cur->active_ep == ep);

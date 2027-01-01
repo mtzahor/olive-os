@@ -347,6 +347,8 @@ static bool parse_extensions(const DerTlv *ext_ctx, X509Cert *out) {
             DerCur sc = der_sub(&val);
             DerTlv seq;
             if (!der_read(&sc, &seq) || seq.tag != 0x30 || !der_at_end(&sc)) return false;
+            out->san_der = seq.data;
+            out->san_der_len = seq.len;
             DerCur names = der_sub(&seq);
             DerTlv gn;
             while (der_read(&names, &gn)) {
@@ -504,13 +506,32 @@ bool x509_verify_hostname(const X509Cert *leaf, const char *host) {
     usize hlen = n_strlen(host);
     u32 ip = 0;
     if (net_parse_ipv4(host, &ip)) {
+        if (leaf->san_der && leaf->san_der_len > 0) {
+            DerCur names = { .buf = leaf->san_der, .pos = 0, .end = leaf->san_der_len };
+            DerTlv gn;
+            while (der_read(&names, &gn)) {
+                if (gn.tag == 0x87 && gn.len == 4 && be32(gn.data) == ip) return true;
+            }
+            return false;
+        }
         for (u32 i = 0; i < leaf->san_ip_count; i++) {
             if (leaf->san_ip[i] == ip) return true;
         }
         return false;
     }
     /* RFC 6125: if any dNSName SAN is present, match ONLY against SANs (no CN fallback) */
-    if (leaf->san_dns_count > 0) {
+    if (leaf->san_der && leaf->san_der_len > 0) {
+        bool saw_dns = false;
+        DerCur names = { .buf = leaf->san_der, .pos = 0, .end = leaf->san_der_len };
+        DerTlv gn;
+        while (der_read(&names, &gn)) {
+            if (gn.tag == 0x82 && gn.len > 0 && gn.len < 256) {
+                saw_dns = true;
+                if (match_dns_pattern((const char *)gn.data, gn.len, host, hlen)) return true;
+            }
+        }
+        if (saw_dns) return false;
+    } else if (leaf->san_dns_count > 0) {
         for (u32 i = 0; i < leaf->san_dns_count; i++) {
             if (match_dns_pattern(leaf->san_dns[i], leaf->san_dns_len[i], host, hlen)) {
                 return true;
@@ -567,7 +588,7 @@ bool x509_verify_cert_sig(const X509Cert *cert, const X509PubKey *ik) {
         sha384_oneshot(cert->tbs_der, cert->tbs_len, digest);
         return ecdsa_p384_verify(ik->key_data, digest, cert->sig_bytes, cert->sig_len);
     case X509_SIG_ED25519:
-        if (ik->type != X509_KEY_ED25519) return false;
+        if (ik->type != X509_KEY_ED25519 || cert->sig_len != 64) return false;
         return ed25519_verify(ik->key_data, cert->tbs_der, cert->tbs_len, cert->sig_bytes);
     default:
         return false;

@@ -424,8 +424,10 @@ static void dom_add_attr(WebEngine *eng, i16 node_idx, const char *name, usize n
     if (nlen > 64) nlen = 64;
     if (dlen > 1020) dlen = 1020;
 
+    u32 noff = web_pool_add(eng, name, nlen);
+    if (noff == 0) return;
     WebAttr *a = &eng->attrs[eng->attr_cnt++];
-    a->name_off = web_pool_add(eng, name, nlen);
+    a->name_off = noff;
     a->name_len = (u16)nlen;
     a->val_off  = dlen > 0 ? web_pool_add(eng, eng->scratch_c, dlen) : 0;
     a->val_len  = (u16)(a->val_off ? dlen : 0);
@@ -528,14 +530,15 @@ void web_parse_html(WebEngine *eng, const char *html, usize len) {
         /* Comments <!-- ... --> (also handles --!>) */
         if (i + 3 < len && html[i + 1] == '!' && html[i + 2] == '-' && html[i + 3] == '-') {
             i += 4;
+            bool closed = false;
             while (i + 2 < len) {
-                if (html[i] == '-' && html[i + 1] == '-' && html[i + 2] == '>') { i += 3; break; }
+                if (html[i] == '-' && html[i + 1] == '-' && html[i + 2] == '>') { i += 3; closed = true; break; }
                 if (i + 3 < len && html[i] == '-' && html[i + 1] == '-' && html[i + 2] == '!' && html[i + 3] == '>') {
-                    i += 4; break;
+                    i += 4; closed = true; break;
                 }
                 i++;
             }
-            if (i + 2 >= len && i < len) i = len;
+            if (!closed) i = len;
             continue;
         }
 
@@ -559,6 +562,15 @@ void web_parse_html(WebEngine *eng, const char *html, usize len) {
             if (ct != WEB_TAG_UNKNOWN && nlen > 0) {
                 for (i32 k = (i32)sp - 1; k >= 1; k--) {
                     if (eng->nodes[stack[k]].tag == ct) {
+                        sp = (u32)k;
+                        break;
+                    }
+                }
+            } else if (nlen > 0) {
+                /* Pop most recent custom/unknown element within top 4 frames */
+                i32 lim = ((i32)sp > 5) ? ((i32)sp - 4) : 1;
+                for (i32 k = (i32)sp - 1; k >= lim; k--) {
+                    if (eng->nodes[stack[k]].tag == WEB_TAG_UNKNOWN) {
                         sp = (u32)k;
                         break;
                     }
@@ -639,7 +651,11 @@ void web_parse_html(WebEngine *eng, const char *html, usize len) {
         if (nd >= 0 && tag == WEB_TAG_BASE) {
             usize hl = 0;
             const char *href = web_node_attr(eng, nd, "href", &hl);
-            if (href && hl > 0) web_strcpy(eng->base_href, href, sizeof(eng->base_href));
+            if (href && hl > 0) {
+                char resolved[256];
+                web_resolve_url(eng->base_href, href, resolved, sizeof(resolved));
+                web_strcpy(eng->base_href, resolved, sizeof(eng->base_href));
+            }
         } else if (nd >= 0 && tag == WEB_TAG_LINK && eng->ext_sheet_cnt < WEB_MAX_EXT_SHEETS) {
             usize rl = 0, hl = 0;
             const char *rel = web_node_attr(eng, nd, "rel", &rl);
@@ -723,6 +739,19 @@ void web_resolve_url(const char *base_url, const char *rel, char *out, usize cap
     while (base_url[origin_end] && base_url[origin_end] != '/' &&
            base_url[origin_end] != '?' && base_url[origin_end] != '#') {
         origin_end++;
+    }
+
+    /* Query-relative ?query */
+    if (rel[0] == '?') {
+        usize ql = 0;
+        while (base_url[ql] && base_url[ql] != '?' && base_url[ql] != '#' && ql + 1 < cap) {
+            out[ql] = base_url[ql];
+            ql++;
+        }
+        usize rl = 0;
+        while (rel[rl] && ql + 1 < cap) out[ql++] = rel[rl++];
+        out[ql] = 0;
+        return;
     }
 
     /* Root-relative /path */

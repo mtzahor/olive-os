@@ -399,8 +399,12 @@ static void save_bootlog_to_boot_volume(
         return;
     }
 
-    /* Clear saved RAM magic so a failed early boot never re-saves the same log twice */
-    *(volatile u64 *)OLIVE_BOOTLOG_PHYS = 0;
+    /* Clear saved RAM magic only if we own the page, and flush to RAM */
+    if (info->reserved_ok) {
+        volatile u64 *magic = (volatile u64 *)OLIVE_BOOTLOG_PHYS;
+        *magic = 0;
+        __asm__ volatile("clflush (%0)\n\tmfence" :: "r"(magic) : "memory");
+    }
 
     if (info->save_status == OLIVE_LOG_SAVE_PARTIAL) {
         copy_reason(info->save_reason, "partial log recovered and saved to \\LOG.TXT");

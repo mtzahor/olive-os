@@ -12,6 +12,7 @@ typedef struct {
     i16  cur_z;
     i32  list_counter;
     i32  next_abs_y;
+    u32  flex_depth;
 } LayoutCtx;
 
 /* ==================== Display List Helpers ==================== */
@@ -292,11 +293,14 @@ static void collect_node_text(const WebEngine *eng, i32 node_idx, char *dst, usi
 static i32 layout_node(LayoutCtx *ctx, i32 node_idx, i32 x, i32 y, i32 avail_w, bool dry_run, u32 depth);
 
 typedef struct {
-    i32 x, y, max_x, start_x, line_h, avail_w;
+    i32 x, y, max_x, start_x, line_h, base_line_h, avail_w;
     i32 max_line_w;
     bool at_line_start;
     bool dry_run;
     i32 align_start_dl;
+    u32 align_start_link;
+    u32 align_start_ctrl;
+    u32 align_start_box;
     u8  text_align;
 } InlineCursor;
 
@@ -313,20 +317,53 @@ static void ic_finish_line(LayoutCtx *ctx, InlineCursor *ic) {
                     if (ctx->eng->dl[k].kind == WEB_DL_LINE) ctx->eng->dl[k].w += shift;
                 }
             }
+            for (u32 k = ic->align_start_link; k < ctx->eng->link_cnt; k++) {
+                if (ctx->eng->links[k].y >= ic->y && ctx->eng->links[k].y < ic->y + ic->line_h + 2) {
+                    ctx->eng->links[k].x += shift;
+                }
+            }
+            for (u32 k = ic->align_start_ctrl; k < ctx->eng->control_cnt; k++) {
+                if (ctx->eng->controls[k].y >= ic->y && ctx->eng->controls[k].y < ic->y + ic->line_h + 2) {
+                    ctx->eng->controls[k].x += shift;
+                }
+            }
+            for (u32 k = ic->align_start_box; k < ctx->eng->box_cnt; k++) {
+                if (ctx->eng->boxes[k].y >= ic->y && ctx->eng->boxes[k].y < ic->y + ic->line_h + 2) {
+                    ctx->eng->boxes[k].x += shift;
+                }
+            }
         }
     }
     if (ic->x - ic->start_x > ic->max_line_w) ic->max_line_w = ic->x - ic->start_x;
     ic->y += ic->line_h;
+    ic->line_h = ic->base_line_h;
     ic->x = ic->start_x;
     ic->at_line_start = true;
     ic->align_start_dl = (i32)ctx->eng->dl_cnt;
+    ic->align_start_link = ctx->eng->link_cnt;
+    ic->align_start_ctrl = ctx->eng->control_cnt;
+    ic->align_start_box = ctx->eng->box_cnt;
 }
 
 static void ic_emit_text(LayoutCtx *ctx, InlineCursor *ic, i32 owner_node, const WebStyle *st,
                          const char *raw, usize raw_len) {
     if (!raw || raw_len == 0) return;
+    if (raw_len > 1020) {
+        usize off = 0;
+        while (off < raw_len) {
+            usize chunk = raw_len - off;
+            if (chunk > 960) {
+                chunk = 960;
+                while (chunk > 64 && !web_isspace(raw[off + chunk - 1])) chunk--;
+                if (chunk <= 64) chunk = 960;
+            }
+            ic_emit_text(ctx, ic, owner_node, st, raw + off, chunk);
+            off += chunk;
+        }
+        return;
+    }
     char tbuf[1024];
-    usize n = raw_len < sizeof(tbuf) - 1 ? raw_len : sizeof(tbuf) - 1;
+    usize n = raw_len;
     transform_text(st, raw, n, tbuf, sizeof(tbuf));
 
     i32 lh = st->line_height > 0 ? st->line_height : 20;
@@ -462,10 +499,14 @@ static i32 layout_inline_run(LayoutCtx *ctx, i32 first_node, i32 stop_node, i32 
     ic.avail_w = avail_w > 16 ? avail_w : 16;
     ic.max_x = x + ic.avail_w;
     ic.line_h = container_st->line_height > 0 ? container_st->line_height : 20;
+    ic.base_line_h = ic.line_h;
     ic.at_line_start = true;
     ic.dry_run = dry_run;
     ic.text_align = container_st->text_align;
     ic.align_start_dl = (i32)ctx->eng->dl_cnt;
+    ic.align_start_link = ctx->eng->link_cnt;
+    ic.align_start_ctrl = ctx->eng->control_cnt;
+    ic.align_start_box = ctx->eng->box_cnt;
 
     i32 cur = first_node;
     while (cur >= 0 && cur != stop_node) {
@@ -486,13 +527,21 @@ static i32 layout_flex(LayoutCtx *ctx, i32 node_idx, i32 cx, i32 cy, i32 cw, boo
     i32 gap_main = is_row ? st->gap_col : st->gap_row;
     i32 gap_cross = is_row ? st->gap_row : st->gap_col;
 
+    u32 fd = ctx->flex_depth < 4U ? ctx->flex_depth : 3U;
+    i32 *f_order  = eng->flex_order[fd];
+    i32 *f_base   = eng->flex_base[fd];
+    i32 *f_main   = eng->flex_main[fd];
+    i32 *f_cross  = eng->flex_cross[fd];
+    i32 *f_grow   = eng->flex_grow[fd];
+    i32 *f_shrink = eng->flex_shrink[fd];
+
     i32 items[WEB_MAX_FLEX_ITEMS];
     i32 icnt = 0;
     i16 ch = eng->nodes[node_idx].first_child;
     while (ch >= 0 && icnt < (i32)WEB_MAX_FLEX_ITEMS) {
         if (eng->nodes[ch].tag != WEB_TAG_TEXT && eng->styles[ch].display != WEB_DISP_NONE) {
             items[icnt] = ch;
-            eng->flex_order[icnt] = eng->styles[ch].order;
+            f_order[icnt] = eng->styles[ch].order;
             icnt++;
         }
         ch = eng->nodes[ch].next_sib;
@@ -501,15 +550,15 @@ static i32 layout_flex(LayoutCtx *ctx, i32 node_idx, i32 cx, i32 cy, i32 cw, boo
 
     /* Stable sort by CSS order */
     for (i32 i = 1; i < icnt; i++) {
-        i32 it = items[i], od = eng->flex_order[i];
+        i32 it = items[i], od = f_order[i];
         i32 j = i - 1;
-        while (j >= 0 && eng->flex_order[j] > od) {
+        while (j >= 0 && f_order[j] > od) {
             items[j + 1] = items[j];
-            eng->flex_order[j + 1] = eng->flex_order[j];
+            f_order[j + 1] = f_order[j];
             j--;
         }
         items[j + 1] = it;
-        eng->flex_order[j + 1] = od;
+        f_order[j + 1] = od;
     }
     if (is_rev) {
         for (i32 i = 0; i < icnt / 2; i++) {
@@ -520,10 +569,12 @@ static i32 layout_flex(LayoutCtx *ctx, i32 node_idx, i32 cx, i32 cy, i32 cw, boo
     if (!is_row) {
         /* flex-direction: column */
         i32 y = cy;
+        ctx->flex_depth++;
         for (i32 i = 0; i < icnt; i++) {
             i32 ih = layout_node(ctx, items[i], cx, y, cw, dry_run, depth + 1);
             y += ih + gap_main;
         }
+        ctx->flex_depth--;
         return (y - cy) - (icnt > 0 ? gap_main : 0);
     }
 
@@ -541,9 +592,9 @@ static i32 layout_flex(LayoutCtx *ctx, i32 node_idx, i32 cx, i32 cy, i32 cw, boo
             base = cw / icnt;
         }
         if (base < 40) base = 40;
-        eng->flex_base[i] = base;
-        eng->flex_grow[i] = is->flex_grow;
-        eng->flex_shrink[i] = is->flex_shrink;
+        f_base[i] = base;
+        f_grow[i] = is->flex_grow;
+        f_shrink[i] = is->flex_shrink;
         total_grow += is->flex_grow;
         total_base += base;
     }
@@ -551,15 +602,16 @@ static i32 layout_flex(LayoutCtx *ctx, i32 node_idx, i32 cx, i32 cy, i32 cw, boo
     /* Handle flex-wrap: wrap by emitting multi-line rows */
     i32 line_start = 0;
     i32 cur_y = cy;
+    ctx->flex_depth++;
     while (line_start < icnt) {
         i32 line_end = line_start;
         i32 used_w = 0;
         i32 line_grow = 0;
         while (line_end < icnt) {
-            i32 add = eng->flex_base[line_end] + (line_end > line_start ? gap_main : 0);
+            i32 add = f_base[line_end] + (line_end > line_start ? gap_main : 0);
             if (st->flex_wrap && line_end > line_start && used_w + add > cw) break;
             used_w += add;
-            line_grow += eng->flex_grow[line_end];
+            line_grow += f_grow[line_end];
             line_end++;
         }
         i32 lcnt = line_end - line_start;
@@ -569,23 +621,23 @@ static i32 layout_flex(LayoutCtx *ctx, i32 node_idx, i32 cx, i32 cy, i32 cw, boo
         /* Distribute free space via flex-grow or shrink proportionally */
         i32 row_used = gaps_w;
         for (i32 i = line_start; i < line_end; i++) {
-            i32 mw = eng->flex_base[i];
+            i32 mw = f_base[i];
             if (rem > 0 && line_grow > 0) {
-                mw += (rem * eng->flex_grow[i]) / line_grow;
+                mw += (i32)(((i64)rem * f_grow[i]) / line_grow);
             } else if (rem < 0 && used_w > gaps_w) {
                 i32 avail_no_gap = cw - gaps_w;
                 if (avail_no_gap < 20 * lcnt) avail_no_gap = 20 * lcnt;
-                mw = (mw * avail_no_gap) / (used_w - gaps_w);
+                mw = (i32)(((i64)mw * avail_no_gap) / (used_w - gaps_w));
             }
-            eng->flex_main[i] = mw > 16 ? mw : 16;
-            row_used += eng->flex_main[i];
+            f_main[i] = mw > 16 ? mw : 16;
+            row_used += f_main[i];
         }
 
         /* Measure cross-axis heights */
         i32 max_h = 0;
         for (i32 i = line_start; i < line_end; i++) {
-            i32 ih = layout_node(ctx, items[i], cx, cur_y, eng->flex_main[i], true, depth + 1);
-            eng->flex_cross[i] = ih;
+            i32 ih = layout_node(ctx, items[i], cx, cur_y, f_main[i], true, depth + 1);
+            f_cross[i] = ih;
             if (ih > max_h) max_h = ih;
         }
 
@@ -604,14 +656,15 @@ static i32 layout_flex(LayoutCtx *ctx, i32 node_idx, i32 cx, i32 cy, i32 cw, boo
             const WebStyle *is = &eng->styles[items[i]];
             u8 ai = (is->align_self != WEB_ITEMS_AUTO) ? is->align_self : st->align_items;
             i32 iy = cur_y;
-            if (ai == WEB_ITEMS_CENTER) iy += (max_h - eng->flex_cross[i]) / 2;
-            else if (ai == WEB_ITEMS_END) iy += (max_h - eng->flex_cross[i]);
-            if (!dry_run) layout_node(ctx, items[i], x, iy, eng->flex_main[i], false, depth + 1);
-            x += eng->flex_main[i] + gap_main + extra_gap;
+            if (ai == WEB_ITEMS_CENTER) iy += (max_h - f_cross[i]) / 2;
+            else if (ai == WEB_ITEMS_END) iy += (max_h - f_cross[i]);
+            if (!dry_run) layout_node(ctx, items[i], x, iy, f_main[i], false, depth + 1);
+            x += f_main[i] + gap_main + extra_gap;
         }
         cur_y += max_h + (line_end < icnt ? gap_cross : 0);
         line_start = line_end;
     }
+    ctx->flex_depth--;
     (void)total_grow;
     (void)total_base;
     return cur_y - cy;
@@ -630,28 +683,31 @@ static i32 layout_grid(LayoutCtx *ctx, i32 node_idx, i32 cx, i32 cy, i32 cw, boo
             ncols = 1;
         }
     }
+    i32 col_x[WEB_MAX_GRID_TRACKS];
+    i32 col_w[WEB_MAX_GRID_TRACKS];
     i32 total_gap = (ncols > 1) ? st->gap_col * (ncols - 1) : 0;
-    i32 fixed_w = 0, fr_sum = 0;
+    i64 fixed_w = 0, fr_sum = 0;
     for (i32 c = 0; c < ncols; c++) {
         WebLen t = (st->grid_cols > 0) ? st->grid_col_tracks[c] : (WebLen){ .val = 100, .unit = WEB_UNIT_FR };
         if (t.unit == WEB_UNIT_FR) fr_sum += t.val > 0 ? t.val : 100;
         else if (t.unit == WEB_UNIT_PX) fixed_w += t.val;
-        else if (t.unit == WEB_UNIT_PCT) fixed_w += (t.val * cw) / 1000;
+        else if (t.unit == WEB_UNIT_PCT) fixed_w += ((i64)t.val * cw) / 1000LL;
         else fr_sum += 100;
     }
-    i32 rem = cw - total_gap - fixed_w;
+    i64 rem = (i64)cw - (i64)total_gap - fixed_w;
     if (rem < 0) rem = 0;
     i32 gx = cx;
     for (i32 c = 0; c < ncols; c++) {
         WebLen t = (st->grid_cols > 0) ? st->grid_col_tracks[c] : (WebLen){ .val = 100, .unit = WEB_UNIT_FR };
-        i32 tw;
+        i64 tw;
         if (t.unit == WEB_UNIT_PX) tw = t.val;
-        else if (t.unit == WEB_UNIT_PCT) tw = (t.val * cw) / 1000;
+        else if (t.unit == WEB_UNIT_PCT) tw = ((i64)t.val * cw) / 1000LL;
         else tw = (fr_sum > 0) ? (rem * (t.val > 0 ? t.val : 100)) / fr_sum : (cw / ncols);
         if (tw < 16) tw = 16;
-        eng->grid_col_x[c] = gx;
-        eng->grid_col_w[c] = tw;
-        gx += tw + st->gap_col;
+        if (tw > 100000) tw = 100000;
+        col_x[c] = gx;
+        col_w[c] = (i32)tw;
+        gx += (i32)tw + st->gap_col;
     }
 
     i32 col = 0, row_y = cy, row_h = 0;
@@ -667,9 +723,9 @@ static i32 layout_grid(LayoutCtx *ctx, i32 node_idx, i32 cx, i32 cy, i32 cw, boo
                 col = 0;
             }
             i32 span_w = 0;
-            for (i32 s = 0; s < span; s++) span_w += eng->grid_col_w[col + s];
+            for (i32 s = 0; s < span; s++) span_w += col_w[col + s];
             if (span > 1) span_w += st->gap_col * (span - 1);
-            i32 ih = layout_node(ctx, ch, eng->grid_col_x[col], row_y, span_w, dry_run, depth + 1);
+            i32 ih = layout_node(ctx, ch, col_x[col], row_y, span_w, dry_run, depth + 1);
             if (ih > row_h) row_h = ih;
             col += span;
         }
@@ -794,7 +850,7 @@ static i32 layout_replaced(LayoutCtx *ctx, i32 node_idx, i32 x, i32 y, i32 avail
         if (!dry_run) {
             alloc_box(ctx, node_idx, x, y, w, h);
             dl_rect(ctx, x, y, w, h, eng->dark_mode ? WEB_RGB(51, 65, 85) : WEB_RGB(226, 232, 240), h / 2, st->opacity);
-            i32 fw = (w * val) / max;
+            i32 fw = (i32)(((i64)w * val) / max);
             if (fw > 0) dl_rect(ctx, x, y, fw, h, nd->tag == WEB_TAG_METER ? WEB_RGB(34, 197, 94) : WEB_RGB(59, 130, 246), h / 2, st->opacity);
         }
         return h + 4;
@@ -976,13 +1032,17 @@ static i32 layout_children_flow(LayoutCtx *ctx, i32 node_idx, i32 cx, i32 cy, i3
              cs->display == WEB_DISP_LIST_ITEM)) {
             /* Vertical sibling margin collapse */
             i32 mt = cs->margin[WEB_TOP];
-            i32 eff_mt = (mt > prev_mb) ? (mt - prev_mb) : 0;
-            if (prev_mb == 0) eff_mt = mt;
-            i32 bh = layout_node(ctx, ch, cx, y + eff_mt, cw, dry_run, depth + 1);
-            y += eff_mt + bh;
+            i32 gap;
+            if (mt >= 0 && prev_mb >= 0) gap = (mt > prev_mb) ? mt : prev_mb;
+            else if (mt < 0 && prev_mb < 0) gap = (mt < prev_mb) ? mt : prev_mb;
+            else gap = mt + prev_mb;
+            i32 bh = layout_node(ctx, ch, cx, y + gap, cw, dry_run, depth + 1);
+            y += gap + bh;
             prev_mb = cs->margin[WEB_BOTTOM];
             ch = cn->next_sib;
         } else {
+            y += prev_mb;
+            prev_mb = 0;
             /* Collect contiguous inline run until next block sibling */
             i32 run_end = cn->next_sib;
             while (run_end >= 0) {
@@ -997,10 +1057,10 @@ static i32 layout_children_flow(LayoutCtx *ctx, i32 node_idx, i32 cx, i32 cy, i3
             }
             i32 ih = layout_inline_run(ctx, ch, run_end, cx, y, cw, st, dry_run, depth + 1);
             y += ih;
-            prev_mb = 0;
             ch = run_end;
         }
     }
+    y += prev_mb;
     ctx->list_counter = saved_list;
     return y - cy;
 }
@@ -1051,6 +1111,8 @@ static i32 layout_node(LayoutCtx *ctx, i32 node_idx, i32 x, i32 y, i32 avail_w, 
     if (cw < 8) cw = 8;
 
     i32 content_h = 0;
+    /* Allocate parent box in pre-order so hit-testing scans deepest descendants first */
+    i16 box_i = dry_run ? -1 : alloc_box(ctx, node_idx, box_x, box_y, box_w, 0);
     /* Reserve display list slot for background/border emitted BEFORE children */
     u32 decor_dl_idx = eng->dl_cnt;
     bool clipped = (st->overflow == WEB_OVF_HIDDEN || st->overflow == WEB_OVF_AUTO || st->overflow == WEB_OVF_SCROLL);
@@ -1106,7 +1168,7 @@ static i32 layout_node(LayoutCtx *ctx, i32 node_idx, i32 x, i32 y, i32 avail_w, 
             }
             dl_clip_pop(ctx);
         }
-        alloc_box(ctx, node_idx, box_x, box_y, box_w, box_h);
+        if (box_i >= 0 && (u32)box_i < eng->box_cnt) eng->boxes[box_i].h = box_h;
         if (nd->tag == WEB_TAG_SUMMARY && nd->parent >= 0) {
             add_control(ctx, WEB_CTRL_DETAILS, nd->parent, box_x, box_y, box_w, box_h, NULL, 0, NULL, 0);
         }
@@ -1132,6 +1194,7 @@ static i32 layout_node(LayoutCtx *ctx, i32 node_idx, i32 x, i32 y, i32 avail_w, 
 
 void web_layout_and_paint(WebEngine *eng, WebTextMeasureFn measure, void *mctx) {
     if (!eng || eng->node_cnt == 0) return;
+    if (eng->text_style_end > 0) eng->text_used = eng->text_style_end;
     eng->box_cnt = 0;
     eng->dl_cnt = 0;
     eng->link_cnt = 0;

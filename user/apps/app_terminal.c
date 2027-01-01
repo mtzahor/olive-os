@@ -361,18 +361,13 @@ static void cmd_brightness(const char *arg) {
         term_println_c("  usage: brightness <5..100>", 4);
         return;
     }
-    i64 rc = sys_gpu_ctl(APP_CAP_SYSINFO, OLIVE_GPU_OP_SET_BRIGHTNESS, val, 0);
-    if (rc == OLIVE_OK) {
-        app_send_action(ACT_SET_BRIGHTNESS, (i32)val, NULL);
-        char line[48];
-        usize p = 0;
-        a_append(line, &p, sizeof(line), "  brightness set to ");
-        p += a_fmt_u64(line + p, sizeof(line) - p, val);
-        a_append(line, &p, sizeof(line), "%");
-        term_println_c(line, 1);
-    } else {
-        term_println_c("  failed to set brightness", 5);
-    }
+    app_send_action(ACT_SET_BRIGHTNESS, (i32)val, NULL);
+    char line[48];
+    usize p = 0;
+    a_append(line, &p, sizeof(line), "  brightness set to ");
+    p += a_fmt_u64(line + p, sizeof(line) - p, val);
+    a_append(line, &p, sizeof(line), "%");
+    term_println_c(line, 1);
 }
 
 static u32 parse_u32_tok(const char **s, bool *ok) {

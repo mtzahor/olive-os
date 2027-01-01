@@ -2205,7 +2205,7 @@ static void rtw89_dispatch_rx_subframe(const Rtw89Subframe *sf, bool was_encrypt
                            EAPOL_RX_Q_SZ, sf->pl, sf->pl_len, was_encrypted);
         return;
     }
-    if (!g_rtw.connected || 14U + sf->pl_len > 1600U) return;
+    if (!g_rtw.connected || (g_rtw.encrypted && !was_encrypted) || 14U + sf->pl_len > 1600U) return;
     u8 eth[1600];
     memcpy(eth, sf->da, 6);
     memcpy(eth + 6, sf->sa, 6);
@@ -2278,8 +2278,9 @@ static void rtw89_handle_rx_data_sta(const u8 *frame, usize len) {
         msdu = g_rx_dec_buf;
         msdu_len = dec_len;
     } else if (g_rtw.encrypted) {
-        /* Reject unencrypted non-EAPOL frames when link is encrypted */
-        if (msdu_len < 8 || msdu[0] != 0xAA || msdu[1] != 0xAA || msdu[2] != 0x03 ||
+        /* Reject unencrypted A-MSDU and non-EAPOL frames when link is encrypted */
+        if (is_amsdu || msdu_len < 8 || msdu[0] != 0xAA || msdu[1] != 0xAA || msdu[2] != 0x03 ||
+            msdu[3] != 0x00 || msdu[4] != 0x00 || msdu[5] != 0x00 ||
             msdu[6] != 0x88 || msdu[7] != 0x8E) {
             return;
         }
@@ -4308,7 +4309,8 @@ i64 rtw89_eth_tx(const u8 *eth_frame, usize len) {
     return ok ? (i64)len : -1;
 }
 
-static void rtw89_drain_eapol_queue(void) {
+static void rtw89_drain_eapol_queue_unlocked(void) {
+    if (!g_rtw.connected || !g_rtw.encrypted) return;
     u8 ep[512];
     usize ep_len = 0;
     bool was_enc = false;
@@ -4320,6 +4322,13 @@ static void rtw89_drain_eapol_queue(void) {
         if (!got) break;
         rtw89_handle_session_eapol(ep, ep_len, was_enc);
     }
+}
+
+static void rtw89_drain_eapol_queue(void) {
+    if (!g_rtw.connected || !g_rtw.encrypted || g_off_channel_scan) return;
+    if (!rtw89_op_trylock()) return;
+    rtw89_drain_eapol_queue_unlocked();
+    rtw89_op_unlock();
 }
 
 i64 rtw89_eth_rx(u8 *eth_out, usize max_len) {
@@ -4398,7 +4407,7 @@ static bool rtw89_scan_channels_unlocked(bool restore_if_connected, bool allow_a
             while (timer_now_ns() < home_dl) {
                 (void)rtw89_poll_rxq();
                 rtw89_poll_rpq();
-                rtw89_drain_eapol_queue();
+                rtw89_drain_eapol_queue_unlocked();
                 sched_sleep_ms(4);
             }
             if (g_rtw.connected) {

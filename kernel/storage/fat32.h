@@ -16,6 +16,7 @@ typedef struct {
     u32 fat_sz_sectors;
     u32 root_cluster;
     u32 fsinfo_sector;
+    u16 bk_boot_sec;
     u32 free_clusters;
     u32 next_free_cluster;
     u64 fat_byte_off;

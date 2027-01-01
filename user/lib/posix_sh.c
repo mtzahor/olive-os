@@ -2176,9 +2176,11 @@ static i32 exec_list(PosixShell *sh, const char *p, const PshBuf *in, PshBuf *ou
 
 static i32 exec_compound_list(PosixShell *sh, const char *body,
                               const PshBuf *in, PshBuf *out, PshBuf *err) {
-    if (sh->compound_depth >= PSH_MAX_COMPOUND_DEPTH) return 1;
+    if (sh->compound_depth >= PSH_MAX_COMPOUND_DEPTH || sh->depth + 1U >= PSH_MAX_DEPTH) return 1;
     sh->compound_depth++;
+    sh->depth++;
     i32 rc = exec_list(sh, body, in, out, err);
+    sh->depth--;
     sh->compound_depth--;
     return rc;
 }
