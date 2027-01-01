@@ -4,6 +4,7 @@
 #include <olive/ramfs.h>
 #include <olive/storage.h>
 #include <olive/syscall.h>
+#include <olive/time_tz.h>
 
 #define PSH_IO_CAP         8192U
 #define PSH_MAX_VARS       64U
@@ -138,6 +139,9 @@ typedef struct {
     bool (*get_sysinfo)(void *ctx, OliveSysInfo *out);
     i64  (*get_diag)(void *ctx, u32 kind, char *buf, usize cap);
     u64  (*get_time_ns)(void *ctx);
+    bool (*get_time_info)(void *ctx, OliveTimeInfo *out);
+    i64  (*set_timezone)(void *ctx, const char *tz_spec);
+    i64  (*set_wall_time)(void *ctx, u64 unix_sec);
     void (*sleep_ms)(void *ctx, u64 ms);
     u32  (*get_pid)(void *ctx);
     void (*power_action)(void *ctx, u32 action);

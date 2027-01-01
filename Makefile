@@ -255,7 +255,7 @@ QEMU_FLAGS := \
 	-drive format=raw,file=$(IMAGE_OUT) \
 	-no-reboot
 
-.PHONY: all clean clean-symbols run run-headless test bootlog-test installer-test shots info fetch-fw fuzz fault-test security-audit tls-test acpi-test commit-stamp
+.PHONY: all clean clean-symbols run run-headless test bootlog-test installer-test shots info fetch-fw fuzz fault-test security-audit tls-test acpi-test time-test commit-stamp
 
 all: $(IMAGE_OUT)
 
@@ -294,19 +294,19 @@ $(KERNEL_OUT): $(KERNEL_OBJS) kernel/linker.ld
 	@mkdir -p $(dir $@)
 	$(LD) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS)
 
-$(BUILD)/user/shell.o: user/shell.c user/olive.h user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h include/olive/ramfs.h include/olive/syscall.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/acpi.h include/olive/types.h
+$(BUILD)/user/shell.o: user/shell.c user/olive.h user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h include/olive/ramfs.h include/olive/syscall.h include/olive/time_tz.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/acpi.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -c $< -o $@
 
-$(BUILD)/user/lib/%.o: user/lib/%.c user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h user/olive.h include/olive/ramfs.h include/olive/acpi.h include/olive/syscall.h include/olive/types.h
+$(BUILD)/user/lib/%.o: user/lib/%.c user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h user/olive.h include/olive/ramfs.h include/olive/acpi.h include/olive/syscall.h include/olive/time_tz.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-$(BUILD)/user/gui/%.o: user/gui/%.c user/gui/gui.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h include/olive/ramfs.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/types.h
+$(BUILD)/user/gui/%.o: user/gui/%.c user/gui/gui.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h include/olive/ramfs.h user/olive.h include/olive/syscall.h include/olive/time_tz.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(GUI_CFLAGS) -c $< -o $@
 
-$(BUILD)/user/apps/%.o: user/apps/%.c user/apps/app_sdk.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h include/olive/ramfs.h user/olive.h include/olive/syscall.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/types.h
+$(BUILD)/user/apps/%.o: user/apps/%.c user/apps/app_sdk.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h include/olive/ramfs.h user/olive.h include/olive/syscall.h include/olive/time_tz.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(APPS_CFLAGS) -c $< -o $@
 
@@ -426,6 +426,13 @@ acpi-test:
 		-o $(BUILD)/tests/test_acpi_aml
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
 		$(BUILD)/tests/test_acpi_aml
+
+time-test:
+	@mkdir -p $(BUILD)/tests
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-Iinclude tests/test_time_tz.c -o $(BUILD)/tests/test_time_tz
+	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
+		$(BUILD)/tests/test_time_tz
 
 security-audit: $(IMAGE_OUT)
 	python3 tools/security_audit.py --sarif $(BUILD)/security-audit.sarif

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <olive/types.h>
+#include <olive/time_tz.h>
 
 /* Error codes (negative i64 returned in rax) */
 #define OLIVE_OK            0
@@ -121,8 +122,14 @@ typedef enum {
 #define SYS_ACPI_CTL       95  /* (cap_sysinfo, op, arg1, arg2) -> bytes/0 or err */
 #define SYS_GET_WALL_TIME  96  /* () -> Unix epoch seconds (UTC), or 0 if unavailable */
 #define SYS_WATCHDOG_PET   97  /* (cap_sysinfo, timeout_ms) -> 0 */
+#define SYS_TIME_CTL       98  /* (cap_sysinfo, op, arg_ptr_or_val) -> 0 or err */
 
-#define SYS_MAX            98
+#define SYS_MAX            99
+
+/* Time control ops for SYS_TIME_CTL */
+#define OLIVE_TIME_OP_GET_INFO 0U /* arg = OliveTimeInfo *out (read-only, open to all procs) */
+#define OLIVE_TIME_OP_SET_TZ   1U /* arg = const char *tz_spec (requires CAP_SYSINFO RIGHT_WRITE) */
+#define OLIVE_TIME_OP_SET_WALL 2U /* arg = u64 unix_sec UTC (requires CAP_SYSINFO RIGHT_WRITE) */
 
 /* Diagnostic snapshot kinds for SYS_DIAG_TEXT */
 #define OLIVE_DIAG_KLOG    0

@@ -96,7 +96,8 @@ typedef struct {
     u64 buildid_size;
     u64 boot_unix_sec;
     u32 boot_time_valid;
-    u32 reserved2;
+    i16 boot_tz_offset_min; /* minutes east of UTC from UEFI EFI_TIME.TimeZone */
+    u16 boot_tz_valid;
 } OliveBootInfo;
 
 _Static_assert(sizeof(OliveBootInfo) < 4096, "OliveBootInfo must fit in one 4 KiB page");

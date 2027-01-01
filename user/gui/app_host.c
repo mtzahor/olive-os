@@ -1693,6 +1693,43 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
         g_strcpy_lim(rep.err, "storage worker busy", sizeof(rep.err));
         break;
 
+    case RPC_TIME_SET_TZ:
+        if (id != APP_CLOCK && id != APP_TERMINAL && !wm_app_meta(id)->needs_sysinfo) {
+            rep.status = OLIVE_ERR_ACCESS;
+            break;
+        }
+        req.arg[sizeof(req.arg) - 1] = 0;
+        rep.status = wm_set_timezone(req.arg);
+        if (rep.status != OLIVE_OK) {
+            g_strcpy_lim(rep.err, "invalid timezone", sizeof(rep.err));
+        }
+        break;
+
+    case RPC_TIME_SET_WALL: {
+        if (id != APP_CLOCK && id != APP_TERMINAL && !wm_app_meta(id)->needs_sysinfo) {
+            rep.status = OLIVE_ERR_ACCESS;
+            break;
+        }
+        req.arg[sizeof(req.arg) - 1] = 0;
+        u64 ep = 0;
+        bool ok = true;
+        if (!req.arg[0]) ok = false;
+        for (usize k = 0; req.arg[k]; k++) {
+            if (req.arg[k] < '0' || req.arg[k] > '9') { ok = false; break; }
+            ep = ep * 10ULL + (u64)(req.arg[k] - '0');
+        }
+        if (!ok) {
+            rep.status = OLIVE_ERR_INVAL;
+            g_strcpy_lim(rep.err, "invalid epoch", sizeof(rep.err));
+        } else {
+            rep.status = wm_set_wall_time(ep);
+            if (rep.status != OLIVE_OK) {
+                g_strcpy_lim(rep.err, "clock out of range", sizeof(rep.err));
+            }
+        }
+        break;
+    }
+
     default:
         rep.status = OLIVE_ERR_INVAL;
         break;
@@ -2748,6 +2785,22 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
         break;
     case ACT_SET_BRIGHTNESS:
         wm_set_brightness((u32)act->val);
+        break;
+    case ACT_SET_TIMEZONE:
+        if (id == APP_CLOCK || meta->needs_sysinfo) {
+            (void)wm_set_timezone(act->text);
+        }
+        break;
+    case ACT_SET_WALL_TIME:
+        if (id == APP_CLOCK || meta->needs_sysinfo) {
+            u64 ep = 0;
+            bool ok = (act->text[0] != 0);
+            for (usize k = 0; act->text[k]; k++) {
+                if (act->text[k] < '0' || act->text[k] > '9') { ok = false; break; }
+                ep = ep * 10ULL + (u64)(act->text[k] - '0');
+            }
+            if (ok) (void)wm_set_wall_time(ep);
+        }
         break;
     default:
         break;

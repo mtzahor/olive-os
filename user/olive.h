@@ -81,6 +81,15 @@ static inline u64 sys_get_time_ns(void) { return (u64)syscall4(SYS_GET_TIME_NS, 
 static inline u64 sys_get_wall_time_sec(void) {
     return (u64)syscall4(SYS_GET_WALL_TIME, 0, 0, 0, 0);
 }
+static inline i64 sys_get_time_info(OliveTimeInfo *out) {
+    return syscall4(SYS_TIME_CTL, 0, OLIVE_TIME_OP_GET_INFO, (u64)out, 0);
+}
+static inline i64 sys_set_timezone(u32 sysinfo_cap, const char *tz_spec) {
+    return syscall4(SYS_TIME_CTL, sysinfo_cap, OLIVE_TIME_OP_SET_TZ, (u64)tz_spec, 0);
+}
+static inline i64 sys_set_wall_time(u32 sysinfo_cap, u64 unix_sec) {
+    return syscall4(SYS_TIME_CTL, sysinfo_cap, OLIVE_TIME_OP_SET_WALL, unix_sec, 0);
+}
 static inline i64 sys_watchdog_pet(u32 sysinfo_cap, u64 timeout_ms) {
     return syscall4(SYS_WATCHDOG_PET, sysinfo_cap, timeout_ms, 0, 0);
 }

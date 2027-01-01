@@ -200,39 +200,22 @@ static void fat32_free_chain(Fat32Vol *vol, u32 first_cluster) {
 }
 
 static void encode_fat_datetime(u16 *out_date, u16 *out_time) {
-    u64 sec = timer_wall_unix_sec();
-    if (sec < 315532800ULL) {
+    OliveTimeInfo ti;
+    timer_get_time_info(&ti);
+    if (!ti.wall_valid || ti.unix_sec < 315532800ULL) {
         /* 2026-01-01 00:00:00 fallback when wall clock unavailable */
         if (out_date) *out_date = (u16)(((2026U - 1980U) << 9) | (1U << 5) | 1U);
         if (out_time) *out_time = 0;
         return;
     }
-    u64 days = sec / 86400ULL;
-    u64 rem  = sec % 86400ULL;
-    u32 hour = (u32)(rem / 3600ULL);
-    u32 min  = (u32)((rem % 3600ULL) / 60ULL);
-    u32 s2   = (u32)((rem % 60ULL) / 2ULL);
-
-    u32 year = 1970U;
-    for (;;) {
-        bool leap = ((year % 4U == 0U && year % 100U != 0U) || (year % 400U == 0U));
-        u64 yd = leap ? 366ULL : 365ULL;
-        if (days < yd) break;
-        days -= yd;
-        year++;
-    }
-    static const u8 dim[12] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
-    bool leap = ((year % 4U == 0U && year % 100U != 0U) || (year % 400U == 0U));
-    u32 month = 1U;
-    while (month <= 12U) {
-        u32 md = dim[month - 1U] + ((month == 2U && leap) ? 1U : 0U);
-        if (days < md) break;
-        days -= md;
-        month++;
-    }
-    u32 day = (u32)days + 1U;
-    if (year < 1980U) year = 1980U;
-    if (year > 2107U) year = 2107U;
+    OliveDateTime dt;
+    olive_unix_to_datetime(ti.unix_sec, &ti, &dt);
+    u32 year = (dt.year < 1980) ? 1980U : ((dt.year > 2107) ? 2107U : (u32)dt.year);
+    u32 month = (u32)dt.month;
+    u32 day = (u32)dt.day;
+    u32 hour = (u32)dt.hour;
+    u32 min = (u32)dt.minute;
+    u32 s2 = (u32)(dt.second / 2U);
     if (out_date) *out_date = (u16)(((year - 1980U) << 9) | (month << 5) | day);
     if (out_time) *out_time = (u16)((hour << 11) | (min << 5) | s2);
 }

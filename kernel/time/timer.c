@@ -6,7 +6,9 @@
 #include "mm/vmm.h"
 #include "sched/sched.h"
 #include "smp/smp.h"
+#include "sync/spinlock.h"
 #include "console/bootlog.h"
+#include "console/kprintf.h"
 
 #define HPET_REG_CAP_ID     0x000
 #define HPET_REG_CONFIG     0x010
@@ -168,12 +170,14 @@ void timer_busy_wait_us(u64 us) {
 
 #define WALL_MIN_VALID_EPOCH 1704067200ULL /* 2024-01-01T00:00:00Z */
 
+static Spinlock g_wall_lock = SPINLOCK_INIT;
 static u64 g_wall_boot_sec = 0;
 static u64 g_wall_base_ns  = 0;
 static const char *g_wall_src = "UNAVAILABLE";
+static OliveTimeInfo g_sys_tz;
 
 static bool is_leap_year(u32 y) {
-    return (y % 4U == 0U && y % 100U != 0U) || (y % 400U == 0U);
+    return olive_is_leap_year((i32)y);
 }
 
 static bool civil_to_unix(u32 y, u32 m, u32 d, u32 hr, u32 mn, u32 sec, u64 *out_sec) {
@@ -182,14 +186,9 @@ static bool civil_to_unix(u32 y, u32 m, u32 d, u32 hr, u32 mn, u32 sec, u64 *out
     u32 mdays = dim[m - 1U];
     if (m == 2U && is_leap_year(y)) mdays = 29U;
     if (d < 1U || d > mdays || hr > 23U || mn > 59U || sec > 59U) return false;
-    u64 days = 0;
-    for (u32 yr = 1970U; yr < y; yr++) days += is_leap_year(yr) ? 366ULL : 365ULL;
-    for (u32 mo = 1U; mo < m; mo++) {
-        days += dim[mo - 1U];
-        if (mo == 2U && is_leap_year(y)) days++;
-    }
-    days += (u64)(d - 1U);
-    u64 ep = days * 86400ULL + (u64)hr * 3600ULL + (u64)mn * 60ULL + (u64)sec;
+    i64 days = olive_days_from_civil((i32)y, m, d);
+    if (days < 0) return false;
+    u64 ep = (u64)days * 86400ULL + (u64)hr * 3600ULL + (u64)mn * 60ULL + (u64)sec;
     if (ep < WALL_MIN_VALID_EPOCH) return false;
     *out_sec = ep;
     return true;
@@ -255,29 +254,106 @@ static bool cmos_read_unix(u64 *out_sec) {
 }
 
 void timer_init_wall_clock(const OliveBootInfo *bi) {
+    u64 flags = spin_lock_irqsave(&g_wall_lock);
+    olive_tz_zero(&g_sys_tz, sizeof(g_sys_tz));
+    olive_tz_resolve("UTC", &g_sys_tz);
+    if (bi && bi->boot_tz_valid &&
+        bi->boot_tz_offset_min >= -720 && bi->boot_tz_offset_min <= 840 &&
+        bi->boot_tz_offset_min != 0) {
+        char spec[16];
+        spec[0] = 'U'; spec[1] = 'T'; spec[2] = 'C';
+        olive_format_offset(bi->boot_tz_offset_min, true, spec + 3, sizeof(spec) - 3);
+        olive_tz_resolve(spec, &g_sys_tz);
+    }
+
     if (bi && bi->boot_time_valid && bi->boot_unix_sec >= WALL_MIN_VALID_EPOCH) {
         g_wall_boot_sec = bi->boot_unix_sec;
         g_wall_base_ns  = timer_now_ns();
         g_wall_src      = "UEFI";
+        spin_unlock_irqrestore(&g_wall_lock, flags);
         return;
     }
+    spin_unlock_irqrestore(&g_wall_lock, flags);
+
     u64 rtc_sec = 0;
     if (cmos_read_unix(&rtc_sec) && rtc_sec >= WALL_MIN_VALID_EPOCH) {
+        flags = spin_lock_irqsave(&g_wall_lock);
         g_wall_boot_sec = rtc_sec;
         g_wall_base_ns  = timer_now_ns();
         g_wall_src      = "CMOS";
+        spin_unlock_irqrestore(&g_wall_lock, flags);
         return;
     }
+    flags = spin_lock_irqsave(&g_wall_lock);
     g_wall_boot_sec = 0;
     g_wall_base_ns  = 0;
     g_wall_src      = "UNAVAILABLE";
+    spin_unlock_irqrestore(&g_wall_lock, flags);
 }
 
 u64 timer_wall_unix_sec(void) {
-    if (g_wall_boot_sec == 0) return 0;
+    u64 flags = spin_lock_irqsave(&g_wall_lock);
+    u64 base_sec = g_wall_boot_sec;
+    u64 base_ns = g_wall_base_ns;
+    spin_unlock_irqrestore(&g_wall_lock, flags);
+    if (base_sec == 0) return 0;
     u64 now = timer_now_ns();
-    u64 delta = (now >= g_wall_base_ns) ? (now - g_wall_base_ns) : 0ULL;
-    return g_wall_boot_sec + (delta / 1000000000ULL);
+    u64 delta = (now >= base_ns) ? (now - base_ns) : 0ULL;
+    return base_sec + (delta / 1000000000ULL);
+}
+
+void timer_get_time_info(OliveTimeInfo *out) {
+    if (!out) return;
+    u64 flags = spin_lock_irqsave(&g_wall_lock);
+    OliveTimeInfo info = g_sys_tz;
+    u64 base_sec = g_wall_boot_sec;
+    u64 base_ns = g_wall_base_ns;
+    spin_unlock_irqrestore(&g_wall_lock, flags);
+
+    if (!info.tz_name[0]) {
+        olive_tz_resolve("UTC", &info);
+    }
+    if (base_sec != 0) {
+        u64 now = timer_now_ns();
+        u64 delta = (now >= base_ns) ? (now - base_ns) : 0ULL;
+        info.unix_sec = base_sec + (delta / 1000000000ULL);
+        info.wall_valid = 1U;
+    } else {
+        info.unix_sec = 0;
+        info.wall_valid = 0U;
+    }
+    *out = info;
+}
+
+i64 timer_set_timezone(const char *tz_spec) {
+    if (!tz_spec || !tz_spec[0]) return OLIVE_ERR_INVAL;
+    OliveTimeInfo next;
+    olive_tz_zero(&next, sizeof(next));
+    if (!olive_tz_resolve(tz_spec, &next)) return OLIVE_ERR_INVAL;
+
+    u64 flags = spin_lock_irqsave(&g_wall_lock);
+    g_sys_tz = next;
+    spin_unlock_irqrestore(&g_wall_lock, flags);
+
+    u64 now_u = timer_wall_unix_sec();
+    bool is_dst = false;
+    i16 eff = olive_tz_effective_offset(next.tz_offset_min, next.tz_dst_rule, now_u, &is_dst);
+    char ob[8];
+    olive_format_offset(eff, true, ob, sizeof(ob));
+    kprintf("[TIME] Timezone set to %s (%s, UTC%s)\n",
+            next.tz_name, is_dst ? next.tz_dst_abbr : next.tz_std_abbr, ob);
+    return OLIVE_OK;
+}
+
+i64 timer_set_wall_unix_sec(u64 unix_sec) {
+    if (unix_sec < WALL_MIN_VALID_EPOCH || unix_sec > 4102444800ULL) return OLIVE_ERR_INVAL;
+    u64 flags = spin_lock_irqsave(&g_wall_lock);
+    g_wall_boot_sec = unix_sec;
+    g_wall_base_ns  = timer_now_ns();
+    g_wall_src      = "USER";
+    spin_unlock_irqrestore(&g_wall_lock, flags);
+    kprintf("[TIME] Wall clock set to %llu UTC\n", (unsigned long long)unix_sec);
+    return OLIVE_OK;
 }
 
 const char *timer_wall_clock_source(void) {

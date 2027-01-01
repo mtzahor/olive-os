@@ -2279,12 +2279,196 @@ i32 psh_dispatch_cmd(PosixShell *sh, const char *raw_cmd, int argc, char **argv,
         psh_buf_puts(out, "up "); psh_buf_put_u64(out, s); psh_buf_puts(out, " s\n"); return 0;
     }
     if (psh_strcmp(c, "date") == 0) {
-        u64 s = sh->ops.get_time_ns ? sh->ops.get_time_ns(sh->ops.ctx) / 1000000000ULL : 0;
-        if (argc >= 2 && psh_strcmp(argv[1], "+%s") == 0) { psh_buf_put_u64(out, s); psh_buf_putc(out, '\n'); return 0; }
-        u64 h = (s / 3600ULL) % 24ULL, m = (s / 60ULL) % 60ULL, sec = s % 60ULL;
-        put_pad_u64(out, h, 2, true); psh_buf_putc(out, ':');
-        if (m < 10) psh_buf_putc(out, '0'); psh_buf_put_u64(out, m); psh_buf_putc(out, ':');
-        if (sec < 10) psh_buf_putc(out, '0'); psh_buf_put_u64(out, sec); psh_buf_puts(out, " UTC\n");
+        bool use_utc = false;
+        const char *fmt = NULL;
+        const char *parse_spec = NULL;
+        const char *set_spec = NULL;
+        for (int i = 1; i < argc; i++) {
+            const char *a = argv[i];
+            if (psh_strcmp(a, "-u") == 0 || psh_strcmp(a, "--utc") == 0 || psh_strcmp(a, "--universal") == 0) {
+                use_utc = true;
+            } else if (psh_strcmp(a, "-I") == 0 || psh_strcmp(a, "--iso-8601") == 0) {
+                fmt = "%F";
+            } else if (psh_strcmp(a, "-R") == 0 || psh_strcmp(a, "--rfc-2822") == 0) {
+                fmt = "%a, %d %b %Y %H:%M:%S %z";
+            } else if ((psh_strcmp(a, "-d") == 0 || psh_strcmp(a, "--date") == 0) && i + 1 < argc) {
+                parse_spec = argv[++i];
+            } else if ((psh_strcmp(a, "-s") == 0 || psh_strcmp(a, "--set") == 0) && i + 1 < argc) {
+                set_spec = argv[++i];
+            } else if (a[0] == '+') {
+                fmt = a + 1;
+            } else {
+                psh_buf_puts(err, "date: unsupported option: ");
+                psh_buf_puts(err, a);
+                psh_buf_putc(err, '\n');
+                return 1;
+            }
+        }
+
+        OliveTimeInfo ti;
+        olive_tz_zero(&ti, sizeof(ti));
+        bool have_ti = (sh->ops.get_time_info && sh->ops.get_time_info(sh->ops.ctx, &ti));
+        if (!have_ti) {
+            olive_tz_resolve("UTC", &ti);
+            ti.unix_sec = sh->ops.get_time_ns ? (sh->ops.get_time_ns(sh->ops.ctx) / 1000000000ULL) : 0ULL;
+            ti.wall_valid = 0U;
+        }
+        if (use_utc) {
+            olive_tz_resolve("UTC", &ti);
+        } else {
+            const char *tz_env = psh_var_get(sh, "TZ");
+            if (tz_env && tz_env[0]) {
+                OliveTimeInfo env_ti;
+                olive_tz_zero(&env_ti, sizeof(env_ti));
+                if (olive_tz_resolve(tz_env, &env_ti)) {
+                    env_ti.unix_sec = ti.unix_sec;
+                    env_ti.wall_valid = ti.wall_valid;
+                    ti = env_ti;
+                }
+            }
+        }
+
+        if (set_spec) {
+            u64 target_u = 0;
+            if (!olive_parse_datetime_str(set_spec, &ti, &target_u)) {
+                psh_buf_puts(err, "date: invalid date: ");
+                psh_buf_puts(err, set_spec);
+                psh_buf_putc(err, '\n');
+                return 1;
+            }
+            if (!sh->ops.set_wall_time) {
+                psh_buf_puts(err, "date: cannot set clock in this context\n");
+                return 1;
+            }
+            i64 rc = sh->ops.set_wall_time(sh->ops.ctx, target_u);
+            if (rc != OLIVE_OK) {
+                psh_buf_puts(err, "date: permission denied or out of range\n");
+                return 1;
+            }
+            ti.unix_sec = target_u;
+            ti.wall_valid = 1U;
+        }
+
+        u64 ep = ti.unix_sec;
+        if (parse_spec) {
+            if (!olive_parse_datetime_str(parse_spec, &ti, &ep)) {
+                psh_buf_puts(err, "date: invalid date: ");
+                psh_buf_puts(err, parse_spec);
+                psh_buf_putc(err, '\n');
+                return 1;
+            }
+        }
+        OliveDateTime dt;
+        olive_unix_to_datetime(ep, &ti, &dt);
+        char dbuf[160];
+        olive_format_datetime(&dt, ep, fmt ? fmt : "%a %b %e %H:%M:%S %Z %Y", dbuf, sizeof(dbuf));
+        psh_buf_puts(out, dbuf);
+        psh_buf_putc(out, '\n');
+        return 0;
+    }
+    if (psh_strcmp(c, "timedatectl") == 0 || psh_strcmp(c, "tz") == 0) {
+        const char *sub = (argc >= 2) ? argv[1] : "status";
+        if (psh_strcmp(sub, "list-timezones") == 0 || psh_strcmp(sub, "list") == 0) {
+            const char *flt = (argc >= 3) ? argv[2] : "";
+            const OliveTzEntry *tbl = olive_tz_table();
+            usize cnt = olive_tz_count();
+            for (usize i = 0; i < cnt; i++) {
+                if (!flt[0] || olive_tz_contains_ci(tbl[i].name, flt) ||
+                    olive_tz_contains_ci(tbl[i].std_abbr, flt) ||
+                    olive_tz_contains_ci(tbl[i].region, flt)) {
+                    psh_buf_puts(out, tbl[i].name);
+                    psh_buf_putc(out, '\n');
+                }
+            }
+            return 0;
+        }
+        if (psh_strcmp(sub, "set-timezone") == 0 || psh_strcmp(sub, "set") == 0) {
+            if (argc < 3) {
+                psh_buf_puts(err, "usage: timedatectl set-timezone <Zone>\n");
+                return 1;
+            }
+            OliveTimeInfo chk;
+            olive_tz_zero(&chk, sizeof(chk));
+            if (!olive_tz_resolve(argv[2], &chk)) {
+                psh_buf_puts(err, "timedatectl: unknown time zone: ");
+                psh_buf_puts(err, argv[2]);
+                psh_buf_putc(err, '\n');
+                return 1;
+            }
+            if (!sh->ops.set_timezone) {
+                psh_buf_puts(err, "timedatectl: cannot change timezone in this context\n");
+                return 1;
+            }
+            i64 rc = sh->ops.set_timezone(sh->ops.ctx, argv[2]);
+            if (rc != OLIVE_OK) {
+                psh_buf_puts(err, "timedatectl: failed to set time zone\n");
+                return 1;
+            }
+            psh_buf_puts(out, "Time zone set to ");
+            psh_buf_puts(out, chk.tz_name);
+            psh_buf_putc(out, '\n');
+            return 0;
+        }
+        if (psh_strcmp(sub, "set-time") == 0) {
+            if (argc < 3) {
+                psh_buf_puts(err, "usage: timedatectl set-time \"YYYY-MM-DD HH:MM:SS\"\n");
+                return 1;
+            }
+            char spec[64];
+            spec[0] = 0;
+            for (int i = 2; i < argc; i++) {
+                if (i > 2) psh_cat_lim(spec, " ", sizeof(spec));
+                psh_cat_lim(spec, argv[i], sizeof(spec));
+            }
+            OliveTimeInfo ti;
+            olive_tz_zero(&ti, sizeof(ti));
+            if (!sh->ops.get_time_info || !sh->ops.get_time_info(sh->ops.ctx, &ti)) {
+                olive_tz_resolve("UTC", &ti);
+            }
+            u64 target_u = 0;
+            if (!olive_parse_datetime_str(spec, &ti, &target_u)) {
+                psh_buf_puts(err, "timedatectl: invalid time: ");
+                psh_buf_puts(err, spec);
+                psh_buf_putc(err, '\n');
+                return 1;
+            }
+            if (!sh->ops.set_wall_time || sh->ops.set_wall_time(sh->ops.ctx, target_u) != OLIVE_OK) {
+                psh_buf_puts(err, "timedatectl: failed to set system time\n");
+                return 1;
+            }
+            psh_buf_puts(out, "System time updated (epoch ");
+            psh_buf_put_u64(out, target_u);
+            psh_buf_puts(out, " UTC)\n");
+            return 0;
+        }
+        /* status */
+        OliveTimeInfo ti;
+        olive_tz_zero(&ti, sizeof(ti));
+        if (!sh->ops.get_time_info || !sh->ops.get_time_info(sh->ops.ctx, &ti)) {
+            olive_tz_resolve("UTC", &ti);
+            ti.wall_valid = 0U;
+        }
+        OliveTimeInfo utc_ti;
+        olive_tz_zero(&utc_ti, sizeof(utc_ti));
+        olive_tz_resolve("UTC", &utc_ti);
+        OliveDateTime ldt, udt;
+        olive_unix_to_datetime(ti.unix_sec, &ti, &ldt);
+        olive_unix_to_datetime(ti.unix_sec, &utc_ti, &udt);
+        char lbuf[64], ubuf[64], obuf[8];
+        olive_format_datetime(&ldt, ti.unix_sec, "%a %Y-%m-%d %H:%M:%S %Z", lbuf, sizeof(lbuf));
+        olive_format_datetime(&udt, ti.unix_sec, "%a %Y-%m-%d %H:%M:%S UTC", ubuf, sizeof(ubuf));
+        olive_format_offset(ldt.tz_offset_min, false, obuf, sizeof(obuf));
+        psh_buf_puts(out, "      Local time: "); psh_buf_puts(out, lbuf); psh_buf_putc(out, '\n');
+        psh_buf_puts(out, "  Universal time: "); psh_buf_puts(out, ubuf); psh_buf_putc(out, '\n');
+        psh_buf_puts(out, "       Time zone: "); psh_buf_puts(out, ti.tz_name);
+        psh_buf_puts(out, " ("); psh_buf_puts(out, ldt.tz_abbr); psh_buf_puts(out, ", ");
+        psh_buf_puts(out, obuf); psh_buf_puts(out, ")\n");
+        psh_buf_puts(out, "      DST active: "); psh_buf_puts(out, ldt.is_dst ? "yes\n" : "no\n");
+        psh_buf_puts(out, "      Wall clock: "); psh_buf_puts(out, ti.wall_valid ? "synchronized" : "unavailable");
+        if (ti.wall_valid) {
+            psh_buf_puts(out, " (epoch "); psh_buf_put_u64(out, ti.unix_sec); psh_buf_putc(out, ')');
+        }
+        psh_buf_putc(out, '\n');
         return 0;
     }
     if (psh_strcmp(c, "dmesg") == 0) {

@@ -1072,12 +1072,18 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
     /* Capture UEFI wall-clock time BEFORE ExitBootServices for TLS cert checks */
     u64 boot_unix_sec = 0;
     u32 boot_time_valid = 0;
+    i16 boot_tz_offset_min = 0;
+    u16 boot_tz_valid = 0;
     if (g_st->RuntimeServices && g_st->RuntimeServices->GetTime) {
         EFI_TIME efi_t;
         memset(&efi_t, 0, sizeof(efi_t));
         EFI_STATUS tst = g_st->RuntimeServices->GetTime(&efi_t, NULL);
         if (!EFI_ERROR(tst) && efi_time_to_unix(&efi_t, &boot_unix_sec)) {
             boot_time_valid = 1U;
+            if (efi_t.TimeZone >= -840 && efi_t.TimeZone <= 720) {
+                boot_tz_offset_min = (i16)(-efi_t.TimeZone);
+                boot_tz_valid = 1U;
+            }
             puts16(u"[OLIVE BOOT] UEFI UTC epoch=");
             put_dec(boot_unix_sec);
             puts16(u"\r\n");
@@ -1144,7 +1150,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_tab
     bi->buildid_size = buildid_file_size;
     bi->boot_unix_sec = boot_unix_sec;
     bi->boot_time_valid = boot_time_valid;
-    bi->reserved2 = 0;
+    bi->boot_tz_offset_min = boot_tz_offset_min;
+    bi->boot_tz_valid = boot_tz_valid;
     bi->init_phys_base = (u64)init_file;
     bi->init_size = init_file_size;
     bi->shell_phys_base = (u64)shell_file;

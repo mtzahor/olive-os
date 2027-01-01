@@ -123,6 +123,9 @@ REQUIRED_MARKERS = [
     "[WIFI] Selftest saved /etc/wifi.conf (mode 0600, owner readback OK)",
     "-rw-------",
     "Permission denied",
+    "JST+0900",
+    "Time zone: Asia/Jerusalem",
+    "Local time:",
     "Shutting down...",
 ]
 
@@ -229,6 +232,12 @@ def main() -> int:
         "printf '10 a\\n2 b\\n' | sort -n | head -n 1",
         "printf 'hi\\nfoo\\n' | sed -n 's/foo/sed_ok/p' | tr a-z A-Z",
         "rm -f /tmp/hello /tmp/arr.c /tmp/fix.c /tmp/mvf",
+        "date -u +%Y",
+        "TZ=Asia/Tokyo date +%Z%z",
+        "timedatectl set-timezone Asia/Jerusalem",
+        "timedatectl",
+        "date +%Z",
+        "timedatectl set-timezone UTC",
         "open calc; open monitor; open wifi selftest; sleep 1; ls -la /etc; cat /etc/wifi.conf; cat /etc//wifi.conf; chmod 0644 /etc/wifi.conf; rm /etc/wifi.conf; echo hacked > /etc/wifi.conf; kill wifi",
         "open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown",
     ]

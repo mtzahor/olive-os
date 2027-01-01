@@ -144,6 +144,8 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define ACT_BOOTLOG_TEST    12U
 #define ACT_STOR_TEST       13U
 #define ACT_STOR_GUARD_TEST 14U
+#define ACT_SET_TIMEZONE    15U
+#define ACT_SET_WALL_TIME   16U
 
 /* RPC ops for APP_MSG_RPC_REQ (brokered by desktop compositor to ramfs/netd) */
 #define RPC_FS_LIST    1U
@@ -173,6 +175,8 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define RPC_STOR_RESCAN      24U
 #define RPC_STOR_INSTALL_MOD 25U
 #define RPC_FS_WRITE_MODE    26U
+#define RPC_TIME_SET_TZ      27U
+#define RPC_TIME_SET_WALL    28U
 
 typedef struct {
     u32 vol_id;

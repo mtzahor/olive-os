@@ -1557,6 +1557,30 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         return OLIVE_OK;
     }
 
+    case SYS_TIME_CTL: {
+        u32 op = (u32)a1;
+        if (op == OLIVE_TIME_OP_GET_INFO) {
+            OliveTimeInfo ti;
+            timer_get_time_info(&ti);
+            if (!copy_to_user(proc, a2, &ti, sizeof(ti))) return OLIVE_ERR_FAULT;
+            return OLIVE_OK;
+        }
+        CapSlot s;
+        i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, RIGHT_WRITE, &s);
+        if (rc != OLIVE_OK) return rc;
+        if (op == OLIVE_TIME_OP_SET_TZ) {
+            char tzbuf[32];
+            memset(tzbuf, 0, sizeof(tzbuf));
+            if (!copy_from_user(proc, tzbuf, a2, sizeof(tzbuf) - 1)) return OLIVE_ERR_FAULT;
+            tzbuf[sizeof(tzbuf) - 1] = 0;
+            return timer_set_timezone(tzbuf);
+        }
+        if (op == OLIVE_TIME_OP_SET_WALL) {
+            return timer_set_wall_unix_sec(a2);
+        }
+        return OLIVE_ERR_INVAL;
+    }
+
     default:
         return OLIVE_ERR_NOSYS;
     }

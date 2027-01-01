@@ -639,15 +639,48 @@ static const ManPage g_man_pages[] = {
         "sysinfo(1), olive(7)"
     },
     {
-        "free", "uptime date dmesg ps", 1,
-        "inspect memory, uptime, clock, kernel log, and threads",
-        "free [-h] | uptime | date [+%s] | dmesg | ps",
-        "Displays RAM usage, monotonic uptime, UTC clock, kernel ring buffer, and\n"
-        "all active kernel and Ring 3 threads.",
+        "free", "uptime dmesg ps", 1,
+        "inspect memory, uptime, kernel log, and threads",
+        "free [-h] | uptime | dmesg | ps",
+        "Displays RAM usage, monotonic uptime, kernel ring buffer, and all\n"
+        "active kernel and Ring 3 threads.",
         "-h   Human-readable memory units (free)",
         "free -h\n"
         "ps | grep app-",
-        "sysinfo(1), mem(1), klog(1)"
+        "sysinfo(1), mem(1), klog(1), date(1)"
+    },
+    {
+        "date", NULL, 1,
+        "print or set the system date and time",
+        "date [-u] [-I] [-R] [-d <spec>] [-s <spec>] [+<format>]",
+        "Displays the wall-clock date and time in the active system time zone,\n"
+        "or in UTC with -u. Honors the TZ variable for per-command overrides\n"
+        "and supports strftime-style formats (%Y, %m, %d, %H, %M, %S, %Z, %z, %s).",
+        "-u   Print or interpret time in UTC\n"
+        "-I   ISO-8601 date (%F)\n"
+        "-R   RFC-2822 timestamp\n"
+        "-d   Format the given datetime or @epoch\n"
+        "-s   Set the system wall-clock time (requires CAP_SYSINFO WRITE)",
+        "date\n"
+        "date -u +%F\\ %T\n"
+        "TZ=Asia/Tokyo date +%Z%z",
+        "timedatectl(1), uptime(1)"
+    },
+    {
+        "timedatectl", "tz", 1,
+        "query and change the system time zone and clock",
+        "timedatectl [status | list-timezones [filter] | set-timezone <zone> | set-time <dt>]",
+        "Shows local time, universal time, active time zone abbreviation, UTC\n"
+        "offset, DST state, and wall-clock synchronization status. Built-in IANA\n"
+        "time zones cover 35 regions with automatic DST rules and UTC+/-HH:MM.",
+        "status           Show current clock and time zone summary\n"
+        "list-timezones   List available IANA time zones (optional filter)\n"
+        "set-timezone     Set active system time zone\n"
+        "set-time         Set wall-clock UTC/local time",
+        "timedatectl\n"
+        "timedatectl list-timezones Europe\n"
+        "timedatectl set-timezone Asia/Jerusalem",
+        "date(1)"
     },
     {
         "acpi", NULL, 1,

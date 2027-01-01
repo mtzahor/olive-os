@@ -897,6 +897,15 @@ static void cmd_sectest(void) {
             sec_expect(sys_watchdog_pet((u32)ro_sys, 0) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects watchdog_pet", &fails);
             {
+                OliveTimeInfo ro_ti; a_memset(&ro_ti, 0, sizeof(ro_ti));
+                sec_expect(sys_get_time_info(&ro_ti) == OLIVE_OK,
+                           "time_ctl GET_INFO allowed for Ring 3", &fails);
+                sec_expect(sys_set_timezone((u32)ro_sys, "UTC") == OLIVE_ERR_ACCESS,
+                           "RO sysinfo rejects time_ctl SET_TZ", &fails);
+                sec_expect(sys_set_wall_time((u32)ro_sys, 1767225600ULL) == OLIVE_ERR_ACCESS,
+                           "RO sysinfo rejects time_ctl SET_WALL", &fails);
+            }
+            {
                 OliveStorWriteReq sw; a_memset(&sw, 0, sizeof(sw)); sw.vol_id = 0xFFFFFFFFU;
                 OlivePartCreateReq pc; a_memset(&pc, 0, sizeof(pc)); pc.dev_id = 0xFFFFFFFFU;
                 OlivePartTargetReq pt; a_memset(&pt, 0, sizeof(pt)); pt.dev_id = 0xFFFFFFFFU; pt.part_idx = 0xFFFFFFFFU;
@@ -1173,6 +1182,9 @@ static i64 term_sh_diag(void *ctx, u32 kind, char *buf, usize cap) {
 }
 
 static u64  term_sh_time(void *ctx) { (void)ctx; return sys_get_time_ns(); }
+static bool term_sh_time_info(void *ctx, OliveTimeInfo *out) { (void)ctx; return sys_get_time_info(out) == OLIVE_OK; }
+static i64  term_sh_set_tz(void *ctx, const char *tz) { (void)ctx; return rpc_time_set_tz(tz); }
+static i64  term_sh_set_wall(void *ctx, u64 sec) { (void)ctx; return rpc_time_set_wall(sec); }
 static void term_sh_sleep(void *ctx, u64 ms) { (void)ctx; sys_sleep_ms(ms); }
 static u32  term_sh_pid(void *ctx) { (void)ctx; return g_shm ? g_shm->app_pid : 0; }
 static u32 g_child_proc = 0;
@@ -1346,7 +1358,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
             term_println_c("                 find tree du df cmp diff cksum   (unified / RAMFS + /mnt/volN RO FAT32)", 0);
             term_println_c("Text & Streams:  head tail wc grep egrep fgrep sed cut tr sort uniq tee nl rev tac fold", 0);
             term_println_c("                 hexdump od xxd strings seq yes xargs awk base64", 0);
-            term_println_c("System & Shell:  uname hostname whoami id nproc free uptime date dmesg reboot poweroff", 0);
+            term_println_c("System & Shell:  uname hostname whoami id nproc free uptime date timedatectl dmesg reboot", 0);
             term_println_c("Syntax:          |  >  >>  <  <<<  2>  2>&1  ;  &&  ||  '...'  \"...\"  $VAR  ${VAR:-d}", 1);
             term_println_c("                 $((expr))  $(cmd)  `cmd`  * ? [...]  if/elif/else/fi  for/while/until  case", 1);
         } else {
@@ -1661,6 +1673,9 @@ static void term_init(void) {
     ops.get_sysinfo = term_sh_sysinfo;
     ops.get_diag = term_sh_diag;
     ops.get_time_ns = term_sh_time;
+    ops.get_time_info = term_sh_time_info;
+    ops.set_timezone = term_sh_set_tz;
+    ops.set_wall_time = term_sh_set_wall;
     ops.sleep_ms = term_sh_sleep;
     ops.get_pid = term_sh_pid;
     ops.power_action = term_sh_power;

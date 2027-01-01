@@ -423,6 +423,22 @@ i64 rpc_stor_part_format(const OlivePartFormatReq *req) {
     return rep.status;
 }
 
+i64 rpc_time_set_tz(const char *tz_spec) {
+    if (!tz_spec || !tz_spec[0]) return OLIVE_ERR_INVAL;
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_TIME_SET_TZ, tz_spec, 0, 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+i64 rpc_time_set_wall(u64 unix_sec) {
+    char buf[32];
+    usize n = a_fmt_u64(buf, sizeof(buf), unix_sec);
+    buf[n] = 0;
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_TIME_SET_WALL, buf, 0, 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
 i64 rpc_stor_init_gpt(const OliveInitGptReq *req) {
     a_memcpy(g_shm->rpc_buf, req, sizeof(*req)); g_shm->rpc_len = sizeof(*req);
     WmRpcRepPayload rep;

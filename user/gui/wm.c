@@ -66,7 +66,9 @@ static bool   g_dirty_cursor_only = false;
 static bool   g_power_menu = false;
 static bool   g_theme_menu = false;
 static bool   g_battery_menu = false;
+static bool   g_clock_menu = false;
 static bool   g_ctx_menu = false;
+static i32    g_clock_pill_w = 140;
 static bool   g_launcher_open = false;
 static char   g_launcher_query[24];
 static usize  g_launcher_qlen = 0;
@@ -207,6 +209,24 @@ static Rect dock_redraw_rect(void) {
 }
 
 static Rect menubar_battery_btn_rect(void) { i32 h = MENUBAR_H; return (Rect){ (i32)g_fb_w - 142, (h - 22) / 2, 68, 22 }; }
+static Rect menubar_clock_pill_rect(void) {
+    i32 h = MENUBAR_H;
+    i32 w = g_clock_pill_w + 18;
+    return (Rect){ ((i32)g_fb_w - w) / 2, (h - 24) / 2, w, 24 };
+}
+static Rect clock_menu_rect(void) {
+    i32 w = 340, h = 382;
+    i32 x = ((i32)g_fb_w - w) / 2;
+    if (x < 8) x = 8;
+    return (Rect){ x, MENUBAR_H + 6, w, h };
+}
+static const char *const k_quick_tz[6] = {
+    "UTC", "America/New_York", "Europe/London",
+    "Europe/Berlin", "Asia/Jerusalem", "Asia/Tokyo"
+};
+static const char *const k_quick_tz_lbl[6] = {
+    "UTC", "New York", "London", "Berlin", "Jerusalem", "Tokyo"
+};
 static Rect menubar_theme_btn_rect(void) { i32 h = MENUBAR_H; return (Rect){ (i32)g_fb_w - 68, (h - 22) / 2, 26, 22 }; }
 static Rect menubar_power_btn_rect(void) { i32 h = MENUBAR_H; return (Rect){ (i32)g_fb_w - 36, (h - 22) / 2, 26, 22 }; }
 static Rect menubar_net_pill_rect(void) {
@@ -268,12 +288,12 @@ void wm_show_toast(const char *msg) {
 }
 void wm_open_power_menu(bool open) {
     g_power_menu = open;
-    if (open) { g_theme_menu = false; g_battery_menu = false; g_ctx_menu = false; g_launcher_open = false; }
+    if (open) { g_theme_menu = false; g_battery_menu = false; g_clock_menu = false; g_ctx_menu = false; g_launcher_open = false; }
     g_dirty_all = true;
 }
 void wm_open_theme_menu(bool open) {
     g_theme_menu = open;
-    if (open) { g_power_menu = false; g_battery_menu = false; g_ctx_menu = false; g_launcher_open = false; }
+    if (open) { g_power_menu = false; g_battery_menu = false; g_clock_menu = false; g_ctx_menu = false; g_launcher_open = false; }
     g_dirty_all = true;
 }
 void wm_open_battery_menu(bool open) {
@@ -281,6 +301,7 @@ void wm_open_battery_menu(bool open) {
     if (open) {
         g_power_menu = false;
         g_theme_menu = false;
+        g_clock_menu = false;
         g_ctx_menu = false;
         g_launcher_open = false;
         (void)sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_TELEMETRY, (u64)&g_acpi_tel, 0);
@@ -288,6 +309,129 @@ void wm_open_battery_menu(bool open) {
         uacpi_read_battery(INIT_CAP_SYSINFO, &g_acpi_state, &g_battery);
     }
     g_dirty_all = true;
+}
+void wm_open_clock_menu(bool open) {
+    g_clock_menu = open;
+    if (open) {
+        g_power_menu = false;
+        g_theme_menu = false;
+        g_battery_menu = false;
+        g_ctx_menu = false;
+        g_launcher_open = false;
+    }
+    g_dirty_all = true;
+}
+
+static bool wm_find_olive_data_vol(u32 *out_vol_id) {
+    OliveStorageInfo si;
+    g_memset(&si, 0, sizeof(si));
+    if (sys_storage_info(INIT_CAP_SYSINFO, &si) != OLIVE_OK) return false;
+    for (u32 i = 0; i < si.vol_count; i++) {
+        if (!si.vols[i].read_only && !si.vols[i].is_esp &&
+            str_contains_ci(si.vols[i].label, "OLIVE")) {
+            *out_vol_id = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void wm_load_persisted_timezone(void) {
+    char tzbuf[40];
+    g_memset(tzbuf, 0, sizeof(tzbuf));
+    bool loaded = false;
+
+    u32 dvol = 0;
+    if (wm_find_olive_data_vol(&dvol)) {
+        OliveStorReadReq rr;
+        g_memset(&rr, 0, sizeof(rr));
+        rr.vol_id = dvol;
+        rr.max_len = sizeof(tzbuf) - 1;
+        rr.buf_ptr = (u64)tzbuf;
+        g_strcpy_lim(rr.path, "/TIMEZONE.CFG", sizeof(rr.path));
+        i64 got = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&rr);
+        if (got > 0) {
+            tzbuf[got] = 0;
+            for (i64 i = 0; i < got; i++) {
+                if (tzbuf[i] == '\n' || tzbuf[i] == '\r') { tzbuf[i] = 0; break; }
+            }
+            if (tzbuf[0] && sys_set_timezone(INIT_CAP_SYSINFO, tzbuf) == OLIVE_OK) {
+                loaded = true;
+            }
+        }
+    }
+    if (!loaded && g_has_ramfs) {
+        g_memset(tzbuf, 0, sizeof(tzbuf));
+        i64 got = ramfs_read_file(0, "etc/timezone", tzbuf, sizeof(tzbuf));
+        if (got > 0) {
+            for (usize i = 0; tzbuf[i]; i++) {
+                if (tzbuf[i] == '\n' || tzbuf[i] == '\r') { tzbuf[i] = 0; break; }
+            }
+            if (tzbuf[0] && sys_set_timezone(INIT_CAP_SYSINFO, tzbuf) == OLIVE_OK) {
+                loaded = true;
+            }
+        }
+    }
+    if (g_has_ramfs) {
+        OliveTimeInfo ti;
+        g_memset(&ti, 0, sizeof(ti));
+        if (sys_get_time_info(&ti) == OLIVE_OK && ti.tz_name[0]) {
+            char line[40];
+            usize p = 0;
+            g_append(line, &p, sizeof(line), ti.tz_name);
+            g_append(line, &p, sizeof(line), "\n");
+            (void)ramfs_write_file_mode(0, "etc/timezone", line, p, 0644);
+        }
+    }
+}
+
+i64 wm_set_timezone(const char *tz_spec) {
+    i64 rc = sys_set_timezone(INIT_CAP_SYSINFO, tz_spec);
+    if (rc != OLIVE_OK) return rc;
+
+    OliveTimeInfo ti;
+    g_memset(&ti, 0, sizeof(ti));
+    if (sys_get_time_info(&ti) == OLIVE_OK && ti.tz_name[0]) {
+        char line[40];
+        usize p = 0;
+        g_append(line, &p, sizeof(line), ti.tz_name);
+        g_append(line, &p, sizeof(line), "\n");
+        if (g_has_ramfs) {
+            (void)ramfs_write_file_mode(0, "etc/timezone", line, p, 0644);
+        }
+        u32 dvol = 0;
+        if (wm_find_olive_data_vol(&dvol)) {
+            OliveStorWriteReq wr;
+            g_memset(&wr, 0, sizeof(wr));
+            wr.vol_id = dvol;
+            wr.offset = 0;
+            wr.len = (u32)p;
+            wr.flags = OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC;
+            wr.buf_ptr = (u64)line;
+            g_strcpy_lim(wr.path, "/TIMEZONE.CFG", sizeof(wr.path));
+            (void)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&wr);
+        }
+        bool is_dst = false;
+        olive_tz_effective_offset(ti.tz_offset_min, ti.tz_dst_rule, ti.unix_sec, &is_dst);
+        char msg[64];
+        usize mp = 0;
+        g_append(msg, &mp, sizeof(msg), "Timezone: ");
+        g_append(msg, &mp, sizeof(msg), ti.tz_name);
+        g_append(msg, &mp, sizeof(msg), " (");
+        g_append(msg, &mp, sizeof(msg), is_dst ? ti.tz_dst_abbr : ti.tz_std_abbr);
+        g_append(msg, &mp, sizeof(msg), ")");
+        wm_show_toast(msg);
+    }
+    g_dirty_all = true;
+    return OLIVE_OK;
+}
+
+i64 wm_set_wall_time(u64 unix_sec) {
+    i64 rc = sys_set_wall_time(INIT_CAP_SYSINFO, unix_sec);
+    if (rc != OLIVE_OK) return rc;
+    wm_show_toast("System clock updated");
+    g_dirty_all = true;
+    return OLIVE_OK;
 }
 void wm_set_brightness(u32 pct) {
     if (pct < 5U) pct = 5U;
@@ -308,7 +452,7 @@ void wm_set_brightness(u32 pct) {
 void wm_toggle_launcher(void) {
     g_launcher_open = !g_launcher_open;
     if (g_launcher_open) {
-        g_power_menu = g_theme_menu = g_battery_menu = g_ctx_menu = false;
+        g_power_menu = g_theme_menu = g_battery_menu = g_clock_menu = g_ctx_menu = false;
         g_launcher_qlen = 0;
         g_launcher_query[0] = 0;
         g_launcher_hover = -1;
@@ -689,6 +833,7 @@ void wm_init(void) {
     g_perf_win_ns = g_last_tick_ns;
     wm_refresh_audio();
     wm_refresh_wifi_status();
+    wm_load_persisted_timezone();
     (void)uacpi_query(INIT_CAP_SYSINFO, &g_acpi_state);
     g_acpi_tel = g_acpi_state.tel;
     uacpi_read_battery(INIT_CAP_SYSINFO, &g_acpi_state, &g_battery);
@@ -895,6 +1040,18 @@ void wm_handle_event(const OliveInputEvent *ev) {
                 else if (rx >= 106 && rx < 194) hmi = 1;
                 else if (rx >= 200 && rx < 286) hmi = 2;
             }
+        } else if (g_clock_menu && pt_in_rect(ev->x, ev->y, clock_menu_rect())) {
+            Rect cr = clock_menu_rect();
+            i32 ry = ev->y - cr.y;
+            i32 rx = ev->x - cr.x;
+            if (ry >= 268 && ry < 330 && rx >= 12 && rx < cr.w - 12) {
+                int col = (rx - 12) / 106;
+                int row = (ry - 268) / 32;
+                if (col >= 0 && col < 3 && row >= 0 && row < 2) hmi = row * 3 + col;
+            } else if (ry >= 338 && ry < 370) {
+                if (rx >= 12 && rx < 214) hmi = 10;
+                else if (rx >= 222 && rx < 328) hmi = 11;
+            }
         }
         if (hmi != g_hover_menu_idx) { g_hover_menu_idx = hmi; need_scene = true; g_dirty_all = true; }
 
@@ -979,6 +1136,30 @@ void wm_handle_event(const OliveInputEvent *ev) {
             return;
         }
 
+        if (g_clock_menu) {
+            Rect cr = clock_menu_rect();
+            if (pt_in_rect(ev->x, ev->y, cr)) {
+                i32 ry = ev->y - cr.y;
+                i32 rx = ev->x - cr.x;
+                if (ry >= 268 && ry < 330 && rx >= 12 && rx < cr.w - 12) {
+                    int col = (rx - 12) / 106;
+                    int row = (ry - 268) / 32;
+                    if (col >= 0 && col < 3 && row >= 0 && row < 2) {
+                        (void)wm_set_timezone(k_quick_tz[row * 3 + col]);
+                    }
+                    return;
+                }
+                if (ry >= 338 && ry < 370) {
+                    g_clock_menu = false;
+                    if (rx >= 12 && rx < 214) wm_open_app_with_arg(APP_CLOCK, "tz");
+                    else if (rx >= 222 && rx < 328) wm_open_app(APP_CALENDAR);
+                    g_dirty_all = true;
+                }
+                return;
+            }
+            g_clock_menu = false;
+            g_dirty_all = true;
+        }
         if (g_battery_menu) {
             Rect br = battery_menu_rect();
             if (pt_in_rect(ev->x, ev->y, br)) {
@@ -1087,6 +1268,7 @@ void wm_handle_event(const OliveInputEvent *ev) {
             if (pt_in_rect(ev->x, ev->y, menubar_power_btn_rect())) { wm_open_power_menu(!g_power_menu); return; }
             if (pt_in_rect(ev->x, ev->y, menubar_theme_btn_rect())) { wm_open_theme_menu(!g_theme_menu); return; }
             if (pt_in_rect(ev->x, ev->y, menubar_battery_btn_rect())) { wm_open_battery_menu(!g_battery_menu); return; }
+            if (pt_in_rect(ev->x, ev->y, menubar_clock_pill_rect())) { wm_open_clock_menu(!g_clock_menu); return; }
             if (g_fb_w >= 1400U && pt_in_rect(ev->x, ev->y, menubar_gpu_pill_rect())) { wm_open_app(APP_MONITOR); return; }
             if (pt_in_rect(ev->x, ev->y, menubar_net_pill_rect())) { wm_open_app(APP_WIFI); return; }
             return;
@@ -1207,6 +1389,7 @@ void wm_handle_event(const OliveInputEvent *ev) {
             if (ev->code == 't' || ev->code == 'T') { wm_set_theme((ThemeId)((g_theme_id + 1) % THEME_COUNT)); return; }
             if (ev->code == 'p' || ev->code == 'P') { wm_open_power_menu(!g_power_menu); return; }
             if (ev->code == 'b' || ev->code == 'B') { wm_open_battery_menu(!g_battery_menu); return; }
+            if (ev->code == 'c' || ev->code == 'C') { wm_open_clock_menu(!g_clock_menu); return; }
             if (ev->code == 'w' || ev->code == 'W') { wm_open_app(APP_WIFI); return; }
             if (ev->code == 'i' || ev->code == 'I') { wm_open_app(APP_INSTALLER); return; }
             if (ev->code == '-' && (g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT)) {
@@ -1234,8 +1417,8 @@ void wm_handle_event(const OliveInputEvent *ev) {
                 return;
             }
         }
-        if (ev->code == OLIVE_KEY_ESC && (g_power_menu || g_theme_menu || g_battery_menu || g_ctx_menu || g_launcher_open)) {
-            g_power_menu = g_theme_menu = g_battery_menu = g_ctx_menu = g_launcher_open = false;
+        if (ev->code == OLIVE_KEY_ESC && (g_power_menu || g_theme_menu || g_battery_menu || g_clock_menu || g_ctx_menu || g_launcher_open)) {
+            g_power_menu = g_theme_menu = g_battery_menu = g_clock_menu = g_ctx_menu = g_launcher_open = false;
             g_dirty_all = true;
             return;
         }
@@ -1281,6 +1464,7 @@ void wm_tick(u64 now_ns) {
             wm_refresh_wifi_status();
             if (g_has_netd) host_request_net_status_refresh();
         }
+        if (g_clock_menu) wm_request_redraw_rect(clock_menu_rect());
         wm_request_redraw_rect((Rect){ 0, 0, (i32)g_fb_w, MENUBAR_H + 2 });
     }
 
@@ -1462,19 +1646,37 @@ static void draw_menubar(void) {
         gfx_draw_text(&g_font_ui12, x, (MENUBAR_H - g_font_ui12.line_height) / 2, info, g_th->text_muted);
     }
 
-    u64 secs = (sys_get_time_ns() - g_boot_ns) / 1000000000ULL;
-    u64 mins = secs / 60, hrs = mins / 60;
-    char clk[32];
-    usize cp = 0;
-    if (hrs > 0) { if (hrs < 10) g_append(clk, &cp, sizeof(clk), "0"); cp += g_fmt_u64(clk + cp, sizeof(clk) - cp, hrs); g_append(clk, &cp, sizeof(clk), ":"); }
-    u64 dm = mins % 60, ds = secs % 60;
-    if (dm < 10) g_append(clk, &cp, sizeof(clk), "0");
-    cp += g_fmt_u64(clk + cp, sizeof(clk) - cp, dm);
-    g_append(clk, &cp, sizeof(clk), ":");
-    if (ds < 10) g_append(clk, &cp, sizeof(clk), "0");
-    cp += g_fmt_u64(clk + cp, sizeof(clk) - cp, ds);
+    OliveTimeInfo ti;
+    g_memset(&ti, 0, sizeof(ti));
+    char clk[40];
+    if (sys_get_time_info(&ti) == OLIVE_OK && ti.wall_valid) {
+        OliveDateTime dt;
+        olive_unix_to_datetime(ti.unix_sec, &ti, &dt);
+        if (g_fb_w >= 1100U) {
+            olive_format_datetime(&dt, ti.unix_sec, "%a %b %e  %H:%M %Z", clk, sizeof(clk));
+        } else {
+            olive_format_datetime(&dt, ti.unix_sec, "%b %e  %H:%M", clk, sizeof(clk));
+        }
+    } else {
+        u64 secs = (sys_get_time_ns() - g_boot_ns) / 1000000000ULL;
+        u64 mins = secs / 60, hrs = mins / 60;
+        usize cp = 0;
+        if (hrs > 0) { if (hrs < 10) g_append(clk, &cp, sizeof(clk), "0"); cp += g_fmt_u64(clk + cp, sizeof(clk) - cp, hrs); g_append(clk, &cp, sizeof(clk), ":"); }
+        u64 dm = mins % 60, ds = secs % 60;
+        if (dm < 10) g_append(clk, &cp, sizeof(clk), "0");
+        cp += g_fmt_u64(clk + cp, sizeof(clk) - cp, dm);
+        g_append(clk, &cp, sizeof(clk), ":");
+        if (ds < 10) g_append(clk, &cp, sizeof(clk), "0");
+        cp += g_fmt_u64(clk + cp, sizeof(clk) - cp, ds);
+    }
     i32 lw = gfx_text_w(&g_font_ui15b, clk);
-    gfx_draw_text(&g_font_ui15b, ((i32)g_fb_w - lw) / 2, (MENUBAR_H - g_font_ui15b.line_height) / 2, clk, g_th->text_primary);
+    g_clock_pill_w = lw;
+    Rect cpill = menubar_clock_pill_rect();
+    if (g_clock_menu || pt_in_rect(g_cur_x, g_cur_y, cpill)) {
+        gfx_fill_rrect(cpill.x, cpill.y, cpill.w, cpill.h, 7, g_th->surface_hover);
+    }
+    gfx_draw_text(&g_font_ui15b, ((i32)g_fb_w - lw) / 2, (MENUBAR_H - g_font_ui15b.line_height) / 2, clk,
+                  g_clock_menu ? g_th->accent : g_th->text_primary);
 
     i32 ilw = gfx_text_w(&g_font_ui12, g_input_badge);
     i32 ix = (i32)g_fb_w - 156 - ilw - 14;
@@ -1859,6 +2061,101 @@ static void draw_launcher(void) {
 
 static void draw_menus(void) {
     u32 menu_tint = (g_th->glass_tint & 0x00FFFFFFU) | (218U << 24);
+    if (g_clock_menu) {
+        Rect r = clock_menu_rect();
+        gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, 14, 20, g_th->is_light ? 56 : 118, 8);
+        gfx_draw_frost_panel(r.x, r.y, r.w, r.h, 14, menu_tint);
+
+        OliveTimeInfo ti;
+        g_memset(&ti, 0, sizeof(ti));
+        bool valid = (sys_get_time_info(&ti) == OLIVE_OK && ti.wall_valid);
+        OliveDateTime dt;
+        olive_tz_zero(&dt, sizeof(dt));
+        if (valid) {
+            olive_unix_to_datetime(ti.unix_sec, &ti, &dt);
+        } else {
+            dt.year = 2026; dt.month = 12; dt.day = 25;
+            olive_tz_copy(dt.tz_abbr, "UTC", sizeof(dt.tz_abbr));
+        }
+
+        /* Hero time + date card */
+        i32 hx = r.x + 12, hy = r.y + 12, hw = r.w - 24;
+        gfx_fill_rrect(hx, hy, hw, 82, 10, g_th->card_bg_alt);
+        gfx_stroke_rrect(hx, hy, hw, 82, 10, g_th->border_subtle);
+        char tbuf[16], dbuf[48], zbadge[28];
+        if (valid) {
+            olive_format_datetime(&dt, ti.unix_sec, "%H:%M:%S", tbuf, sizeof(tbuf));
+            olive_format_datetime(&dt, ti.unix_sec, "%A, %B %e, %Y", dbuf, sizeof(dbuf));
+        } else {
+            g_strcpy_lim(tbuf, "--:--:--", sizeof(tbuf));
+            g_strcpy_lim(dbuf, "Wall clock unavailable", sizeof(dbuf));
+        }
+        gfx_draw_text(&g_font_ui28, hx + 12, hy + 10, tbuf, g_th->text_primary);
+        gfx_draw_text_trunc(&g_font_ui12, hx + 12, hy + 52, hw - 24, dbuf, g_th->text_secondary);
+
+        char obuf[8];
+        olive_format_offset(dt.tz_offset_min, true, obuf, sizeof(obuf));
+        usize zp = 0;
+        g_append(zbadge, &zp, sizeof(zbadge), dt.tz_abbr[0] ? dt.tz_abbr : "UTC");
+        g_append(zbadge, &zp, sizeof(zbadge), " UTC");
+        g_append(zbadge, &zp, sizeof(zbadge), obuf);
+        i32 zw = gfx_text_w(&g_font_ui12, zbadge) + 14;
+        Rect zr = { hx + hw - zw - 10, hy + 14, zw, 22 };
+        gfx_fill_rrect(zr.x, zr.y, zr.w, zr.h, 6, g_th->accent_soft);
+        gfx_draw_text_center(&g_font_ui12, zr, zbadge, g_th->accent);
+
+        /* Mini month calendar */
+        i32 cy = r.y + 104, ch = 152;
+        gfx_fill_rrect(hx, cy, hw, ch, 10, g_th->card_bg_alt);
+        gfx_stroke_rrect(hx, cy, hw, ch, 10, g_th->border_subtle);
+        char mhdr[32];
+        olive_format_datetime(&dt, ti.unix_sec, "%B %Y", mhdr, sizeof(mhdr));
+        gfx_draw_text(&g_font_ui12, hx + 12, cy + 8, mhdr, g_th->text_primary);
+        static const char *const wds[7] = { "S","M","T","W","T","F","S" };
+        i32 cell_w = (hw - 16) / 7;
+        for (int i = 0; i < 7; i++) {
+            gfx_draw_text_center(&g_font_ui12, (Rect){ hx + 8 + i * cell_w, cy + 26, cell_w, 16 },
+                                 wds[i], g_th->text_muted);
+        }
+        i64 first_day = olive_days_from_civil(dt.year, dt.month, 1U);
+        u32 start_wd = olive_weekday_from_days(first_day);
+        u32 dim = olive_days_in_month(dt.year, dt.month);
+        for (u32 day = 1U; day <= dim; day++) {
+            u32 slot = start_wd + (day - 1U);
+            i32 col = (i32)(slot % 7U), row = (i32)(slot / 7U);
+            Rect dr = { hx + 8 + col * cell_w + 3, cy + 44 + row * 17, cell_w - 6, 16 };
+            bool is_today = valid && (day == dt.day);
+            if (is_today) gfx_fill_rrect(dr.x, dr.y, dr.w, dr.h, 5, g_th->accent);
+            char ds[4];
+            g_fmt_u64(ds, sizeof(ds), day);
+            gfx_draw_text_center(&g_font_ui12, dr, ds, is_today ? g_th->accent_text : g_th->text_secondary);
+        }
+
+        /* Quick Time Zone 2x3 chips */
+        for (int i = 0; i < 6; i++) {
+            int col = i % 3, row = i / 3;
+            Rect qr = { hx + col * 106, r.y + 268 + row * 32, 100, 26 };
+            bool cur = (ti.tz_name[0] && olive_tz_streq_ci(ti.tz_name, k_quick_tz[i]));
+            bool hov = (g_hover_menu_idx == i);
+            u32 bg = cur ? g_th->accent : (hov ? g_th->sel_bg : g_th->pill_bg);
+            u32 fg = (cur || hov) ? g_th->accent_text : g_th->text_secondary;
+            gfx_fill_rrect(qr.x, qr.y, qr.w, qr.h, 7, bg);
+            if (!cur && !hov) gfx_stroke_rrect(qr.x, qr.y, qr.w, qr.h, 7, g_th->border_subtle);
+            gfx_draw_text_center(&g_font_ui12, qr, k_quick_tz_lbl[i], fg);
+        }
+
+        /* Footer action buttons */
+        Rect b_tz = { hx, r.y + 338, 202, 32 };
+        Rect b_cal = { hx + 210, r.y + 338, 106, 32 };
+        gfx_fill_rrect(b_tz.x, b_tz.y, b_tz.w, b_tz.h, 8, g_hover_menu_idx == 10 ? g_th->sel_bg : g_th->pill_bg);
+        gfx_stroke_rrect(b_tz.x, b_tz.y, b_tz.w, b_tz.h, 8, g_th->border_subtle);
+        gfx_draw_text_center(&g_font_ui12, b_tz, "Clock & Time Zones",
+                             g_hover_menu_idx == 10 ? g_th->accent_text : g_th->text_primary);
+        gfx_fill_rrect(b_cal.x, b_cal.y, b_cal.w, b_cal.h, 8, g_hover_menu_idx == 11 ? g_th->sel_bg : g_th->pill_bg);
+        gfx_stroke_rrect(b_cal.x, b_cal.y, b_cal.w, b_cal.h, 8, g_th->border_subtle);
+        gfx_draw_text_center(&g_font_ui12, b_cal, "Calendar",
+                             g_hover_menu_idx == 11 ? g_th->accent_text : g_th->text_primary);
+    }
     if (g_battery_menu) {
         Rect r = battery_menu_rect();
         gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, 14, 20, g_th->is_light ? 56 : 118, 8);

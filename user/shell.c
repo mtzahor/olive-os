@@ -315,6 +315,9 @@ static i64  sh_stor_sync(void *ctx, u32 vol, u32 dev) {
 static bool sh_sysinfo(void *ctx, OliveSysInfo *out) { (void)ctx; return sys_sysinfo(INIT_CAP_SYSINFO, out) == OLIVE_OK; }
 static i64  sh_diag(void *ctx, u32 kind, char *buf, usize cap) { (void)ctx; return sys_diag_text(INIT_CAP_SYSINFO, kind, buf, cap); }
 static u64  sh_time(void *ctx) { (void)ctx; return sys_get_time_ns(); }
+static bool sh_time_info(void *ctx, OliveTimeInfo *out) { (void)ctx; return sys_get_time_info(out) == OLIVE_OK; }
+static i64  sh_set_tz(void *ctx, const char *tz) { (void)ctx; return sys_set_timezone(INIT_CAP_SYSINFO, tz); }
+static i64  sh_set_wall(void *ctx, u64 sec) { (void)ctx; return sys_set_wall_time(INIT_CAP_SYSINFO, sec); }
 static void sh_sleep(void *ctx, u64 ms) { (void)ctx; sys_sleep_ms(ms); }
 static u32  sh_pid(void *ctx) { (void)ctx; return (u32)sys_thread_id(); }
 static void serial_vi_render(const ViEditor *ed) {
@@ -821,6 +824,9 @@ int main(void) {
     ops.get_sysinfo = sh_sysinfo;
     ops.get_diag = sh_diag;
     ops.get_time_ns = sh_time;
+    ops.get_time_info = sh_time_info;
+    ops.set_timezone = sh_set_tz;
+    ops.set_wall_time = sh_set_wall;
     ops.sleep_ms = sh_sleep;
     ops.get_pid = sh_pid;
     ops.power_action = sh_power;
