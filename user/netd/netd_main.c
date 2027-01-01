@@ -147,17 +147,22 @@ int main(void) {
 
     if (ni.has_nic && ni.link_up) {
         if (net_dhcp_acquire()) {
-            char ip_s[20], gw_s[20], dns_s[20];
+            char ip_s[20], gw_s[20], dns_s[20], msg[128];
             net_fmt_ipv4(g_net.ip, ip_s, sizeof(ip_s));
             net_fmt_ipv4(g_net.gateway, gw_s, sizeof(gw_s));
             net_fmt_ipv4(g_net.dns, dns_s, sizeof(dns_s));
-            u_print("[NETD] Ring 3 netd online (ip=");
-            u_print(ip_s);
-            u_print(" gw=");
-            u_print(gw_s);
-            u_print(" dns=");
-            u_print(dns_s);
-            u_print(")\n");
+            usize p = 0;
+            const char *parts[7] = {
+                "[NETD] Ring 3 netd online (ip=", ip_s,
+                " gw=", gw_s,
+                " dns=", dns_s,
+                ")\n"
+            };
+            for (int k = 0; k < 7; k++) {
+                for (const char *s = parts[k]; *s && p + 1 < sizeof(msg); s++) msg[p++] = *s;
+            }
+            msg[p] = 0;
+            u_print(msg);
         } else {
             u_print("[NETD] Ring 3 netd online (DHCP timed out)\n");
         }

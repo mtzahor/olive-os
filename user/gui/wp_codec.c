@@ -175,11 +175,15 @@ void wp_init(void) {
     g_wp_count = (int)hdr->count;
     g_wp_entries = (const OliveWpEntry *)(g_pak_base + sizeof(OliveWpHeader));
 
-    u_print("[WP] Loaded WALLPAPR.PAK (");
-    u_print_u64((u64)g_wp_count);
-    u_print(" wallpapers, ");
-    u_print_u64(sz / 1024);
-    u_print(" KiB)\n");
+    char msg[96];
+    usize mp = 0;
+    msg[0] = 0;
+    g_append(msg, &mp, sizeof(msg), "[WP] Loaded WALLPAPR.PAK (");
+    mp += g_fmt_u64(msg + mp, sizeof(msg) - mp, (u64)g_wp_count);
+    g_append(msg, &mp, sizeof(msg), " wallpapers, ");
+    mp += g_fmt_u64(msg + mp, sizeof(msg) - mp, sz / 1024);
+    g_append(msg, &mp, sizeof(msg), " KiB)\n");
+    u_print(msg);
 }
 
 int wp_count(void) {

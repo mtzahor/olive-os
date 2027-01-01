@@ -111,17 +111,21 @@ int main(void) {
     wm_request_redraw();
     wm_render();
 
-    u_print("[DESKTOP] Olive GUI online (");
-    u_print_u64(fb.width);
-    u_print("x");
-    u_print_u64(fb.height);
-    u_print(", gpu=");
-    u_print(g_gpu_info.driver[0] ? g_gpu_info.driver : "gop");
-    u_print(gfx_hw_flip_active() ? "+flip" : "");
-    u_print((g_gpu_info.flags & OLIVE_GPU_FLAG_HW_CURSOR) ? "+hwcur" : "");
-    u_print(", ramfs=");
-    u_print(g_has_ramfs ? "yes" : "no");
-    u_print(", multi-proc=18)\n");
+    char dmsg[160];
+    usize dp = 0;
+    dmsg[0] = 0;
+    g_append(dmsg, &dp, sizeof(dmsg), "[DESKTOP] Olive GUI online (");
+    dp += g_fmt_u64(dmsg + dp, sizeof(dmsg) - dp, fb.width);
+    g_append(dmsg, &dp, sizeof(dmsg), "x");
+    dp += g_fmt_u64(dmsg + dp, sizeof(dmsg) - dp, fb.height);
+    g_append(dmsg, &dp, sizeof(dmsg), ", gpu=");
+    g_append(dmsg, &dp, sizeof(dmsg), g_gpu_info.driver[0] ? g_gpu_info.driver : "gop");
+    if (gfx_hw_flip_active()) g_append(dmsg, &dp, sizeof(dmsg), "+flip");
+    if (g_gpu_info.flags & OLIVE_GPU_FLAG_HW_CURSOR) g_append(dmsg, &dp, sizeof(dmsg), "+hwcur");
+    g_append(dmsg, &dp, sizeof(dmsg), ", ramfs=");
+    g_append(dmsg, &dp, sizeof(dmsg), g_has_ramfs ? "yes" : "no");
+    g_append(dmsg, &dp, sizeof(dmsg), ", multi-proc=18)\n");
+    u_print(dmsg);
 
     OliveInputEvent evs[32];
     sys_watchdog_pet(INIT_CAP_SYSINFO, 20000ULL);
