@@ -334,6 +334,7 @@ typedef struct {
     bool running;
     bool has_committed;
     bool closing;
+    u32  gen;
     u32  pid;
     u32  proc_cap;
     u32  thr_cap;
@@ -355,9 +356,557 @@ typedef struct {
 static HostedApp g_apps[APP_COUNT];
 static u8 *g_apps_elf = NULL;
 static usize g_apps_elf_sz = 0;
+static void host_send_msg_reliable(AppId id, u64 tag, const void *payload, usize len);
+
+/* ---- Background RPC Worker Threads (Keep compositor loop non-blocking) ---- */
+#define ASYNC_REQ_CAP 4U
+#define ASYNC_REP_CAP 8U
+
+_Static_assert(sizeof(OliveWifiCtl) <= 256U, "OliveWifiCtl must fit in AsyncRpcRep.out_buf");
+_Static_assert(sizeof(OliveNetStatus) <= 256U, "OliveNetStatus must fit in AsyncRpcRep.out_buf");
+
+typedef struct {
+    AppId app_id;
+    u32   gen;
+    u32   op;
+    u32   len;
+    u32   cap0;
+    char  arg[128];
+    u8    buf[OLIVE_RPC_BUF_SZ];
+} AsyncRpcReq;
+
+typedef struct {
+    AppId          app_id;
+    u32            gen;
+    u32            op;
+    WmRpcRepPayload rep;
+    u32            out_len;
+    bool           scrub_buf;
+    bool           has_net_status;
+    OliveNetStatus net_status;
+    u8             out_buf[256];
+} AsyncRpcRep;
+
+typedef struct {
+    volatile u32 lock;
+    u32 head, tail, count;
+    AsyncRpcReq q[ASYNC_REQ_CAP];
+} AsyncReqRing;
+
+typedef struct {
+    volatile u32 lock;
+    u32 head, tail, count;
+    AsyncRpcRep q[ASYNC_REP_CAP];
+} AsyncRepRing;
+
+static void u_lock(volatile u32 *l) {
+    while (__atomic_exchange_n(l, 1U, __ATOMIC_ACQUIRE) != 0U) {
+        sys_yield();
+    }
+}
+
+static void u_unlock(volatile u32 *l) {
+    __atomic_store_n(l, 0U, __ATOMIC_RELEASE);
+}
+
+static void u_scrub(void *p, usize n) {
+    volatile u8 *vp = (volatile u8 *)p;
+    for (usize i = 0; i < n; i++) vp[i] = 0;
+}
+
+static AsyncReqRing g_net_req_q;
+static AsyncRepRing g_net_rep_q;
+static u32 g_net_notify = 0;
+static volatile u32 g_net_refresh_req = 0;
+static bool g_net_worker_ok = false;
+static u8 g_net_worker_stack[32768] __attribute__((aligned(16)));
+
+static AsyncReqRing g_stor_req_q;
+static AsyncRepRing g_stor_rep_q;
+static u32 g_stor_notify = 0;
+static volatile u32 g_stor_in_flight = 0;
+static bool g_stor_worker_ok = false;
+static u8 g_stor_worker_stack[32768] __attribute__((aligned(16)));
+static u8 s_stor_vbuf[32768];
+
+static bool async_req_push(AsyncReqRing *r, const AsyncRpcReq *item) {
+    u_lock(&r->lock);
+    if (r->count >= ASYNC_REQ_CAP) {
+        u_unlock(&r->lock);
+        return false;
+    }
+    g_memcpy(&r->q[r->tail], item, sizeof(*item));
+    r->tail = (r->tail + 1U) % ASYNC_REQ_CAP;
+    r->count++;
+    u_unlock(&r->lock);
+    return true;
+}
+
+static bool async_req_pop(AsyncReqRing *r, AsyncRpcReq *out, bool scrub_slot) {
+    u_lock(&r->lock);
+    if (r->count == 0) {
+        u_unlock(&r->lock);
+        return false;
+    }
+    g_memcpy(out, &r->q[r->head], sizeof(*out));
+    if (scrub_slot) u_scrub(r->q[r->head].buf, sizeof(r->q[r->head].buf));
+    r->head = (r->head + 1U) % ASYNC_REQ_CAP;
+    r->count--;
+    u_unlock(&r->lock);
+    return true;
+}
+
+static void async_rep_push(AsyncRepRing *r, const AsyncRpcRep *item) {
+    for (u32 tries = 0; tries < 500U; tries++) {
+        u_lock(&r->lock);
+        if (r->count < ASYNC_REP_CAP) {
+            g_memcpy(&r->q[r->tail], item, sizeof(*item));
+            r->tail = (r->tail + 1U) % ASYNC_REP_CAP;
+            r->count++;
+            u_unlock(&r->lock);
+            return;
+        }
+        u_unlock(&r->lock);
+        sys_sleep_ms(2);
+    }
+}
+
+static bool async_rep_pop(AsyncRepRing *r, AsyncRpcRep *out) {
+    u_lock(&r->lock);
+    if (r->count == 0) {
+        u_unlock(&r->lock);
+        return false;
+    }
+    g_memcpy(out, &r->q[r->head], sizeof(*out));
+    if (r->q[r->head].scrub_buf) u_scrub(r->q[r->head].out_buf, sizeof(r->q[r->head].out_buf));
+    r->head = (r->head + 1U) % ASYNC_REP_CAP;
+    r->count--;
+    u_unlock(&r->lock);
+    return true;
+}
+
+static void net_rpc_worker_entry(u64 arg) {
+    (void)arg;
+    static AsyncRpcReq req;
+    static AsyncRpcRep res;
+    for (;;) {
+        bool did_work = false;
+        while (async_req_pop(&g_net_req_q, &req, true)) {
+            did_work = true;
+            g_memset(&res, 0, sizeof(res));
+            res.app_id = req.app_id;
+            res.gen = req.gen;
+            res.op = req.op;
+            res.rep.status = OLIVE_ERR_AGAIN;
+
+            switch (req.op) {
+            case RPC_NET_STATUS:
+                if (g_has_netd && netd_get_status(&res.net_status)) {
+                    g_memcpy(res.out_buf, &res.net_status, sizeof(OliveNetStatus));
+                    res.out_len = sizeof(OliveNetStatus);
+                    res.has_net_status = true;
+                    res.rep.status = OLIVE_OK;
+                    res.rep.len = sizeof(OliveNetStatus);
+                } else {
+                    res.rep.status = OLIVE_ERR_AGAIN;
+                }
+                break;
+
+            case RPC_NET_PING: {
+                u32 ip = 0, rtt = 0;
+                if (g_has_netd && netd_ping_host(req.arg, &ip, &rtt, res.rep.err, sizeof(res.rep.err))) {
+                    res.rep.status = OLIVE_OK;
+                    res.rep.v0 = ip;
+                    res.rep.v1 = rtt;
+                } else {
+                    res.rep.status = OLIVE_ERR_AGAIN;
+                }
+                break;
+            }
+
+            case RPC_NET_DNS: {
+                u32 ip = 0;
+                if (g_has_netd && netd_dns_lookup(req.arg, &ip)) {
+                    res.rep.status = OLIVE_OK;
+                    res.rep.v0 = ip;
+                } else {
+                    res.rep.status = OLIVE_ERR_NOTFOUND;
+                    g_strcpy_lim(res.rep.err, "DNS failed", sizeof(res.rep.err));
+                }
+                break;
+            }
+
+            case RPC_NET_DHCP:
+                if (g_has_netd && netd_dhcp_acquire(&res.net_status, res.rep.err, sizeof(res.rep.err))) {
+                    g_memcpy(res.out_buf, &res.net_status, sizeof(OliveNetStatus));
+                    res.out_len = sizeof(OliveNetStatus);
+                    res.has_net_status = true;
+                    res.rep.status = OLIVE_OK;
+                    res.rep.len = sizeof(OliveNetStatus);
+                } else {
+                    res.rep.status = OLIVE_ERR_AGAIN;
+                }
+                break;
+
+            case RPC_NET_FETCH: {
+                u32 vmo_cap = req.cap0;
+                OliveMsg tx, rx;
+                g_memset(&tx, 0, sizeof(tx));
+                tx.tag = NET_OP_FETCH;
+                tx.cap_count = 1;
+                tx.caps[0] = vmo_cap;
+                if (g_has_netd &&
+                    sys_chan_send(INIT_CAP_NETD, &tx) == OLIVE_OK &&
+                    sys_chan_recv(INIT_CAP_NETD, &rx) == OLIVE_OK &&
+                    rx.tag == NET_TAG_OK) {
+                    res.rep.status = OLIVE_OK;
+                } else {
+                    res.rep.status = OLIVE_ERR_AGAIN;
+                    g_strcpy_lim(res.rep.err, "fetch failed", sizeof(res.rep.err));
+                }
+                if (vmo_cap) sys_cap_close(vmo_cap);
+                break;
+            }
+
+            case RPC_WIFI_CTL: {
+                OliveWifiCtl ctl;
+                g_memcpy(&ctl, req.buf, sizeof(ctl));
+                u_scrub(req.buf, sizeof(ctl));
+                i64 rc = sys_wifi_ctl(INIT_CAP_SYSINFO, &ctl);
+                u_scrub(ctl.pass, sizeof(ctl.pass));
+                g_memcpy(res.out_buf, &ctl, sizeof(ctl));
+                res.out_len = sizeof(ctl);
+                res.scrub_buf = true;
+                if (g_has_netd && netd_get_status(&res.net_status)) {
+                    res.has_net_status = true;
+                }
+                res.rep.status = (i32)rc;
+                res.rep.len = sizeof(ctl);
+                break;
+            }
+
+            default:
+                res.rep.status = OLIVE_ERR_INVAL;
+                break;
+            }
+            async_rep_push(&g_net_rep_q, &res);
+        }
+
+        if (__atomic_exchange_n(&g_net_refresh_req, 0U, __ATOMIC_ACQ_REL) != 0U) {
+            did_work = true;
+            if (g_has_netd) {
+                g_memset(&res, 0, sizeof(res));
+                res.app_id = APP_COUNT;
+                if (netd_get_status(&res.net_status)) {
+                    res.has_net_status = true;
+                    async_rep_push(&g_net_rep_q, &res);
+                }
+            }
+        }
+
+        if (!did_work) {
+            u64 bits = 0;
+            if (sys_notify_wait(g_net_notify, &bits) != OLIVE_OK) {
+                sys_exit(0);
+            }
+        }
+    }
+}
+
+static void stor_rpc_worker_entry(u64 arg) {
+    (void)arg;
+    static AsyncRpcReq req;
+    static AsyncRpcRep res;
+    for (;;) {
+        bool did_work = false;
+        while (async_req_pop(&g_stor_req_q, &req, false)) {
+            did_work = true;
+            g_memset(&res, 0, sizeof(res));
+            res.app_id = req.app_id;
+            res.gen = req.gen;
+            res.op = req.op;
+            res.rep.status = OLIVE_ERR_INVAL;
+
+            switch (req.op) {
+            case RPC_STOR_WRITE: {
+                AppStorWriteHdr wh;
+                g_memcpy(&wh, req.buf, sizeof(wh));
+                wh.path[sizeof(wh.path) - 1] = 0;
+                if (wh.len > OLIVE_RPC_BUF_SZ - sizeof(wh)) {
+                    res.rep.status = OLIVE_ERR_INVAL;
+                    break;
+                }
+                OliveStorWriteReq sreq;
+                g_memset(&sreq, 0, sizeof(sreq));
+                sreq.vol_id = wh.vol_id;
+                sreq.offset = wh.offset;
+                sreq.len = wh.len;
+                sreq.flags = wh.flags;
+                sreq.buf_ptr = (u64)(req.buf + sizeof(wh));
+                g_strcpy_lim(sreq.path, wh.path, sizeof(sreq.path));
+                res.rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&sreq);
+                break;
+            }
+
+            case RPC_STOR_MKDIR:
+            case RPC_STOR_UNLINK: {
+                OliveStorPathReq preq;
+                g_memcpy(&preq, req.buf, sizeof(preq));
+                preq.path[sizeof(preq.path) - 1] = 0;
+                u32 sop = (req.op == RPC_STOR_MKDIR) ? OLIVE_STOR_OP_MKDIR : OLIVE_STOR_OP_UNLINK;
+                res.rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, sop, (u64)&preq);
+                break;
+            }
+
+            case RPC_STOR_RENAME: {
+                OliveStorRenameReq rreq;
+                g_memcpy(&rreq, req.buf, sizeof(rreq));
+                rreq.old_path[sizeof(rreq.old_path) - 1] = 0;
+                rreq.new_path[sizeof(rreq.new_path) - 1] = 0;
+                res.rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_RENAME, (u64)&rreq);
+                break;
+            }
+
+            case RPC_STOR_SYNC: {
+                OliveStorSyncReq sy;
+                g_memcpy(&sy, req.buf, sizeof(sy));
+                res.rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_SYNC, (u64)&sy);
+                break;
+            }
+
+            case RPC_STOR_PART_CREATE: {
+                OlivePartCreateReq pc;
+                g_memcpy(&pc, req.buf, sizeof(pc));
+                res.rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_CREATE, (u64)&pc);
+                break;
+            }
+
+            case RPC_STOR_PART_DELETE: {
+                OlivePartTargetReq pt;
+                g_memcpy(&pt, req.buf, sizeof(pt));
+                res.rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_DELETE, (u64)&pt);
+                break;
+            }
+
+            case RPC_STOR_PART_FORMAT: {
+                OlivePartFormatReq pf;
+                g_memcpy(&pf, req.buf, sizeof(pf));
+                res.rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_FORMAT, (u64)&pf);
+                break;
+            }
+
+            case RPC_STOR_INIT_GPT: {
+                OliveInitGptReq ig;
+                g_memcpy(&ig, req.buf, sizeof(ig));
+                res.rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_INIT_GPT, (u64)&ig);
+                break;
+            }
+
+            case RPC_STOR_RESCAN: {
+                OlivePartTargetReq pt;
+                g_memcpy(&pt, req.buf, sizeof(pt));
+                res.rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_RESCAN, (u64)&pt);
+                break;
+            }
+
+            case RPC_STOR_INSTALL_MOD: {
+                AppStorInstallModReq im;
+                g_memcpy(&im, req.buf, sizeof(im));
+                im.dst_path[sizeof(im.dst_path) - 1] = 0;
+
+                u64 msize = 0;
+                if (sys_boot_mod_info(INIT_CAP_SYSINFO, im.mod_idx, &msize) != OLIVE_OK || msize == 0) {
+                    res.rep.status = OLIVE_ERR_NOTFOUND;
+                    g_strcpy_lim(res.rep.err, "module missing", sizeof(res.rep.err));
+                    break;
+                }
+                usize vmo_sz = ((usize)msize + 4095U) & ~(usize)4095U;
+                i64 vcap = sys_vmo_create(vmo_sz);
+                if (vcap <= 0) { res.rep.status = OLIVE_ERR_NOMEM; break; }
+                u64 va = 0;
+                if (sys_vmo_map((u32)vcap, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK || !va) {
+                    sys_cap_close((u32)vcap);
+                    res.rep.status = OLIVE_ERR_NOMEM;
+                    break;
+                }
+                i64 rlen = sys_boot_mod_read(INIT_CAP_SYSINFO, im.mod_idx, (void *)(usize)va, (usize)msize);
+                if (rlen != (i64)msize) {
+                    sys_vmo_unmap(va, vmo_sz);
+                    sys_cap_close((u32)vcap);
+                    res.rep.status = OLIVE_ERR_FAULT;
+                    g_strcpy_lim(res.rep.err, "mod read failed", sizeof(res.rep.err));
+                    break;
+                }
+
+                const u32 chunk_max = 32768U;
+                u32 off = 0;
+                i64 err = OLIVE_OK;
+                while (off < (u32)msize) {
+                    u32 chunk = (u32)msize - off;
+                    if (chunk > chunk_max) chunk = chunk_max;
+                    OliveStorWriteReq wr;
+                    g_memset(&wr, 0, sizeof(wr));
+                    wr.vol_id = im.vol_id;
+                    wr.offset = off;
+                    wr.len = chunk;
+                    wr.flags = (off == 0) ? (OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) : 0U;
+                    wr.buf_ptr = va + off;
+                    g_strcpy_lim(wr.path, im.dst_path, sizeof(wr.path));
+                    i64 wgot = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&wr);
+                    if (wgot != (i64)chunk) {
+                        err = (wgot < 0) ? wgot : OLIVE_ERR_FAULT;
+                        g_strcpy_lim(res.rep.err, "write failed", sizeof(res.rep.err));
+                        break;
+                    }
+                    off += chunk;
+                }
+
+                if (err == OLIVE_OK) {
+                    u32 voff = 0;
+                    const u8 *src = (const u8 *)(usize)va;
+                    while (voff < (u32)msize) {
+                        u32 chunk = (u32)msize - voff;
+                        if (chunk > chunk_max) chunk = chunk_max;
+                        OliveStorReadReq rr;
+                        g_memset(&rr, 0, sizeof(rr));
+                        rr.vol_id = im.vol_id;
+                        rr.offset = voff;
+                        rr.max_len = chunk;
+                        rr.buf_ptr = (u64)s_stor_vbuf;
+                        g_strcpy_lim(rr.path, im.dst_path, sizeof(rr.path));
+                        i64 rgot = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&rr);
+                        if (rgot != (i64)chunk) {
+                            err = OLIVE_ERR_FAULT;
+                            g_strcpy_lim(res.rep.err, "verify read failed", sizeof(res.rep.err));
+                            break;
+                        }
+                        bool match = true;
+                        for (u32 k = 0; k < chunk; k++) {
+                            if (s_stor_vbuf[k] != src[voff + k]) { match = false; break; }
+                        }
+                        if (!match) {
+                            err = OLIVE_ERR_FAULT;
+                            g_strcpy_lim(res.rep.err, "verify mismatch", sizeof(res.rep.err));
+                            break;
+                        }
+                        voff += chunk;
+                    }
+                }
+
+                sys_vmo_unmap(va, vmo_sz);
+                sys_cap_close((u32)vcap);
+                res.rep.status = (err == OLIVE_OK) ? OLIVE_OK : (i32)err;
+                res.rep.v0 = (u32)msize;
+                break;
+            }
+
+            default:
+                res.rep.status = OLIVE_ERR_INVAL;
+                break;
+            }
+            async_rep_push(&g_stor_rep_q, &res);
+            __atomic_sub_fetch(&g_stor_in_flight, 1U, __ATOMIC_RELEASE);
+        }
+
+        if (!did_work) {
+            u64 bits = 0;
+            if (sys_notify_wait(g_stor_notify, &bits) != OLIVE_OK) {
+                sys_exit(0);
+            }
+        }
+    }
+}
+
+static void host_drain_rep_ring(AsyncRepRing *r) {
+    static AsyncRpcRep res;
+    while (async_rep_pop(r, &res)) {
+        if (res.has_net_status) {
+            g_net_status = res.net_status;
+        }
+        if (res.app_id < APP_COUNT) {
+            HostedApp *a = &g_apps[res.app_id];
+            if (a->running && a->gen == res.gen && a->shm) {
+                if (res.out_len > 0 && res.out_len <= sizeof(res.out_buf)) {
+                    g_memcpy(a->shm->rpc_buf, res.out_buf, res.out_len);
+                    a->shm->rpc_len = res.out_len;
+                }
+                if (res.has_net_status) {
+                    a->shm->net_status = res.net_status;
+                }
+                host_send_msg_reliable(res.app_id, WM_EV_RPC_REP, &res.rep, sizeof(res.rep));
+            }
+        }
+        if (res.scrub_buf) {
+            u_scrub(res.out_buf, sizeof(res.out_buf));
+        }
+    }
+}
+
+static void host_drain_async_replies(void) {
+    host_drain_rep_ring(&g_net_rep_q);
+    host_drain_rep_ring(&g_stor_rep_q);
+}
+
+void host_request_net_status_refresh(void) {
+    if (!g_has_netd || !g_net_worker_ok) return;
+    __atomic_store_n(&g_net_refresh_req, 1U, __ATOMIC_RELEASE);
+    (void)sys_notify_signal(g_net_notify, 1ULL);
+}
+
+void host_wait_stor_idle(u32 timeout_ms) {
+    if (!g_stor_worker_ok) return;
+    u64 start = sys_get_time_ns();
+    u64 limit = (u64)timeout_ms * 1000000ULL;
+    while (sys_get_time_ns() - start < limit) {
+        host_drain_rep_ring(&g_stor_rep_q);
+        u_lock(&g_stor_req_q.lock);
+        u32 qcnt = g_stor_req_q.count;
+        u_unlock(&g_stor_req_q.lock);
+        if (qcnt == 0 && __atomic_load_n(&g_stor_in_flight, __ATOMIC_ACQUIRE) == 0U) {
+            break;
+        }
+        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+        sys_sleep_ms(10);
+    }
+}
+
+static bool host_enqueue_async(AsyncReqRing *rq, u32 notify_cap, bool is_stor,
+                               AppId id, u32 gen, u32 op, u32 len, u32 cap0,
+                               const char *arg, const u8 *buf, usize copy_len,
+                               bool scrub_src) {
+    static AsyncRpcReq req;
+    g_memset(&req, 0, sizeof(req));
+    req.app_id = id;
+    req.gen = gen;
+    req.op = op;
+    req.len = len;
+    req.cap0 = cap0;
+    if (arg) g_strcpy_lim(req.arg, arg, sizeof(req.arg));
+    if (copy_len > OLIVE_RPC_BUF_SZ) copy_len = OLIVE_RPC_BUF_SZ;
+    if (buf && copy_len > 0) g_memcpy(req.buf, buf, copy_len);
+    if (scrub_src && buf && copy_len > 0) u_scrub((void *)buf, copy_len);
+    if (is_stor) __atomic_add_fetch(&g_stor_in_flight, 1U, __ATOMIC_ACQ_REL);
+    bool ok = async_req_push(rq, &req);
+    if (scrub_src && copy_len > 0) u_scrub(req.buf, copy_len);
+    if (!ok) {
+        if (is_stor) __atomic_sub_fetch(&g_stor_in_flight, 1U, __ATOMIC_RELEASE);
+        return false;
+    }
+    (void)sys_notify_signal(notify_cap, 1ULL);
+    return true;
+}
 
 bool host_init(void) {
     g_memset(g_apps, 0, sizeof(g_apps));
+    g_memset(&g_net_req_q, 0, sizeof(g_net_req_q));
+    g_memset(&g_net_rep_q, 0, sizeof(g_net_rep_q));
+    g_memset(&g_stor_req_q, 0, sizeof(g_stor_req_q));
+    g_memset(&g_stor_rep_q, 0, sizeof(g_stor_rep_q));
+    g_net_refresh_req = 0;
+    g_stor_in_flight = 0;
+    g_net_worker_ok = false;
+    g_stor_worker_ok = false;
+
     u64 sz = 0;
     if (sys_boot_mod_info(INIT_CAP_SYSINFO, OLIVE_MOD_APPS, &sz) != OLIVE_OK || sz == 0) {
         u_print("[DESKTOP] WARNING: OLIVE_MOD_APPS not found\n");
@@ -377,6 +926,32 @@ bool host_init(void) {
     }
     g_apps_elf = (u8 *)va;
     g_apps_elf_sz = (usize)sz;
+
+    i64 nnet = sys_notify_create();
+    if (nnet > 0) {
+        u32 tcap = 0;
+        g_net_notify = (u32)nnet;
+        if (sys_thread_create(net_rpc_worker_entry,
+                              (u64)(uintptr_t)(g_net_worker_stack + sizeof(g_net_worker_stack)),
+                              0, &tcap) == OLIVE_OK) {
+            if (tcap) sys_cap_close(tcap);
+            g_net_worker_ok = true;
+        }
+    }
+    i64 nstor = sys_notify_create();
+    if (nstor > 0) {
+        u32 tcap = 0;
+        g_stor_notify = (u32)nstor;
+        if (sys_thread_create(stor_rpc_worker_entry,
+                              (u64)(uintptr_t)(g_stor_worker_stack + sizeof(g_stor_worker_stack)),
+                              0, &tcap) == OLIVE_OK) {
+            if (tcap) sys_cap_close(tcap);
+            g_stor_worker_ok = true;
+        }
+    }
+    if (g_has_netd && g_net_worker_ok) {
+        host_request_net_status_refresh();
+    }
     return true;
 }
 
@@ -447,6 +1022,7 @@ static void host_cleanup_slot(HostedApp *a) {
     a->running = false;
     a->has_committed = false;
     a->closing = false;
+    a->gen++;
     a->pid = 0;
     a->want_tick_ms = 0;
 }
@@ -556,6 +1132,7 @@ bool host_spawn(AppId id, i32 cw, i32 ch, const char *open_arg) {
     a->running = true;
     a->has_committed = false;
     a->closing = false;
+    a->gen++;
     a->pid = (u32)pid;
     a->proc_cap = proc_cap;
     a->thr_cap = thr_cap;
@@ -930,63 +1507,17 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
         break;
 
     case RPC_NET_STATUS:
-        if (!meta->needs_net || !g_has_netd) break;
-        if (netd_get_status(&g_net_status)) {
-            g_memcpy(a->shm->rpc_buf, &g_net_status, sizeof(OliveNetStatus));
-            a->shm->net_status = g_net_status;
-            a->shm->rpc_len = sizeof(OliveNetStatus);
-            rep.status = OLIVE_OK;
-            rep.len = sizeof(OliveNetStatus);
-        } else {
-            rep.status = OLIVE_ERR_AGAIN;
-        }
-        break;
-
     case RPC_NET_PING:
-        if (!meta->needs_net || !g_has_netd) break;
-        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-        {
-            u32 ip = 0, rtt = 0;
-            if (netd_ping_host(req.arg, &ip, &rtt, rep.err, sizeof(rep.err))) {
-                rep.status = OLIVE_OK;
-                rep.v0 = ip;
-                rep.v1 = rtt;
-            } else {
-                rep.status = OLIVE_ERR_AGAIN;
-            }
-        }
-        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-        break;
-
     case RPC_NET_DNS:
-        if (!meta->needs_net || !g_has_netd) break;
-        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-        {
-            u32 ip = 0;
-            if (netd_dns_lookup(req.arg, &ip)) {
-                rep.status = OLIVE_OK;
-                rep.v0 = ip;
-            } else {
-                rep.status = OLIVE_ERR_NOTFOUND;
-                g_strcpy_lim(rep.err, "DNS failed", sizeof(rep.err));
-            }
-        }
-        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-        break;
-
     case RPC_NET_DHCP:
         if (!meta->needs_net || !g_has_netd) break;
-        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-        if (netd_dhcp_acquire(&g_net_status, rep.err, sizeof(rep.err))) {
-            g_memcpy(a->shm->rpc_buf, &g_net_status, sizeof(OliveNetStatus));
-            a->shm->net_status = g_net_status;
-            a->shm->rpc_len = sizeof(OliveNetStatus);
-            rep.status = OLIVE_OK;
-            rep.len = sizeof(OliveNetStatus);
-        } else {
-            rep.status = OLIVE_ERR_AGAIN;
+        if (g_net_worker_ok &&
+            host_enqueue_async(&g_net_req_q, g_net_notify, false,
+                               id, a->gen, req.op, req.len, 0, req.arg, NULL, 0, false)) {
+            return;
         }
-        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "net worker busy", sizeof(rep.err));
         break;
 
     case RPC_NET_FETCH:
@@ -995,43 +1526,28 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
             rep.status = OLIVE_ERR_INVAL;
             break;
         }
-        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-        {
-            u32 vmo_cap = msg->caps[0];
-            OliveMsg tx, rx;
-            g_memset(&tx, 0, sizeof(tx));
-            tx.tag = NET_OP_FETCH;
-            tx.cap_count = 1;
-            tx.caps[0] = vmo_cap;
-            if (sys_chan_send(INIT_CAP_NETD, &tx) == OLIVE_OK &&
-                sys_chan_recv(INIT_CAP_NETD, &rx) == OLIVE_OK &&
-                rx.tag == NET_TAG_OK) {
-                rep.status = OLIVE_OK;
-            } else {
-                rep.status = OLIVE_ERR_AGAIN;
-                g_strcpy_lim(rep.err, "fetch failed", sizeof(rep.err));
-            }
-            sys_cap_close(vmo_cap);
+        if (g_net_worker_ok &&
+            host_enqueue_async(&g_net_req_q, g_net_notify, false,
+                               id, a->gen, RPC_NET_FETCH, req.len, msg->caps[0],
+                               NULL, NULL, 0, false)) {
+            return;
         }
-        sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+        sys_cap_close(msg->caps[0]);
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "net worker busy", sizeof(rep.err));
         break;
 
     case RPC_WIFI_CTL:
         if (!meta->needs_sysinfo && !meta->needs_net) break;
-        {
-            OliveWifiCtl ctl;
-            g_memcpy(&ctl, a->shm->rpc_buf, sizeof(ctl));
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-            i64 rc = sys_wifi_ctl(INIT_CAP_SYSINFO, &ctl);
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-            g_memset(ctl.pass, 0, sizeof(ctl.pass));
-            g_memcpy(a->shm->rpc_buf, &ctl, sizeof(ctl));
-            a->shm->rpc_len = sizeof(ctl);
-            if (g_has_netd) netd_get_status(&g_net_status);
-            a->shm->net_status = g_net_status;
-            rep.status = (i32)rc;
-            rep.len = sizeof(ctl);
+        if (g_net_worker_ok &&
+            host_enqueue_async(&g_net_req_q, g_net_notify, false,
+                               id, a->gen, RPC_WIFI_CTL, sizeof(OliveWifiCtl), 0,
+                               NULL, a->shm->rpc_buf, sizeof(OliveWifiCtl), true)) {
+            return;
         }
+        u_scrub(a->shm->rpc_buf, sizeof(OliveWifiCtl));
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "net worker busy", sizeof(rep.err));
         break;
 
     case RPC_AUDIO_CTL:
@@ -1052,209 +1568,129 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
         {
             AppStorWriteHdr wh;
             g_memcpy(&wh, a->shm->rpc_buf, sizeof(wh));
-            wh.path[sizeof(wh.path) - 1] = 0;
             if (wh.len > OLIVE_RPC_BUF_SZ - sizeof(wh)) {
                 rep.status = OLIVE_ERR_INVAL;
                 break;
             }
-            OliveStorWriteReq sreq;
-            g_memset(&sreq, 0, sizeof(sreq));
-            sreq.vol_id = wh.vol_id;
-            sreq.offset = wh.offset;
-            sreq.len = wh.len;
-            sreq.flags = wh.flags;
-            sreq.buf_ptr = (u64)(a->shm->rpc_buf + sizeof(wh));
-            g_strcpy_lim(sreq.path, wh.path, sizeof(sreq.path));
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-            rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&sreq);
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+            usize total_sz = sizeof(wh) + (usize)wh.len;
+            if (g_stor_worker_ok &&
+                host_enqueue_async(&g_stor_req_q, g_stor_notify, true,
+                                   id, a->gen, RPC_STOR_WRITE, (u32)total_sz, 0,
+                                   NULL, a->shm->rpc_buf, total_sz, false)) {
+                return;
+            }
+            rep.status = OLIVE_ERR_BUSY;
+            g_strcpy_lim(rep.err, "storage worker busy", sizeof(rep.err));
         }
         break;
 
     case RPC_STOR_MKDIR:
     case RPC_STOR_UNLINK:
         if (!meta->needs_fs) break;
-        {
-            OliveStorPathReq preq;
-            g_memcpy(&preq, a->shm->rpc_buf, sizeof(preq));
-            preq.path[sizeof(preq.path) - 1] = 0;
-            u32 sop = (req.op == RPC_STOR_MKDIR) ? OLIVE_STOR_OP_MKDIR : OLIVE_STOR_OP_UNLINK;
-            rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, sop, (u64)&preq);
+        if (g_stor_worker_ok &&
+            host_enqueue_async(&g_stor_req_q, g_stor_notify, true,
+                               id, a->gen, req.op, sizeof(OliveStorPathReq), 0,
+                               NULL, a->shm->rpc_buf, sizeof(OliveStorPathReq), false)) {
+            return;
         }
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "storage worker busy", sizeof(rep.err));
         break;
 
     case RPC_STOR_RENAME:
         if (!meta->needs_fs) break;
-        {
-            OliveStorRenameReq rreq;
-            g_memcpy(&rreq, a->shm->rpc_buf, sizeof(rreq));
-            rreq.old_path[sizeof(rreq.old_path) - 1] = 0;
-            rreq.new_path[sizeof(rreq.new_path) - 1] = 0;
-            rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_RENAME, (u64)&rreq);
+        if (g_stor_worker_ok &&
+            host_enqueue_async(&g_stor_req_q, g_stor_notify, true,
+                               id, a->gen, RPC_STOR_RENAME, sizeof(OliveStorRenameReq), 0,
+                               NULL, a->shm->rpc_buf, sizeof(OliveStorRenameReq), false)) {
+            return;
         }
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "storage worker busy", sizeof(rep.err));
         break;
 
     case RPC_STOR_SYNC:
         if (!meta->needs_fs) break;
-        {
-            OliveStorSyncReq sy;
-            g_memcpy(&sy, a->shm->rpc_buf, sizeof(sy));
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-            rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_SYNC, (u64)&sy);
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+        if (g_stor_worker_ok &&
+            host_enqueue_async(&g_stor_req_q, g_stor_notify, true,
+                               id, a->gen, RPC_STOR_SYNC, sizeof(OliveStorSyncReq), 0,
+                               NULL, a->shm->rpc_buf, sizeof(OliveStorSyncReq), false)) {
+            return;
         }
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "storage worker busy", sizeof(rep.err));
         break;
 
     case RPC_STOR_PART_CREATE:
         if (id != APP_INSTALLER) { rep.status = OLIVE_ERR_ACCESS; break; }
-        {
-            OlivePartCreateReq pc;
-            g_memcpy(&pc, a->shm->rpc_buf, sizeof(pc));
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-            rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_CREATE, (u64)&pc);
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+        if (g_stor_worker_ok &&
+            host_enqueue_async(&g_stor_req_q, g_stor_notify, true,
+                               id, a->gen, RPC_STOR_PART_CREATE, sizeof(OlivePartCreateReq), 0,
+                               NULL, a->shm->rpc_buf, sizeof(OlivePartCreateReq), false)) {
+            return;
         }
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "storage worker busy", sizeof(rep.err));
         break;
 
     case RPC_STOR_PART_DELETE:
         if (id != APP_INSTALLER) { rep.status = OLIVE_ERR_ACCESS; break; }
-        {
-            OlivePartTargetReq pt;
-            g_memcpy(&pt, a->shm->rpc_buf, sizeof(pt));
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-            rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_DELETE, (u64)&pt);
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+        if (g_stor_worker_ok &&
+            host_enqueue_async(&g_stor_req_q, g_stor_notify, true,
+                               id, a->gen, RPC_STOR_PART_DELETE, sizeof(OlivePartTargetReq), 0,
+                               NULL, a->shm->rpc_buf, sizeof(OlivePartTargetReq), false)) {
+            return;
         }
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "storage worker busy", sizeof(rep.err));
         break;
 
     case RPC_STOR_PART_FORMAT:
         if (id != APP_INSTALLER) { rep.status = OLIVE_ERR_ACCESS; break; }
-        {
-            OlivePartFormatReq pf;
-            g_memcpy(&pf, a->shm->rpc_buf, sizeof(pf));
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-            rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_PART_FORMAT, (u64)&pf);
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+        if (g_stor_worker_ok &&
+            host_enqueue_async(&g_stor_req_q, g_stor_notify, true,
+                               id, a->gen, RPC_STOR_PART_FORMAT, sizeof(OlivePartFormatReq), 0,
+                               NULL, a->shm->rpc_buf, sizeof(OlivePartFormatReq), false)) {
+            return;
         }
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "storage worker busy", sizeof(rep.err));
         break;
 
     case RPC_STOR_INIT_GPT:
         if (id != APP_INSTALLER) { rep.status = OLIVE_ERR_ACCESS; break; }
-        {
-            OliveInitGptReq ig;
-            g_memcpy(&ig, a->shm->rpc_buf, sizeof(ig));
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-            rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_INIT_GPT, (u64)&ig);
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+        if (g_stor_worker_ok &&
+            host_enqueue_async(&g_stor_req_q, g_stor_notify, true,
+                               id, a->gen, RPC_STOR_INIT_GPT, sizeof(OliveInitGptReq), 0,
+                               NULL, a->shm->rpc_buf, sizeof(OliveInitGptReq), false)) {
+            return;
         }
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "storage worker busy", sizeof(rep.err));
         break;
 
     case RPC_STOR_RESCAN:
         if (id != APP_INSTALLER) { rep.status = OLIVE_ERR_ACCESS; break; }
-        {
-            OlivePartTargetReq pt;
-            g_memcpy(&pt, a->shm->rpc_buf, sizeof(pt));
-            rep.status = (i32)sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_RESCAN, (u64)&pt);
+        if (g_stor_worker_ok &&
+            host_enqueue_async(&g_stor_req_q, g_stor_notify, true,
+                               id, a->gen, RPC_STOR_RESCAN, sizeof(OlivePartTargetReq), 0,
+                               NULL, a->shm->rpc_buf, sizeof(OlivePartTargetReq), false)) {
+            return;
         }
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "storage worker busy", sizeof(rep.err));
         break;
 
     case RPC_STOR_INSTALL_MOD:
         if (id != APP_INSTALLER) { rep.status = OLIVE_ERR_ACCESS; break; }
-        {
-            AppStorInstallModReq im;
-            g_memcpy(&im, a->shm->rpc_buf, sizeof(im));
-            im.dst_path[sizeof(im.dst_path) - 1] = 0;
-
-            u64 msize = 0;
-            if (sys_boot_mod_info(INIT_CAP_SYSINFO, im.mod_idx, &msize) != OLIVE_OK || msize == 0) {
-                rep.status = OLIVE_ERR_NOTFOUND;
-                g_strcpy_lim(rep.err, "module missing", sizeof(rep.err));
-                break;
-            }
-            usize vmo_sz = ((usize)msize + 4095U) & ~(usize)4095U;
-            i64 vcap = sys_vmo_create(vmo_sz);
-            if (vcap <= 0) { rep.status = OLIVE_ERR_NOMEM; break; }
-            u64 va = 0;
-            if (sys_vmo_map((u32)vcap, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK || !va) {
-                sys_cap_close((u32)vcap);
-                rep.status = OLIVE_ERR_NOMEM;
-                break;
-            }
-            i64 rlen = sys_boot_mod_read(INIT_CAP_SYSINFO, im.mod_idx, (void *)(usize)va, (usize)msize);
-            if (rlen != (i64)msize) {
-                sys_vmo_unmap(va, vmo_sz);
-                sys_cap_close((u32)vcap);
-                rep.status = OLIVE_ERR_FAULT;
-                g_strcpy_lim(rep.err, "mod read failed", sizeof(rep.err));
-                break;
-            }
-
-            /* Write module in 32 KiB chunks with watchdog petting */
-            const u32 chunk_max = 32768U;
-            u32 off = 0;
-            i64 err = OLIVE_OK;
-            while (off < (u32)msize) {
-                u32 chunk = (u32)msize - off;
-                if (chunk > chunk_max) chunk = chunk_max;
-                OliveStorWriteReq wr;
-                g_memset(&wr, 0, sizeof(wr));
-                wr.vol_id = im.vol_id;
-                wr.offset = off;
-                wr.len = chunk;
-                wr.flags = (off == 0) ? (OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) : 0U;
-                wr.buf_ptr = va + off;
-                g_strcpy_lim(wr.path, im.dst_path, sizeof(wr.path));
-                sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-                i64 wgot = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&wr);
-                if (wgot != (i64)chunk) {
-                    err = (wgot < 0) ? wgot : OLIVE_ERR_FAULT;
-                    g_strcpy_lim(rep.err, "write failed", sizeof(rep.err));
-                    break;
-                }
-                off += chunk;
-            }
-
-            /* Byte-for-byte readback verification */
-            if (err == OLIVE_OK) {
-                static u8 s_vbuf[32768];
-                u32 voff = 0;
-                const u8 *src = (const u8 *)(usize)va;
-                while (voff < (u32)msize) {
-                    u32 chunk = (u32)msize - voff;
-                    if (chunk > chunk_max) chunk = chunk_max;
-                    OliveStorReadReq rr;
-                    g_memset(&rr, 0, sizeof(rr));
-                    rr.vol_id = im.vol_id;
-                    rr.offset = voff;
-                    rr.max_len = chunk;
-                    rr.buf_ptr = (u64)s_vbuf;
-                    g_strcpy_lim(rr.path, im.dst_path, sizeof(rr.path));
-                    sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
-                    i64 rgot = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&rr);
-                    if (rgot != (i64)chunk) {
-                        err = OLIVE_ERR_FAULT;
-                        g_strcpy_lim(rep.err, "verify read failed", sizeof(rep.err));
-                        break;
-                    }
-                    bool match = true;
-                    for (u32 k = 0; k < chunk; k++) {
-                        if (s_vbuf[k] != src[voff + k]) { match = false; break; }
-                    }
-                    if (!match) {
-                        err = OLIVE_ERR_FAULT;
-                        g_strcpy_lim(rep.err, "verify mismatch", sizeof(rep.err));
-                        break;
-                    }
-                    voff += chunk;
-                }
-            }
-
-            sys_vmo_unmap(va, vmo_sz);
-            sys_cap_close((u32)vcap);
-            rep.status = (err == OLIVE_OK) ? OLIVE_OK : (i32)err;
-            rep.v0 = (u32)msize;
-            sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+        if (g_stor_worker_ok &&
+            host_enqueue_async(&g_stor_req_q, g_stor_notify, true,
+                               id, a->gen, RPC_STOR_INSTALL_MOD, sizeof(AppStorInstallModReq), 0,
+                               NULL, a->shm->rpc_buf, sizeof(AppStorInstallModReq), false)) {
+            return;
         }
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "storage worker busy", sizeof(rep.err));
         break;
 
     default:
@@ -2319,6 +2755,7 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
 }
 
 void host_poll_all(u64 now_ns) {
+    host_drain_async_replies();
     for (int i = 0; i < APP_COUNT; i++) {
         HostedApp *a = &g_apps[i];
         if (!a->running) continue;
@@ -2436,6 +2873,7 @@ void host_poll_all(u64 now_ns) {
             }
         }
     }
+    host_drain_async_replies();
 }
 
 bool host_wait_ready(AppId id, u32 timeout_ms) {

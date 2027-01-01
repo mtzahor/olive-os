@@ -178,6 +178,14 @@ static void navigate(const char *url) {
     }
 
     OliveHttpResp *resp = (OliveHttpResp *)g_fetch_va;
+    g_is_https = (u_strncmp(url, "https://", 8) == 0);
+    g_status = 0;
+    g_rtt = 0;
+    add_ln(1, "Loading...", -1);
+    add_ln(4, url, -1);
+    app_flush_frame();
+    g_line_cnt = g_link_cnt = 0;
+
     if (!rpc_net_fetch_vmo(url, g_fetch_vmo, resp) || resp->error_msg[0]) {
         a_strcpy(g_err, resp->error_msg[0] ? resp->error_msg : "Network fetch failed", sizeof(g_err));
         g_is_https = false; g_status = 0;

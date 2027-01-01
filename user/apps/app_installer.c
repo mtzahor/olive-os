@@ -875,6 +875,7 @@ static void inst_step_tick(u64 now_ns) {
             log_push("[OK]   Prepared /EFI/OLIVE/ on ESP", 1);
         }
     } else if (ph >= 1 && ph <= INSTALL_MOD_CNT) {
+        app_flush_frame();
         const InstallModEntry *me = &k_install_mods[ph - 1];
         u32 bytes = 0;
         char err[40]; err[0] = 0;
@@ -971,6 +972,7 @@ static void inst_step_tick(u64 now_ns) {
                                      welcome, (u32)u_strlen(welcome), OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC);
             }
         }
+        app_flush_frame();
         i64 sy = rpc_stor_sync(0xFFFFFFFFU, g_sel_disk);
         bool ok_final = (sy == OLIVE_OK);
         if (sy == OLIVE_OK) {
@@ -1100,6 +1102,8 @@ static void inst_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, 
         }
         if (g_r_act1.w > 0 && apt_in(x, y, g_r_act1)) {
             if (g_lay.is_blank) {
+                a_strcpy(g_status_msg, "Initializing GPT disk...", sizeof(g_status_msg));
+                app_flush_frame();
                 OliveInitGptReq ig; a_memset(&ig, 0, sizeof(ig));
                 ig.dev_id = g_sel_disk; ig.esp_size_mb = 64;
                 a_strcpy(ig.data_label, "OLIVE-DATA", sizeof(ig.data_label));
@@ -1107,6 +1111,8 @@ static void inst_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, 
                 a_strcpy(g_status_msg, rc == OLIVE_OK ? "Initialized blank GPT disk!" : "Init GPT failed", sizeof(g_status_msg));
                 refresh_storage();
             } else if (g_sel_is_gap && g_sel_idx < (i32)g_lay.gap_count) {
+                a_strcpy(g_status_msg, "Creating & formatting partition...", sizeof(g_status_msg));
+                app_flush_frame();
                 OlivePartCreateReq pc; a_memset(&pc, 0, sizeof(pc));
                 pc.dev_id = g_sel_disk; pc.format_fat32 = 1;
                 pc.start_lba = g_lay.gaps[g_sel_idx].first_lba;
@@ -1125,6 +1131,8 @@ static void inst_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, 
             return;
         }
         if (g_r_act2.w > 0 && apt_in(x, y, g_r_act2) && !g_sel_is_gap && g_sel_idx < (i32)g_lay.part_count) {
+            a_strcpy(g_status_msg, "Formatting partition...", sizeof(g_status_msg));
+            app_flush_frame();
             OlivePartFormatReq pf; a_memset(&pf, 0, sizeof(pf));
             pf.dev_id = g_sel_disk; pf.part_idx = g_lay.parts[g_sel_idx].part_idx;
             a_strcpy(pf.label, "OLIVE-DATA", sizeof(pf.label));
@@ -1135,6 +1143,8 @@ static void inst_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, 
         }
         if (g_r_act3.w > 0 && apt_in(x, y, g_r_act3) && !g_sel_is_gap && g_sel_idx < (i32)g_lay.part_count) {
             if (!g_confirm_del) { g_confirm_del = true; return; }
+            a_strcpy(g_status_msg, "Deleting partition...", sizeof(g_status_msg));
+            app_flush_frame();
             i64 rc = rpc_stor_part_delete(g_sel_disk, g_lay.parts[g_sel_idx].part_idx);
             a_strcpy(g_status_msg, rc == OLIVE_OK ? "Deleted Olive partition!" : "Delete refused", sizeof(g_status_msg));
             g_confirm_del = false;

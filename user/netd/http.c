@@ -187,6 +187,15 @@ void http_resolve_redirect_url(bool is_https, const char *host, u16 port, const 
     out_url[lp] = 0;
 }
 
+static bool str_contains_ci(const char *hay, const char *needle) {
+    usize nl = n_strlen(needle);
+    if (nl == 0) return true;
+    for (usize i = 0; hay[i]; i++) {
+        if (n_strcasecmp_n(hay + i, needle, nl) == 0) return true;
+    }
+    return false;
+}
+
 void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
     char cur_url[256];
     n_strcpy_lim(cur_url, start_url, sizeof(cur_url));
@@ -218,20 +227,42 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
         resp->is_https = is_https ? 1 : 0;
 
         u32 ip = 0;
+        if (sys_get_time_ns() >= total_dl) {
+            n_strcpy_lim(resp->error_msg, "HTTP request timed out", sizeof(resp->error_msg));
+            resp->rtt_ms = (u32)((sys_get_time_ns() - t0) / 1000000ULL);
+            return;
+        }
         if (!net_dns_resolve(host, &ip)) {
             n_strcpy_lim(resp->error_msg, "DNS resolution failed", sizeof(resp->error_msg));
+            resp->rtt_ms = (u32)((sys_get_time_ns() - t0) / 1000000ULL);
             return;
         }
         resp->resolved_ip = ip;
 
-        if (!tcp_connect(&g_tcp, ip, port, 3000)) {
+        u64 tcp_now = sys_get_time_ns();
+        if (tcp_now >= total_dl) {
+            n_strcpy_lim(resp->error_msg, "HTTP request timed out", sizeof(resp->error_msg));
+            resp->rtt_ms = (u32)((tcp_now - t0) / 1000000ULL);
+            return;
+        }
+        u64 tcp_rem_ms = (total_dl - tcp_now) / 1000000ULL;
+        u32 tcp_to = tcp_rem_ms < 3000ULL ? (tcp_rem_ms > 0 ? (u32)tcp_rem_ms : 1U) : 3000U;
+        if (!tcp_connect(&g_tcp, ip, port, tcp_to)) {
             n_strcpy_lim(resp->error_msg, "TCP connection failed", sizeof(resp->error_msg));
+            resp->rtt_ms = (u32)((sys_get_time_ns() - t0) / 1000000ULL);
             return;
         }
 
         if (is_https) {
+            if (sys_get_time_ns() >= total_dl) {
+                tcp_close(&g_tcp);
+                n_strcpy_lim(resp->error_msg, "HTTP request timed out", sizeof(resp->error_msg));
+                resp->rtt_ms = (u32)((sys_get_time_ns() - t0) / 1000000ULL);
+                return;
+            }
             if (!tls_connect(&g_tls, &g_tcp, host, resp->error_msg, sizeof(resp->error_msg))) {
                 tcp_close(&g_tcp);
+                resp->rtt_ms = (u32)((sys_get_time_ns() - t0) / 1000000ULL);
                 return;
             }
             resp->tls_cipher = g_tls.cipher;
@@ -263,6 +294,7 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
             if (is_https) tls_close(&g_tls);
             tcp_close(&g_tcp);
             n_strcpy_lim(resp->error_msg, "Failed to send HTTP request", sizeof(resp->error_msg));
+            resp->rtt_ms = (u32)((sys_get_time_ns() - t0) / 1000000ULL);
             return;
         }
 
@@ -305,7 +337,7 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
                             if (clv >= 0) { has_cl = true; content_len = (usize)clv; }
                         }
                         if (http_find_header_val(hdrs, hdr_end, "Transfer-Encoding", te_s, sizeof(te_s)) &&
-                            n_strcasecmp_n(te_s, "chunked", 7) == 0) {
+                            str_contains_ci(te_s, "chunked")) {
                             is_chunked = true;
                         }
                         if (http_find_header_val(hdrs, hdr_end, "Location", loc_s, sizeof(loc_s))) {
@@ -330,10 +362,12 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
             n_strcpy_lim(resp->error_msg,
                          last_n == -1 ? "TLS error reading response" : "Empty response from server",
                          sizeof(resp->error_msg));
+            resp->rtt_ms = (u32)((sys_get_time_ns() - t0) / 1000000ULL);
             return;
         }
         if (!have_hdrs || hdr_end == 0) {
             n_strcpy_lim(resp->error_msg, "Malformed HTTP response", sizeof(resp->error_msg));
+            resp->rtt_ms = (u32)((sys_get_time_ns() - t0) / 1000000ULL);
             return;
         }
         const char *hdrs = (const char *)g_raw_http;
@@ -355,18 +389,22 @@ void http_fetch_url(const char *start_url, OliveHttpResp *resp) {
         bool buf_full = (total >= sizeof(g_raw_http) - 1);
         if (is_https && last_n == -1 && !buf_full) {
             n_strcpy_lim(resp->error_msg, "TLS error or truncated stream", sizeof(resp->error_msg));
+            resp->rtt_ms = (u32)((sys_get_time_ns() - t0) / 1000000ULL);
             return;
         }
         if (has_cl && body_src_len < content_len && !buf_full) {
             n_strcpy_lim(resp->error_msg, "Truncated HTTP response body", sizeof(resp->error_msg));
+            resp->rtt_ms = (u32)((sys_get_time_ns() - t0) / 1000000ULL);
             return;
         }
         if (is_chunked && !http_chunked_is_complete(body_src, body_src_len) && !buf_full) {
             n_strcpy_lim(resp->error_msg, "Incomplete chunked HTTP response", sizeof(resp->error_msg));
+            resp->rtt_ms = (u32)((sys_get_time_ns() - t0) / 1000000ULL);
             return;
         }
         if (!has_cl && !is_chunked && last_n < 0 && !buf_full) {
             n_strcpy_lim(resp->error_msg, "HTTP read timeout or stream error", sizeof(resp->error_msg));
+            resp->rtt_ms = (u32)((sys_get_time_ns() - t0) / 1000000ULL);
             return;
         }
 

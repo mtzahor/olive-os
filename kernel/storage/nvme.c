@@ -4,7 +4,7 @@
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 #include "time/timer.h"
-#include "sync/spinlock.h"
+#include "sync/mutex.h"
 #include "console/kprintf.h"
 #include "lib/string.h"
 
@@ -49,7 +49,7 @@ _Static_assert(sizeof(NvmeSqe) == 64, "NvmeSqe must be 64 bytes");
 _Static_assert(sizeof(NvmeCqe) == 16, "NvmeCqe must be 16 bytes");
 
 typedef struct {
-    Spinlock lock;
+    KernelMutex lock;
     bool present;
     u8   index;
     volatile u8 *mmio;
@@ -116,8 +116,11 @@ static bool nvme_submit_locked(NvmeCtrl *c, u16 qid, NvmeSqe *sq, NvmeCqe *cq,
     __asm__ volatile("mfence" ::: "memory");
     nvme_ring_sq_db(c, qid, *sq_tail);
 
-    u64 dl = timer_now_ns() + (u64)timeout_ms * 1000000ULL;
-    while (timer_now_ns() < dl) {
+    u64 start = timer_now_ns();
+    u64 dl = start + (u64)timeout_ms * 1000000ULL;
+    for (;;) {
+        u64 now = timer_now_ns();
+        if (now >= dl) break;
         volatile NvmeCqe *ce = &cq[*cq_head];
         u16 st = ce->status;
         if ((st & 1U) == *cq_phase) {
@@ -130,17 +133,25 @@ static bool nvme_submit_locked(NvmeCtrl *c, u16 qid, NvmeSqe *sq, NvmeCqe *cq,
             if (ce_cid != cid) continue; /* discard stale late completion */
             return sc == 0;
         }
-        timer_busy_wait_us(20);
+        u64 elapsed = now - start;
+        if (elapsed < 200000ULL) {
+            timer_busy_wait_us(20);
+        } else if (sched_is_running()) {
+            if (elapsed < 5000000ULL) sched_yield();
+            else sched_sleep_ms(1);
+        } else {
+            timer_busy_wait_us(50);
+        }
     }
     return false;
 }
 
 static bool nvme_admin_cmd(NvmeCtrl *c, const NvmeSqe *cmd, u32 timeout_ms) {
-    u64 flags = spin_lock_irqsave(&c->lock);
+    kmutex_lock(&c->lock);
     bool ok = nvme_submit_locked(c, 0, c->asq, c->acq,
                                  &c->asq_tail, &c->acq_head, &c->acq_phase,
                                  cmd, timeout_ms);
-    spin_unlock_irqrestore(&c->lock, flags);
+    kmutex_unlock(&c->lock);
     return ok;
 }
 
@@ -170,14 +181,14 @@ static bool nvme_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
         cmd.cdw11 = (u32)(cur_lba >> 32);
         cmd.cdw12 = n - 1U;
 
-        u64 flags = spin_lock_irqsave(&c->lock);
+        kmutex_lock(&c->lock);
         bool ok = nvme_submit_locked(c, 1, c->iosq, c->iocq,
                                      &c->iosq_tail, &c->iocq_head, &c->iocq_phase,
                                      &cmd, 2000U);
         if (ok) {
             memcpy(dst + (usize)done * ns->sector_size, c->dma, (usize)n * ns->sector_size);
         }
-        spin_unlock_irqrestore(&c->lock, flags);
+        kmutex_unlock(&c->lock);
         if (!ok) return false;
         done += n;
     }
@@ -210,12 +221,12 @@ static bool nvme_blk_write(void *ctx, u64 lba, u32 count, const void *buf) {
         cmd.cdw11 = (u32)(cur_lba >> 32);
         cmd.cdw12 = n - 1U;
 
-        u64 flags = spin_lock_irqsave(&c->lock);
+        kmutex_lock(&c->lock);
         memcpy(c->dma, src + (usize)done * ns->sector_size, (usize)n * ns->sector_size);
         bool ok = nvme_submit_locked(c, 1, c->iosq, c->iocq,
                                      &c->iosq_tail, &c->iocq_head, &c->iocq_phase,
                                      &cmd, 4000U);
-        spin_unlock_irqrestore(&c->lock, flags);
+        kmutex_unlock(&c->lock);
         if (!ok) return false;
         done += n;
     }
@@ -229,11 +240,11 @@ static bool nvme_blk_flush(void *ctx) {
     memset(&cmd, 0, sizeof(cmd));
     cmd.cdw0 = 0x00U; /* NVM Flush */
     cmd.nsid = ns->nsid;
-    u64 flags = spin_lock_irqsave(&c->lock);
+    kmutex_lock(&c->lock);
     bool ok = nvme_submit_locked(c, 1, c->iosq, c->iocq,
                                  &c->iosq_tail, &c->iocq_head, &c->iocq_phase,
                                  &cmd, 4000U);
-    spin_unlock_irqrestore(&c->lock, flags);
+    kmutex_unlock(&c->lock);
     if (!ok) {
         kprintf("[NVMe] ctrl%u ns%u FLUSH FAIL\n", c->index, ns->nsid);
     }
@@ -255,6 +266,7 @@ static void nvme_init_one(const PciDevice *dev) {
 
     NvmeCtrl *c = &g_nvme[g_nvme_count];
     memset(c, 0, sizeof(*c));
+    kmutex_init(&c->lock);
     c->index = (u8)g_nvme_count;
 
     pci_set_power_d0(dev);

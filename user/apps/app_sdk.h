@@ -89,6 +89,7 @@ void aui_button(ARect r, const char *label, bool primary, bool hovered);
 void app_commit(void);
 void app_commit_rect(i32 x, i32 y, i32 w, i32 h);
 void app_request_redraw(void);
+void app_flush_frame(void);
 void app_set_tick(u32 interval_ms);
 void app_toast(const char *msg);
 void app_open_app(AppId id, const char *open_name);

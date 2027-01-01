@@ -1550,10 +1550,28 @@ i64 fat32_format_range(BlkDevice *dev, u64 part_byte_off, u64 part_size_bytes,
     u32 fat_sz = 1U;
     u32 clusters = 0U;
 
-    /* Prefer 4 KiB clusters whenever valid for fast large-file I/O */
-    static const u32 k_spc_512[7] = { 8, 4, 2, 1, 16, 32, 64 };
-    static const u32 k_spc_4k[5]  = { 1, 2, 4, 8, 16 };
-    const u32 *k_spc = (bps == 4096U) ? k_spc_4k : k_spc_512;
+    /* Choose cluster size scaled to partition size so large drives format fast
+     * (smaller partitions keep 4 KiB clusters for identical test image geometry). */
+    static const u32 k_spc_512_sm[7] = { 8, 4, 2, 1, 16, 32, 64 };
+    static const u32 k_spc_512_md[7] = { 16, 8, 4, 2, 1, 32, 64 };
+    static const u32 k_spc_512_lg[7] = { 32, 16, 8, 4, 2, 1, 64 };
+    static const u32 k_spc_512_xl[7] = { 64, 32, 16, 8, 4, 2, 1 };
+    static const u32 k_spc_4k_sm[5]  = { 1, 2, 4, 8, 16 };
+    static const u32 k_spc_4k_md[5]  = { 2, 1, 4, 8, 16 };
+    static const u32 k_spc_4k_lg[5]  = { 4, 2, 1, 8, 16 };
+    static const u32 k_spc_4k_xl[5]  = { 8, 4, 2, 1, 16 };
+    const u32 *k_spc;
+    if (bps == 4096U) {
+        if (part_size_bytes >= 32ULL * 1024ULL * 1024ULL * 1024ULL)      k_spc = k_spc_4k_xl;
+        else if (part_size_bytes >= 8ULL * 1024ULL * 1024ULL * 1024ULL)  k_spc = k_spc_4k_lg;
+        else if (part_size_bytes >= 2ULL * 1024ULL * 1024ULL * 1024ULL)  k_spc = k_spc_4k_md;
+        else                                                             k_spc = k_spc_4k_sm;
+    } else {
+        if (part_size_bytes >= 32ULL * 1024ULL * 1024ULL * 1024ULL)      k_spc = k_spc_512_xl;
+        else if (part_size_bytes >= 8ULL * 1024ULL * 1024ULL * 1024ULL)  k_spc = k_spc_512_lg;
+        else if (part_size_bytes >= 2ULL * 1024ULL * 1024ULL * 1024ULL)  k_spc = k_spc_512_md;
+        else                                                             k_spc = k_spc_512_sm;
+    }
     int spc_cnt = (bps == 4096U) ? 5 : 7;
     bool solved = false;
     for (int s = 0; s < spc_cnt; s++) {
@@ -1647,6 +1665,7 @@ i64 fat32_format_range(BlkDevice *dev, u64 part_byte_off, u64 part_size_bytes,
     u64 fat_base = part_byte_off + (u64)resv * (u64)bps;
     u64 fat_total_bytes = (u64)nfats * (u64)fat_sz * (u64)bps;
     for (u64 off = 0; off < fat_total_bytes; off += 4096ULL) {
+        if ((off & 0x3FFFFULL) == 0 && sched_is_running()) sched_yield();
         u32 chunk = (fat_total_bytes - off > 4096ULL) ? 4096U : (u32)(fat_total_bytes - off);
         if (!blk_write_bytes(dev, fat_base + off, zblk, chunk)) {
             kfree(zblk);

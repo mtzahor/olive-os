@@ -670,6 +670,90 @@ int main(void) {
                "http_chunked_is_complete accepts complete chunked body");
         expect(!http_chunked_is_complete((const u8 *)"5\r\nhel", 6),
                "http_chunked_is_complete rejects truncated chunked body");
+
+        /* ---- 6. Bounded loop & HelloRetryRequest fast-fail tests ---- */
+        {
+            static const u8 k_hrr_rnd[32] = {
+                0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+                0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+                0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+                0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C
+            };
+            g_srv.active = false;
+            g_c2s_len = 0;
+            g_s2c_pos = 0;
+            g_s2c_len = 0;
+            /* Build ServerHello record with HRR random (body = 2 + 32 + 1 + 2 + 1 = 38B, hs = 42B) */
+            u8 hrr[5 + 42];
+            memset(hrr, 0, sizeof(hrr));
+            hrr[0] = 22; hrr[1] = 0x03; hrr[2] = 0x03; hrr[3] = 0; hrr[4] = 42;
+            hrr[5] = 2;  hrr[6] = 0;    hrr[7] = 0;    hrr[8] = 38;
+            hrr[9] = 0x03; hrr[10] = 0x03;
+            memcpy(hrr + 11, k_hrr_rnd, 32);
+            memcpy(g_s2c_buf, hrr, sizeof(hrr));
+            g_s2c_len = sizeof(hrr);
+            err[0] = 0;
+            ok = tls_connect_ex(&tls, &dummy_tcp, "ed.olive.test", anchors, 3, 1800000000ULL, err, sizeof(err));
+            expect(!ok && !tls.open && strstr(err, "HelloRetryRequest") != NULL,
+                   "tls_connect_ex fast-fails on HelloRetryRequest random");
+
+            /* Repeated ChangeCipherSpec spam before ServerHello must be bounded */
+            g_c2s_len = 0;
+            g_s2c_pos = 0;
+            g_s2c_len = 0;
+            for (int i = 0; i < 5; i++) {
+                u8 ccs[6] = { 20, 0x03, 0x03, 0, 1, 1 };
+                memcpy(g_s2c_buf + g_s2c_len, ccs, 6);
+                g_s2c_len += 6;
+            }
+            err[0] = 0;
+            ok = tls_connect_ex(&tls, &dummy_tcp, "ed.olive.test", anchors, 3, 1800000000ULL, err, sizeof(err));
+            expect(!ok && !tls.open && strstr(err, "ChangeCipherSpec") != NULL,
+                   "tls_connect_ex bounds repeated ChangeCipherSpec records");
+
+            /* Peer flooding NewSessionTicket records must fail cleanly in tls_recv */
+            memset(&tls, 0, sizeof(tls));
+            tls.tcp = &dummy_tcp;
+            tls.cipher = 0x1301;
+            tls.open = true;
+            g_s2c_pos = 0;
+            g_s2c_len = 0;
+            for (int i = 0; i < 20; i++) {
+                u8 pt[2] = { 0x04, 22 }; /* inner=22 (NewSessionTicket) */
+                u8 hdr[5] = { 23, 0x03, 0x03, 0, (u8)(sizeof(pt) + 16) };
+                u8 nonce[12] = {0};
+                for (int b = 0; b < 8; b++) nonce[11 - b] ^= (u8)(((u64)i >> (b * 8)) & 0xFFU);
+                u8 ct[16], tag[16];
+                aes128_gcm_encrypt(tls.server_key, nonce, hdr, 5, pt, sizeof(pt), ct, tag);
+                memcpy(g_s2c_buf + g_s2c_len, hdr, 5); g_s2c_len += 5;
+                memcpy(g_s2c_buf + g_s2c_len, ct, sizeof(pt)); g_s2c_len += sizeof(pt);
+                memcpy(g_s2c_buf + g_s2c_len, tag, 16); g_s2c_len += 16;
+            }
+            u8 rx[16];
+            expect(tls_recv(&tls, rx, sizeof(rx), 1000) == -1,
+                   "tls_recv bounds NewSessionTicket flood");
+
+            /* Peer flooding empty app-data records must fail cleanly in tls_recv */
+            memset(&tls, 0, sizeof(tls));
+            tls.tcp = &dummy_tcp;
+            tls.cipher = 0x1301;
+            tls.open = true;
+            g_s2c_pos = 0;
+            g_s2c_len = 0;
+            for (int i = 0; i < 20; i++) {
+                u8 pt[1] = { 23 }; /* empty inner=23 (application_data) */
+                u8 hdr[5] = { 23, 0x03, 0x03, 0, (u8)(sizeof(pt) + 16) };
+                u8 nonce[12] = {0};
+                for (int b = 0; b < 8; b++) nonce[11 - b] ^= (u8)(((u64)i >> (b * 8)) & 0xFFU);
+                u8 ct[16], tag[16];
+                aes128_gcm_encrypt(tls.server_key, nonce, hdr, 5, pt, sizeof(pt), ct, tag);
+                memcpy(g_s2c_buf + g_s2c_len, hdr, 5); g_s2c_len += 5;
+                memcpy(g_s2c_buf + g_s2c_len, ct, sizeof(pt)); g_s2c_len += sizeof(pt);
+                memcpy(g_s2c_buf + g_s2c_len, tag, 16); g_s2c_len += 16;
+            }
+            expect(tls_recv(&tls, rx, sizeof(rx), 1000) == -1,
+                   "tls_recv bounds empty application-data flood");
+        }
     }
 
     printf("=== TLS/X.509 Summary: %d passed, %d failed ===\n", g_passes, g_fails);

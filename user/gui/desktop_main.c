@@ -35,7 +35,6 @@ int main(void) {
     }
     if (sys_cap_stat(INIT_CAP_NETD, &st) == OLIVE_OK && st.type == CAP_CHANNEL) {
         g_has_netd = true;
-        netd_get_status(&g_net_status);
     }
 
     OliveFbMapInfo fb;

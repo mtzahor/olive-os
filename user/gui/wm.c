@@ -481,6 +481,7 @@ NORETURN void wm_shutdown_mode(bool reboot, u64 reboot_mode) {
     wm_show_toast(reboot ? "Rebooting - closing apps..." : "Shutting down - closing apps...");
     wm_render();
     u32 reaped = host_shutdown_all();
+    host_wait_stor_idle(5000);
     for (int i = 0; i < APP_COUNT; i++) {
         g_wins[i].open = false;
         g_wins[i].minimized = false;
@@ -1278,7 +1279,7 @@ void wm_tick(u64 now_ns) {
         }
         if (sec % 2 == 0) {
             wm_refresh_wifi_status();
-            if (g_has_netd) netd_get_status(&g_net_status);
+            if (g_has_netd) host_request_net_status_refresh();
         }
         wm_request_redraw_rect((Rect){ 0, 0, (i32)g_fb_w, MENUBAR_H + 2 });
     }

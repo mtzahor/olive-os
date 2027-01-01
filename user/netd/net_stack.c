@@ -146,6 +146,7 @@ static void arp_put(u32 ip, const u8 mac[6]) {
 }
 
 static bool arp_lookup(u32 ip, u8 out_mac[6]) {
+    if (!g_net.has_nic || !g_net.link_up || g_net.ip == 0) return false;
     u32 target = ((ip & g_net.mask) == (g_net.ip & g_net.mask) || g_net.gateway == 0) ? ip : g_net.gateway;
     for (int i = 0; i < 8; i++) {
         if (g_arp[i].valid && g_arp[i].ip == target) {
@@ -625,7 +626,10 @@ bool net_dns_resolve(const char *host, u32 *out_ip) {
     }
 
     u32 servers[4] = { g_net.dns, g_net.dns, 0x01010101U, 0x08080808U };
+    u64 dns_dl = now + 3200000000ULL;
     for (int round = 0; round < 4; round++) {
+        u64 rnow = sys_get_time_ns();
+        if (rnow >= dns_dl) break;
         u32 srv = servers[round];
         if (round >= 2 && (g_net.gateway == 0 || srv == g_net.dns)) continue;
 
@@ -664,6 +668,7 @@ bool net_dns_resolve(const char *host, u32 *out_ip) {
         if (!udp_send(srv, sport, 53, q, p, false)) { g_udp_wait = false; continue; }
 
         u64 dl = sys_get_time_ns() + 650000000ULL;
+        if (dl > dns_dl) dl = dns_dl;
         while (sys_get_time_ns() < dl) {
             net_poll_once(15);
             if (g_udp_got) {

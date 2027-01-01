@@ -218,6 +218,8 @@ void host_send_open_file(AppId id, const char *name, const char *content, usize 
 void host_poll_all(u64 now_ns);
 bool host_wait_ready(AppId id, u32 timeout_ms);
 void host_broadcast_summaries(void);
+void host_request_net_status_refresh(void);
+void host_wait_stor_idle(u32 timeout_ms);
 const char *wm_fault_name(u32 vec);
 
 /* Shared system state */

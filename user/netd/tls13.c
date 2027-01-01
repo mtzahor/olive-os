@@ -97,14 +97,23 @@ static bool tls_write_encrypted(TcpConn *tcp, u16 cipher, const u8 *key, const u
 /* Returns: 1 = ok, -1 = decrypt/EOF/record error, -2 = timeout */
 static int tls_read_encrypted(TcpConn *tcp, u16 cipher, const u8 *key, const u8 iv[12], u64 *seq,
                               u8 *out_inner_type, u8 *out_pt, usize *out_len, u32 timeout_ms) {
+    u64 dl = sys_get_time_ns() + (u64)timeout_ms * 1000000ULL;
+    int ccs_skipped = 0;
     for (;;) {
+        u64 now = sys_get_time_ns();
+        if (now >= dl) return -2;
+        u64 rem_ms = (dl - now + 999999ULL) / 1000000ULL;
+        if (rem_ms == 0) rem_ms = 1;
         u8 hdr[5] = {0};
         u8 rtype = 0;
         usize rlen = 0;
-        int rc = tls_read_record(tcp, hdr, &rtype, g_rec_raw, &rlen, sizeof(g_rec_raw), timeout_ms);
+        int rc = tls_read_record(tcp, hdr, &rtype, g_rec_raw, &rlen, sizeof(g_rec_raw), (u32)rem_ms);
         if (rc == -2) return -2;
         if (rc != 1) return -1;
-        if (rtype == 20) continue; /* middlebox compatibility ChangeCipherSpec */
+        if (rtype == 20) { /* middlebox compatibility ChangeCipherSpec */
+            if (++ccs_skipped > 4) return -1;
+            continue;
+        }
         if (rtype != 23 || rlen < 17) return -1;
 
         usize ct_len = rlen - 16;
@@ -272,12 +281,40 @@ bool tls_connect_ex(TlsConn *tls, TcpConn *tcp, const char *sni_host,
         return false;
     }
 
-    /* 3. Receive ServerHello */
+    /* 3. Receive ServerHello (allow up to 2 middlebox CCS records within 5s) */
     u8 rtype = 0;
     usize rlen = 0;
-    if (tls_read_record(tcp, NULL, &rtype, g_rec_raw, &rlen, sizeof(g_rec_raw), 5000) != 1 ||
-        rtype != 22 || rlen < 42 || g_rec_raw[0] != 2) {
+    u64 sh_dl = sys_get_time_ns() + 5000000000ULL;
+    int sh_ccs = 0;
+    int sh_rc = -1;
+    for (;;) {
+        u64 now = sys_get_time_ns();
+        if (now >= sh_dl) { sh_rc = -2; break; }
+        u64 rem_ms = (sh_dl - now + 999999ULL) / 1000000ULL;
+        if (rem_ms == 0) rem_ms = 1;
+        sh_rc = tls_read_record(tcp, NULL, &rtype, g_rec_raw, &rlen, sizeof(g_rec_raw), (u32)rem_ms);
+        if (sh_rc != 1) break;
+        if (rtype == 20) {
+            if (++sh_ccs > 2) {
+                n_strcpy_lim(err_out, "Too many ChangeCipherSpec records", err_cap);
+                return false;
+            }
+            continue;
+        }
+        break;
+    }
+    if (sh_rc != 1 || rtype != 22 || rlen < 42 || g_rec_raw[0] != 2) {
         n_strcpy_lim(err_out, "Invalid ServerHello", err_cap);
+        return false;
+    }
+    static const u8 k_hrr_random[32] = {
+        0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+        0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+        0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+        0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C
+    };
+    if (n_memcmp(g_rec_raw + 6, k_hrr_random, 32) == 0) {
+        n_strcpy_lim(err_out, "Server requested HelloRetryRequest", err_cap);
         return false;
     }
     usize sh_ml = ((usize)g_rec_raw[1] << 16) | ((usize)g_rec_raw[2] << 8) | g_rec_raw[3];
@@ -370,10 +407,20 @@ bool tls_connect_ex(TlsConn *tls, TcpConn *tcp, const char *sni_host,
     static X509PubKey s_leaf_key;
     n_memset(&s_leaf_key, 0, sizeof(s_leaf_key));
 
+    u64 hs_dl = sys_get_time_ns() + 8000000000ULL;
+    int hs_records = 0;
     while (!got_srv_fin) {
+        u64 now = sys_get_time_ns();
+        if (now >= hs_dl || ++hs_records > 32) {
+            n_strcpy_lim(err_out, "TLS handshake timed out", err_cap);
+            return false;
+        }
+        u64 rem_ms = (hs_dl - now + 999999ULL) / 1000000ULL;
+        if (rem_ms > 5000ULL) rem_ms = 5000ULL;
+        if (rem_ms == 0ULL) rem_ms = 1ULL;
         u8 inner = 0;
         usize pt_len = 0;
-        if (tls_read_encrypted(tcp, cipher, s_hs_key, s_hs_iv, &s_hs_seq, &inner, g_rec_pt, &pt_len, 5000) != 1) {
+        if (tls_read_encrypted(tcp, cipher, s_hs_key, s_hs_iv, &s_hs_seq, &inner, g_rec_pt, &pt_len, (u32)rem_ms) != 1) {
             n_strcpy_lim(err_out, "TLS handshake decrypt failed", err_cap);
             return false;
         }
@@ -558,25 +605,40 @@ i64 tls_send(TlsConn *tls, const u8 *data, usize len) {
 /* Returns: >0 bytes, 0 ONLY on clean close_notify, -1 on alert/AEAD/EOF error, -2 on timeout */
 i64 tls_recv(TlsConn *tls, u8 *out, usize max_len, u32 timeout_ms) {
     if (!tls->open) return 0;
+    u64 dl = sys_get_time_ns() + (u64)timeout_ms * 1000000ULL;
+    int skipped = 0;
     while (tls->dec_pos >= tls->dec_len) {
+        u64 now = sys_get_time_ns();
+        if (now >= dl) return -2;
+        u64 rem_ms = (dl - now + 999999ULL) / 1000000ULL;
+        if (rem_ms == 0ULL) rem_ms = 1ULL;
         u8 inner = 0;
         usize pt_len = 0;
         int rc = tls_read_encrypted(tls->tcp, tls->cipher, tls->server_key, tls->server_iv,
-                                    &tls->server_seq, &inner, tls->dec_buf, &pt_len, timeout_ms);
+                                    &tls->server_seq, &inner, tls->dec_buf, &pt_len, (u32)rem_ms);
         if (rc == -2) return -2;
         if (rc != 1) {
             tls->open = false;
             return -1;
         }
-        if (inner == 22) continue; /* ignore NewSessionTicket */
+        if (inner == 22) { /* ignore NewSessionTicket, bounded */
+            if (++skipped >= 16) return -1;
+            continue;
+        }
         if (inner == 21) {
             tls->open = false;
             if (pt_len >= 2 && tls->dec_buf[1] == 0) return 0; /* clean close_notify */
             return -1; /* fatal or unexpected TLS alert */
         }
         if (inner == 23) {
+            if (pt_len == 0) {
+                if (++skipped >= 16) return -1;
+                continue;
+            }
             tls->dec_pos = 0;
             tls->dec_len = pt_len;
+        } else {
+            if (++skipped >= 16) return -1;
         }
     }
     usize avail = tls->dec_len - tls->dec_pos;

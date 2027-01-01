@@ -163,6 +163,22 @@ static bool rpc_call_mode(u32 op, const char *arg, u32 len, u32 mode, u32 cap0, 
             return true;
         }
         if (m.tag == WM_EV_CLOSE) app_clean_exit(0);
+        if (m.tag == WM_EV_TICK) {
+            for (u32 ci = 0; ci < m.cap_count && ci < OLIVE_MSG_MAX_CAPS; ci++) {
+                if (m.caps[ci]) sys_cap_close(m.caps[ci]);
+            }
+            continue;
+        }
+        if (m.tag == WM_EV_MOUSE && m.data_len >= sizeof(WmMousePayload)) {
+            WmMousePayload mp;
+            a_memcpy(&mp, m.data, sizeof(mp));
+            if (mp.evt_type == OLIVE_EVT_MOUSE_MOVE) {
+                for (u32 ci = 0; ci < m.cap_count && ci < OLIVE_MSG_MAX_CAPS; ci++) {
+                    if (m.caps[ci]) sys_cap_close(m.caps[ci]);
+                }
+                continue;
+            }
+        }
         ev_push(&m);
     }
 }
@@ -551,6 +567,11 @@ static void render_if_dirty(void) {
     }
     app_commit();
     (void)g_dirty_r;
+}
+
+void app_flush_frame(void) {
+    g_dirty = true;
+    render_if_dirty();
 }
 
 static bool rt_msg_eq(const OliveMsg *rx, const char *s) {
