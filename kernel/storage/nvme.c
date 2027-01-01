@@ -19,6 +19,7 @@
 
 #define NVME_Q_DEPTH    32U
 #define MAX_NVME_CTRLS  2
+#define NVME_DMA_PAGES  16U
 
 typedef struct {
     u32 cdw0;
@@ -68,8 +69,11 @@ typedef struct {
     u16      iosq_tail, iocq_head;
     u8       iocq_phase;
 
-    u64      dma_phys;
-    u8      *dma;
+    u64      prp_list_phys;
+    u64     *prp_list;
+    u64      dma_phys[NVME_DMA_PAGES];
+    u8      *dma[NVME_DMA_PAGES];
+    u32      dma_pages;
     u16      next_cid;
     char     model[48];
 } NvmeCtrl;
@@ -161,7 +165,8 @@ static bool nvme_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
     if (count == 0 || lba >= ns->sector_count || (u64)count > ns->sector_count - lba) {
         return false;
     }
-    u32 max_per_cmd = PAGE_SIZE / ns->sector_size;
+    u32 usable_pages = c->prp_list ? c->dma_pages : (c->dma_pages > 2U ? 2U : c->dma_pages);
+    u32 max_per_cmd = (usable_pages * PAGE_SIZE) / ns->sector_size;
     if (max_per_cmd == 0) return false;
 
     u8 *dst = (u8 *)buf;
@@ -170,23 +175,36 @@ static bool nvme_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
         u32 n = count - done;
         if (n > max_per_cmd) n = max_per_cmd;
         u64 cur_lba = lba + done;
+        u32 bytes = n * ns->sector_size;
+        u32 npages = (bytes + PAGE_SIZE - 1U) / PAGE_SIZE;
 
         NvmeSqe cmd;
         memset(&cmd, 0, sizeof(cmd));
         cmd.cdw0 = 0x02U; /* NVM Read */
         cmd.nsid = ns->nsid;
-        cmd.prp1 = c->dma_phys;
-        cmd.prp2 = 0;
+        cmd.prp1 = c->dma_phys[0];
+        if (npages == 1U) cmd.prp2 = 0;
+        else if (npages == 2U) cmd.prp2 = c->dma_phys[1];
+        else cmd.prp2 = c->prp_list_phys;
         cmd.cdw10 = (u32)(cur_lba & 0xFFFFFFFFULL);
         cmd.cdw11 = (u32)(cur_lba >> 32);
         cmd.cdw12 = n - 1U;
 
         kmutex_lock(&c->lock);
+        if (npages > 2U) {
+            for (u32 p = 1; p < npages; p++) c->prp_list[p - 1U] = c->dma_phys[p];
+        }
         bool ok = nvme_submit_locked(c, 1, c->iosq, c->iocq,
                                      &c->iosq_tail, &c->iocq_head, &c->iocq_phase,
                                      &cmd, 2000U);
         if (ok) {
-            memcpy(dst + (usize)done * ns->sector_size, c->dma, (usize)n * ns->sector_size);
+            u32 off = 0;
+            for (u32 p = 0; p < npages && off < bytes; p++) {
+                u32 chunk = bytes - off;
+                if (chunk > PAGE_SIZE) chunk = PAGE_SIZE;
+                memcpy(dst + (usize)done * ns->sector_size + off, c->dma[p], chunk);
+                off += chunk;
+            }
         }
         kmutex_unlock(&c->lock);
         if (!ok) return false;
@@ -201,7 +219,8 @@ static bool nvme_blk_write(void *ctx, u64 lba, u32 count, const void *buf) {
     if (count == 0 || lba >= ns->sector_count || (u64)count > ns->sector_count - lba) {
         return false;
     }
-    u32 max_per_cmd = PAGE_SIZE / ns->sector_size;
+    u32 usable_pages = c->prp_list ? c->dma_pages : (c->dma_pages > 2U ? 2U : c->dma_pages);
+    u32 max_per_cmd = (usable_pages * PAGE_SIZE) / ns->sector_size;
     if (max_per_cmd == 0) return false;
 
     const u8 *src = (const u8 *)buf;
@@ -210,19 +229,32 @@ static bool nvme_blk_write(void *ctx, u64 lba, u32 count, const void *buf) {
         u32 n = count - done;
         if (n > max_per_cmd) n = max_per_cmd;
         u64 cur_lba = lba + done;
+        u32 bytes = n * ns->sector_size;
+        u32 npages = (bytes + PAGE_SIZE - 1U) / PAGE_SIZE;
 
         NvmeSqe cmd;
         memset(&cmd, 0, sizeof(cmd));
         cmd.cdw0 = 0x01U; /* NVM Write */
         cmd.nsid = ns->nsid;
-        cmd.prp1 = c->dma_phys;
-        cmd.prp2 = 0;
+        cmd.prp1 = c->dma_phys[0];
+        if (npages == 1U) cmd.prp2 = 0;
+        else if (npages == 2U) cmd.prp2 = c->dma_phys[1];
+        else cmd.prp2 = c->prp_list_phys;
         cmd.cdw10 = (u32)(cur_lba & 0xFFFFFFFFULL);
         cmd.cdw11 = (u32)(cur_lba >> 32);
         cmd.cdw12 = n - 1U;
 
         kmutex_lock(&c->lock);
-        memcpy(c->dma, src + (usize)done * ns->sector_size, (usize)n * ns->sector_size);
+        if (npages > 2U) {
+            for (u32 p = 1; p < npages; p++) c->prp_list[p - 1U] = c->dma_phys[p];
+        }
+        u32 off = 0;
+        for (u32 p = 0; p < npages && off < bytes; p++) {
+            u32 chunk = bytes - off;
+            if (chunk > PAGE_SIZE) chunk = PAGE_SIZE;
+            memcpy(c->dma[p], src + (usize)done * ns->sector_size + off, chunk);
+            off += chunk;
+        }
         bool ok = nvme_submit_locked(c, 1, c->iosq, c->iocq,
                                      &c->iosq_tail, &c->iocq_head, &c->iocq_phase,
                                      &cmd, 4000U);
@@ -300,14 +332,23 @@ static void nvme_init_one(const PciDevice *dev) {
     c->acq_phys  = pmm_alloc_zero_below(0x100000000ULL);
     c->iosq_phys = pmm_alloc_zero_below(0x100000000ULL);
     c->iocq_phys = pmm_alloc_zero_below(0x100000000ULL);
-    c->dma_phys  = pmm_alloc_zero_below(0x100000000ULL);
-    if (!c->asq_phys || !c->acq_phys || !c->iosq_phys || !c->iocq_phys || !c->dma_phys) return;
+    c->prp_list_phys = pmm_alloc_zero_below(0x100000000ULL);
+    if (!c->asq_phys || !c->acq_phys || !c->iosq_phys || !c->iocq_phys) return;
+    if (c->prp_list_phys) c->prp_list = (u64 *)phys_to_virt(c->prp_list_phys);
+    c->dma_pages = 0;
+    for (u32 i = 0; i < NVME_DMA_PAGES; i++) {
+        u64 pa = pmm_alloc_zero_below(0x100000000ULL);
+        if (!pa) break;
+        c->dma_phys[i] = pa;
+        c->dma[i] = (u8 *)phys_to_virt(pa);
+        c->dma_pages++;
+    }
+    if (c->dma_pages == 0) return;
 
     c->asq  = (NvmeSqe *)phys_to_virt(c->asq_phys);
     c->acq  = (NvmeCqe *)phys_to_virt(c->acq_phys);
     c->iosq = (NvmeSqe *)phys_to_virt(c->iosq_phys);
     c->iocq = (NvmeCqe *)phys_to_virt(c->iocq_phys);
-    c->dma  = (u8 *)phys_to_virt(c->dma_phys);
     c->acq_phase = 1;
     c->iocq_phase = 1;
 
@@ -333,14 +374,19 @@ static void nvme_init_one(const PciDevice *dev) {
     NvmeSqe id;
     memset(&id, 0, sizeof(id));
     id.cdw0 = 0x06U;
-    id.prp1 = c->dma_phys;
+    id.prp1 = c->dma_phys[0];
     id.cdw10 = 1U;
     if (!nvme_admin_cmd(c, &id, 1500U)) {
         kprintf("[NVMe] %02x:%02x.%u Identify Controller failed\n", dev->bus, dev->dev, dev->func);
         return;
     }
-    nvme_trim_model(c->model, c->dma + 24, 40, sizeof(c->model));
-    u32 nn = *(const u32 *)(c->dma + 516);
+    nvme_trim_model(c->model, c->dma[0] + 24, 40, sizeof(c->model));
+    u8 mdts = c->dma[0][77];
+    if (mdts != 0 && mdts < 12U) {
+        u32 max_mdts_pages = 1U << mdts;
+        if (max_mdts_pages < c->dma_pages) c->dma_pages = max_mdts_pages;
+    }
+    u32 nn = *(const u32 *)(c->dma[0] + 516);
     if (nn > 4U) nn = 4U;
 
     /* Create I/O CQ (QID=1) and I/O SQ (QID=1) */
@@ -372,14 +418,14 @@ static void nvme_init_one(const PciDevice *dev) {
         memset(&idns, 0, sizeof(idns));
         idns.cdw0 = 0x06U;
         idns.nsid = nsid;
-        idns.prp1 = c->dma_phys;
+        idns.prp1 = c->dma_phys[0];
         idns.cdw10 = 0U;
         if (!nvme_admin_cmd(c, &idns, 1500U)) continue;
 
-        u64 nsze = *(const u64 *)(c->dma + 0);
+        u64 nsze = *(const u64 *)(c->dma[0] + 0);
         if (nsze == 0) continue;
-        u8 flbas = c->dma[26] & 0x0FU;
-        u32 lbaf = *(const u32 *)(c->dma + 128 + (usize)flbas * 4U);
+        u8 flbas = c->dma[0][26] & 0x0FU;
+        u32 lbaf = *(const u32 *)(c->dma[0] + 128 + (usize)flbas * 4U);
         u8 lbads = (u8)((lbaf >> 16) & 0xFFU);
         if (lbads < 9 || lbads > 12) continue;
         u32 sec_sz = 1U << lbads;

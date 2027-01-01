@@ -123,6 +123,7 @@ i64  rpc_stor_part_delete(u32 dev_id, u32 part_idx);
 i64  rpc_stor_part_format(const OlivePartFormatReq *req);
 i64  rpc_stor_init_gpt(const OliveInitGptReq *req);
 i64  rpc_stor_rescan(u32 dev_id);
+i64  rpc_stor_install_mod_ex(u32 vol_id, u32 mod_idx, const char *dst_path, u32 *out_bytes, bool *out_unchanged, char *err, usize err_cap);
 i64  rpc_stor_install_mod(u32 vol_id, u32 mod_idx, const char *dst_path, u32 *out_bytes, char *err, usize err_cap);
 i64  rpc_time_set_tz(const char *tz_spec);
 i64  rpc_time_set_wall(u64 unix_sec);

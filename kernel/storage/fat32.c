@@ -58,12 +58,12 @@ static bool fat32_fat_flush(Fat32Vol *vol) {
     if (!vol || !vol->fat_cache_valid || !vol->fat_cache_dirty) return true;
     if (vol->read_only) { vol->fat_cache_dirty = false; return false; }
     u32 fat_stride = vol->fat_sz_sectors * vol->bytes_per_sector;
-    u32 sec_off = vol->fat_cache_sec * 512U;
-    if (sec_off >= fat_stride) { vol->fat_cache_dirty = false; return false; }
-    u32 chunk = fat_stride - sec_off;
-    if (chunk > sizeof(vol->fat_cache)) chunk = sizeof(vol->fat_cache);
+    u32 blk_off = vol->fat_cache_sec * FAT32_CACHE_BYTES;
+    if (blk_off >= fat_stride) { vol->fat_cache_dirty = false; return false; }
+    u32 chunk = fat_stride - blk_off;
+    if (chunk > FAT32_CACHE_BYTES) chunk = FAT32_CACHE_BYTES;
     for (u32 f = 0; f < vol->num_fats; f++) {
-        u64 off = vol->fat_byte_off + (u64)f * (u64)fat_stride + (u64)sec_off;
+        u64 off = vol->fat_byte_off + (u64)f * (u64)fat_stride + (u64)blk_off;
         if (!blk_write_bytes(vol->dev, off, vol->fat_cache, chunk)) return false;
     }
     vol->fat_cache_dirty = false;
@@ -74,13 +74,13 @@ static bool fat32_fat_load(Fat32Vol *vol, u32 sec_idx) {
     if (!vol) return false;
     if (vol->fat_cache_valid && vol->fat_cache_sec == sec_idx) return true;
     u32 fat_stride = vol->fat_sz_sectors * vol->bytes_per_sector;
-    u32 sec_off = sec_idx * 512U;
-    if (sec_off >= fat_stride) return false;
+    u32 blk_off = sec_idx * FAT32_CACHE_BYTES;
+    if (blk_off >= fat_stride) return false;
     if (!fat32_fat_flush(vol)) return false;
-    u32 chunk = fat_stride - sec_off;
-    if (chunk > sizeof(vol->fat_cache)) chunk = sizeof(vol->fat_cache);
-    if (chunk < sizeof(vol->fat_cache)) memset(vol->fat_cache + chunk, 0, sizeof(vol->fat_cache) - chunk);
-    if (!blk_read_bytes(vol->dev, vol->fat_byte_off + (u64)sec_off, vol->fat_cache, chunk)) {
+    u32 chunk = fat_stride - blk_off;
+    if (chunk > FAT32_CACHE_BYTES) chunk = FAT32_CACHE_BYTES;
+    if (chunk < FAT32_CACHE_BYTES) memset(vol->fat_cache + chunk, 0, FAT32_CACHE_BYTES - chunk);
+    if (!blk_read_bytes(vol->dev, vol->fat_byte_off + (u64)blk_off, vol->fat_cache, chunk)) {
         vol->fat_cache_valid = false;
         return false;
     }
@@ -95,14 +95,17 @@ static void fat32_wr_cursor_reset(Fat32Vol *vol) {
     vol->last_wr_ent_off = 0;
     vol->last_wr_cidx = 0;
     vol->last_wr_clus = 0;
+    vol->last_rd_first_clus = 0;
+    vol->last_rd_cidx = 0;
+    vol->last_rd_clus = 0;
 }
 
 static u32 fat32_next_cluster(const Fat32Vol *vol, u32 cluster) {
     if (cluster < 2U || cluster >= vol->total_clusters + 2U) return 0x0FFFFFFFU;
     u32 byte_in_fat = cluster * 4U;
-    u32 sec_idx = byte_in_fat / 512U;
+    u32 sec_idx = byte_in_fat / FAT32_CACHE_BYTES;
     if (vol->fat_cache_valid && vol->fat_cache_sec == sec_idx) {
-        return le32(vol->fat_cache + (byte_in_fat % 512U)) & 0x0FFFFFFFU;
+        return le32(vol->fat_cache + (byte_in_fat % FAT32_CACHE_BYTES)) & 0x0FFFFFFFU;
     }
     u8 raw[4];
     u64 foff = vol->fat_byte_off + (u64)byte_in_fat;
@@ -113,16 +116,16 @@ static u32 fat32_next_cluster(const Fat32Vol *vol, u32 cluster) {
 static u32 fat32_next_cluster_cached(Fat32Vol *vol, u32 cluster) {
     if (cluster < 2U || cluster >= vol->total_clusters + 2U) return 0x0FFFFFFFU;
     u32 byte_in_fat = cluster * 4U;
-    u32 sec_idx = byte_in_fat / 512U;
+    u32 sec_idx = byte_in_fat / FAT32_CACHE_BYTES;
     if (!fat32_fat_load(vol, sec_idx)) return 0x0FFFFFFFU;
-    return le32(vol->fat_cache + (byte_in_fat % 512U)) & 0x0FFFFFFFU;
+    return le32(vol->fat_cache + (byte_in_fat % FAT32_CACHE_BYTES)) & 0x0FFFFFFFU;
 }
 
 static bool fat32_set_entry(Fat32Vol *vol, u32 cluster, u32 value) {
     if (!vol || vol->read_only || cluster < 2U || cluster >= vol->total_clusters + 2U) return false;
     u32 byte_in_fat = cluster * 4U;
-    u32 sec_idx = byte_in_fat / 512U;
-    u32 in_sec = byte_in_fat % 512U;
+    u32 sec_idx = byte_in_fat / FAT32_CACHE_BYTES;
+    u32 in_sec = byte_in_fat % FAT32_CACHE_BYTES;
     if (!fat32_fat_load(vol, sec_idx)) return false;
     u32 old = le32(vol->fat_cache + in_sec);
     u32 next = (old & 0xF0000000U) | (value & 0x0FFFFFFFU);
@@ -133,9 +136,15 @@ static bool fat32_set_entry(Fat32Vol *vol, u32 cluster, u32 value) {
 }
 
 static bool zero_cluster_data(Fat32Vol *vol, u32 cluster) {
+    u64 base = cluster_byte_off(vol, cluster);
+    u8 *zbig = (u8 *)kzalloc(vol->cluster_bytes);
+    if (zbig) {
+        bool ok = blk_write_bytes(vol->dev, base, zbig, vol->cluster_bytes);
+        kfree(zbig);
+        return ok;
+    }
     u8 zbuf[512];
     memset(zbuf, 0, sizeof(zbuf));
-    u64 base = cluster_byte_off(vol, cluster);
     for (u32 off = 0; off < vol->cluster_bytes; off += sizeof(zbuf)) {
         u32 chunk = vol->cluster_bytes - off;
         if (chunk > sizeof(zbuf)) chunk = sizeof(zbuf);
@@ -149,16 +158,17 @@ static u32 fat32_alloc_cluster(Fat32Vol *vol, bool zero_it) {
     u32 start = vol->next_free_cluster;
     u32 max_c = vol->total_clusters + 2U;
     if (start < 2U || start >= max_c) start = 2U;
+    const u32 ents_per_blk = FAT32_CACHE_BYTES / 4U;
 
     for (int pass = 0; pass < 2; pass++) {
         u32 from = (pass == 0) ? start : 2U;
         u32 to   = (pass == 0) ? max_c : start;
         u32 c = from;
         while (c < to) {
-            u32 sec_idx = (c * 4U) / 512U;
+            u32 sec_idx = (c * 4U) / FAT32_CACHE_BYTES;
             if (!fat32_fat_load(vol, sec_idx)) return 0;
-            u32 base_c = sec_idx * 128U;
-            u32 end_c = base_c + 128U;
+            u32 base_c = sec_idx * ents_per_blk;
+            u32 end_c = base_c + ents_per_blk;
             if (end_c > to) end_c = to;
             for (u32 cur = c; cur < end_c; cur++) {
                 u32 in_sec = (cur - base_c) * 4U;
@@ -1091,7 +1101,7 @@ static bool buf_contains_ascii_or_utf16le(const u8 *hay, usize hlen, const char 
     return false;
 }
 
-static i64 fat32_read_file_locked(const Fat32Vol *vol, const char *path, u32 offset, u8 *out, u32 max_len) {
+static i64 fat32_read_file_locked(Fat32Vol *vol, const char *path, u32 offset, u8 *out, u32 max_len) {
     bool is_dir = false;
     u32 cluster = 0, file_sz = 0;
     if (!fat32_resolve(vol, path, &is_dir, &cluster, &file_sz)) return OLIVE_ERR_NOTFOUND;
@@ -1101,28 +1111,71 @@ static i64 fat32_read_file_locked(const Fat32Vol *vol, const char *path, u32 off
     u32 to_read = file_sz - offset;
     if (to_read > max_len) to_read = max_len;
 
-    u32 cur = cluster & 0x0FFFFFFFU;
-    u32 skip = offset;
+    u32 first_c = cluster & 0x0FFFFFFFU;
     u32 max_clus = vol->total_clusters + 2U;
+    u32 start_cidx = offset / vol->cluster_bytes;
+    u32 skip = offset % vol->cluster_bytes;
+    u32 cur = first_c;
+    u32 cidx = 0;
+
+    /* Resume from sequential read cursor when valid (O(1) multi-chunk verify/reads) */
+    if (first_c >= 2U &&
+        vol->last_rd_first_clus == first_c &&
+        vol->last_rd_clus >= 2U && vol->last_rd_clus < max_clus &&
+        vol->last_rd_cidx <= start_cidx) {
+        cidx = vol->last_rd_cidx;
+        cur = vol->last_rd_clus;
+    }
+
     u32 seek_hops = 0;
-    while (skip >= vol->cluster_bytes && cur >= 2U && cur < max_clus && seek_hops < vol->total_clusters) {
-        skip -= vol->cluster_bytes;
-        cur = fat32_next_cluster(vol, cur);
+    while (cidx < start_cidx && cur >= 2U && cur < max_clus && seek_hops < vol->total_clusters) {
+        cur = fat32_next_cluster_cached(vol, cur);
+        cidx++;
         seek_hops++;
     }
 
     u32 done = 0;
+    u32 cur_cidx = cidx;
     u32 read_hops = 0;
     while (done < to_read && cur >= 2U && cur < max_clus && read_hops < vol->total_clusters) {
+        u32 run_start = cur;
         u32 chunk = vol->cluster_bytes - skip;
+        u32 last_in_run = cur;
+        u32 adv_cidx = cur_cidx;
+        /* Coalesce consecutive contiguous clusters up to 64 KiB per blk_read_bytes call */
+        if (skip == 0) {
+            while (done + chunk < to_read && chunk + vol->cluster_bytes <= 65536U) {
+                u32 nxt = fat32_next_cluster_cached(vol, last_in_run);
+                if (nxt == last_in_run + 1U && nxt < max_clus) {
+                    last_in_run = nxt;
+                    chunk += vol->cluster_bytes;
+                    adv_cidx++;
+                    read_hops++;
+                } else {
+                    break;
+                }
+            }
+        }
         if (chunk > to_read - done) chunk = to_read - done;
-        if (!blk_read_bytes(vol->dev, cluster_byte_off(vol, cur) + skip, out + done, chunk)) {
+        if (!blk_read_bytes(vol->dev, cluster_byte_off(vol, run_start) + skip, out + done, chunk)) {
             return done > 0 ? (i64)done : OLIVE_ERR_FAULT;
         }
         done += chunk;
         skip = 0;
-        cur = fat32_next_cluster(vol, cur);
-        read_hops++;
+        if (done < to_read) {
+            cur = fat32_next_cluster_cached(vol, last_in_run);
+            cur_cidx = adv_cidx + 1U;
+            read_hops++;
+        } else {
+            cur_cidx = adv_cidx;
+            cur = last_in_run;
+        }
+    }
+
+    if (first_c >= 2U && cur >= 2U && cur < max_clus) {
+        vol->last_rd_first_clus = first_c;
+        vol->last_rd_cidx = cur_cidx;
+        vol->last_rd_clus = cur;
     }
     return (i64)done;
 }
@@ -1296,9 +1349,9 @@ static i64 fat32_write_file_locked(Fat32Vol *vol, const char *path, u32 offset, 
         u32 chunk = vol->cluster_bytes - in_off;
         u32 last_in_run = cur;
         u32 adv_cidx = cur_cidx;
-        /* Coalesce consecutive contiguous clusters up to 4096 bytes per blk_write_bytes call */
+        /* Coalesce consecutive contiguous clusters up to 64 KiB per blk_write_bytes call */
         if (in_off == 0) {
-            while (done + chunk < len && chunk + vol->cluster_bytes <= 4096U) {
+            while (done + chunk < len && chunk + vol->cluster_bytes <= 65536U) {
                 u32 nxt = fat32_next_cluster_cached(vol, last_in_run);
                 if (nxt == last_in_run + 1U && nxt < max_c) {
                     last_in_run = nxt;
@@ -1766,12 +1819,15 @@ i64 fat32_format_range(BlkDevice *dev, u64 part_byte_off, u64 part_size_bytes,
     if (!blk_write_bytes(dev, data_base, lbl_ent, 32)) return OLIVE_ERR_FAULT;
 
     if (write_olive_tag) {
-        Fat32Vol tmp;
-        if (fat32_mount_ctx(dev, part_byte_off, part_size_bytes, &tmp)) {
-            const char *tag = "OLIVE-OS-DATA\n";
-            (void)fat32_write_file(&tmp, "/OLIVEOS.TAG", 0, (const u8 *)tag,
-                                   (u32)strlen(tag), OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC);
-            (void)fat32_sync(&tmp);
+        Fat32Vol *tmp = (Fat32Vol *)kzalloc(sizeof(Fat32Vol));
+        if (tmp) {
+            if (fat32_mount_ctx(dev, part_byte_off, part_size_bytes, tmp)) {
+                const char *tag = "OLIVE-OS-DATA\n";
+                (void)fat32_write_file(tmp, "/OLIVEOS.TAG", 0, (const u8 *)tag,
+                                       (u32)strlen(tag), OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC);
+                (void)fat32_sync(tmp);
+            }
+            kfree(tmp);
         }
     }
     return blk_flush(dev) ? OLIVE_OK : OLIVE_ERR_FAULT;
@@ -1867,48 +1923,59 @@ bool fat32_selftest(void) {
     dev.write_fn = test_img_write;
     dev.flush_fn = test_img_flush;
 
-    Fat32Vol vol;
+    Fat32Vol *vol_p = (Fat32Vol *)kzalloc(sizeof(Fat32Vol));
+    if (!vol_p) { kfree(img); return false; }
     OliveDirEntry ents[8];
     u8 rbuf[32];
     bool ok = false;
-    if (!fat32_mount_ctx(&dev, 0, img_sz, &vol)) goto out;
-    if (strcmp(vol.label, "OLIVETEST") != 0) goto out;
-    i64 lc = fat32_list_dir(&vol, "/", ents, 8);
+    if (!fat32_mount_ctx(&dev, 0, img_sz, vol_p)) goto out;
+    if (strcmp(vol_p->label, "OLIVETEST") != 0) goto out;
+    i64 lc = fat32_list_dir(vol_p, "/", ents, 8);
     if (lc != 2 || ents[0].is_dir != 1 || strcmp(ents[0].name, "DOCS") != 0 ||
         strcmp(ents[1].name, "HelloLong.txt") != 0) goto out;
-    if (fat32_read_file(&vol, "/HelloLong.txt", 0, rbuf, sizeof(rbuf)) != 12 ||
+    if (fat32_read_file(vol_p, "/HelloLong.txt", 0, rbuf, sizeof(rbuf)) != 12 ||
         memcmp(rbuf, "Olive FAT32!", 12) != 0) goto out;
-    if (fat32_read_file(&vol, "/docs/info.txt", 0, rbuf, sizeof(rbuf)) != 6 ||
+    if (fat32_read_file(vol_p, "/docs/info.txt", 0, rbuf, sizeof(rbuf)) != 6 ||
         memcmp(rbuf, "nested", 6) != 0) goto out;
 
     /* Test RW mutators: mkdir, multi-cluster LFN write, offset write, rename, unlink, free count */
-    u32 free_before = vol.free_clusters;
-    if (fat32_mkdir(&vol, "/PersistentDir") != OLIVE_OK) goto out;
+    u32 free_before = vol_p->free_clusters;
+    if (fat32_mkdir(vol_p, "/PersistentDir") != OLIVE_OK) goto out;
 
     u8 big[1100];
     for (u32 i = 0; i < sizeof(big); i++) big[i] = (u8)('A' + (i % 26));
-    if (fat32_write_file(&vol, "/PersistentDir/LongSavedFile.txt", 0, big, 600,
+    if (fat32_write_file(vol_p, "/PersistentDir/LongSavedFile.txt", 0, big, 600,
                          OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != 600) goto out;
-    if (fat32_write_file(&vol, "/PersistentDir/LongSavedFile.txt", 600, big + 600, 500, 0) != 500) goto out;
+    if (fat32_write_file(vol_p, "/PersistentDir/LongSavedFile.txt", 600, big + 600, 500, 0) != 500) goto out;
 
     u8 rbig[1100];
     memset(rbig, 0, sizeof(rbig));
-    if (fat32_read_file(&vol, "/PersistentDir/LongSavedFile.txt", 0, rbig, sizeof(rbig)) != 1100) goto out;
+    if (fat32_read_file(vol_p, "/PersistentDir/LongSavedFile.txt", 0, rbig, sizeof(rbig)) != 1100) goto out;
     if (memcmp(big, rbig, 1100) != 0) goto out;
 
-    if (fat32_rename(&vol, "/PersistentDir/LongSavedFile.txt", "/PersistentDir/RENAMED.TXT") != OLIVE_OK) goto out;
-    if (fat32_read_file(&vol, "/PersistentDir/RENAMED.TXT", 500, rbuf, 16) != 16 ||
+    /* Multi-chunk sequential read exercises read cursor & 4 KiB FAT cache */
+    memset(rbig, 0, sizeof(rbig));
+    for (u32 ro = 0; ro < 1100; ) {
+        u32 chunk = (1100 - ro > 256) ? 256 : (1100 - ro);
+        if (fat32_read_file(vol_p, "/PersistentDir/LongSavedFile.txt", ro, rbig + ro, chunk) != (i64)chunk) goto out;
+        ro += chunk;
+    }
+    if (memcmp(big, rbig, 1100) != 0) goto out;
+
+    if (fat32_rename(vol_p, "/PersistentDir/LongSavedFile.txt", "/PersistentDir/RENAMED.TXT") != OLIVE_OK) goto out;
+    if (fat32_read_file(vol_p, "/PersistentDir/RENAMED.TXT", 500, rbuf, 16) != 16 ||
         memcmp(rbuf, big + 500, 16) != 0) goto out;
 
     /* Non-empty dir unlink must fail with BUSY */
-    if (fat32_unlink(&vol, "/PersistentDir") != OLIVE_ERR_BUSY) goto out;
-    if (fat32_unlink(&vol, "/PersistentDir/RENAMED.TXT") != OLIVE_OK) goto out;
-    if (fat32_unlink(&vol, "/PersistentDir") != OLIVE_OK) goto out;
-    if (fat32_sync(&vol) != OLIVE_OK) goto out;
-    if (vol.free_clusters != free_before) goto out;
+    if (fat32_unlink(vol_p, "/PersistentDir") != OLIVE_ERR_BUSY) goto out;
+    if (fat32_unlink(vol_p, "/PersistentDir/RENAMED.TXT") != OLIVE_OK) goto out;
+    if (fat32_unlink(vol_p, "/PersistentDir") != OLIVE_OK) goto out;
+    if (fat32_sync(vol_p) != OLIVE_OK) goto out;
+    if (vol_p->free_clusters != free_before) goto out;
     ok = true;
 
 out:
+    kfree(vol_p);
     kfree(img);
     return ok;
 }

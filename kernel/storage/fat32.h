@@ -3,6 +3,8 @@
 #include "blk.h"
 #include "sync/mutex.h"
 
+#define FAT32_CACHE_BYTES 4096U
+
 typedef struct {
     BlkDevice *dev;
     KernelMutex lock;
@@ -27,11 +29,14 @@ typedef struct {
     bool fat_cache_valid;
     bool fat_cache_dirty;
     u32  fat_cache_sec;
-    u8   fat_cache[512];
+    u8   fat_cache[FAT32_CACHE_BYTES];
     u32  last_wr_ent_clus;
     u32  last_wr_ent_off;
     u32  last_wr_cidx;
     u32  last_wr_clus;
+    u32  last_rd_first_clus;
+    u32  last_rd_cidx;
+    u32  last_rd_clus;
     char label[16];
 } Fat32Vol;
 

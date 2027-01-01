@@ -123,7 +123,7 @@ bool blk_read_bytes(BlkDevice *dev, u64 byte_off, void *buf, usize len) {
         usize off_in_sec = (usize)(cur % sec_sz);
         if (off_in_sec == 0 && (len - done) >= (usize)sec_sz) {
             u32 secs = (u32)((len - done) / sec_sz);
-            u32 max_secs = 4096U / (u32)sec_sz;
+            u32 max_secs = 65536U / (u32)sec_sz;
             if (secs > max_secs) secs = max_secs;
             if (!blk_read_sectors(dev, lba, secs, dst + done)) {
                 if (scratch) kfree(scratch);
@@ -177,7 +177,7 @@ bool blk_write_bytes(BlkDevice *dev, u64 byte_off, const void *buf, usize len) {
         usize off_in_sec = (usize)(cur % sec_sz);
         if (off_in_sec == 0 && (len - done) >= (usize)sec_sz) {
             u32 secs = (u32)((len - done) / sec_sz);
-            u32 max_secs = 4096U / (u32)sec_sz;
+            u32 max_secs = 65536U / (u32)sec_sz;
             if (secs > max_secs) secs = max_secs;
             if (!blk_write_sectors(dev, lba, secs, src + done)) {
                 if (scratch) kfree(scratch);
@@ -1036,9 +1036,9 @@ static bool blk_shutdown_flush_selftest(void) {
     dev.write_fn = mem_blk_write;
     dev.flush_fn = mem_blk_flush;
 
-    Fat32Vol vol;
+    Fat32Vol *vol = (Fat32Vol *)kzalloc(sizeof(Fat32Vol));
     bool ok = false;
-    if (!fat32_mount_ctx(&dev, 0, img_sz, &vol)) goto out;
+    if (!vol || !fat32_mount_ctx(&dev, 0, img_sz, vol)) goto out;
 
     MountedVol mvol;
     memset(&mvol, 0, sizeof(mvol));
@@ -1048,33 +1048,34 @@ static bool blk_shutdown_flush_selftest(void) {
     mvol.fs_type = OLIVE_FS_FAT32;
     mvol.read_only = false;
     s_copy(mvol.label, "SYNCTEST", sizeof(mvol.label));
-    mvol.fs_ctx = &vol;
+    mvol.fs_ctx = vol;
 
     static const u8 payload[] = "FLUSH_TEST";
     u32 payload_len = (u32)(sizeof(payload) - 1U);
-    if (fat32_write_file(&vol, "/TEST.TXT", 0, payload, payload_len,
+    if (fat32_write_file(vol, "/TEST.TXT", 0, payload, payload_len,
                          OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != (i64)payload_len) goto out;
-    if (!vol.vol_dirty) goto out;
+    if (!vol->vol_dirty) goto out;
 
     /* 1. Drive flush failure -> blk_sync_arrays returns false, vol stays dirty */
     mc.fail_flush = true;
     if (blk_sync_arrays(&mvol, 1, &dev, 1, "selftest", false)) goto out;
-    if (!vol.vol_dirty) goto out;
+    if (!vol->vol_dirty) goto out;
 
     /* 2. FSInfo write failure -> fat32_sync returns FAULT, vol stays dirty */
     mc.fail_flush = false;
     mc.fail_write = true;
-    if (fat32_sync(&vol) != OLIVE_ERR_FAULT) goto out;
-    if (!vol.vol_dirty) goto out;
+    if (fat32_sync(vol) != OLIVE_ERR_FAULT) goto out;
+    if (!vol->vol_dirty) goto out;
 
     /* 3. Healthy flush -> blk_sync_arrays returns true, clears dirty, flushes device */
     mc.fail_write = false;
     mc.flush_calls = 0;
     if (!blk_sync_arrays(&mvol, 1, &dev, 1, "selftest", false)) goto out;
-    if (vol.vol_dirty || mc.flush_calls == 0) goto out;
+    if (vol->vol_dirty || mc.flush_calls == 0) goto out;
 
     ok = true;
 out:
+    if (vol) kfree(vol);
     kfree(img);
     return ok;
 }

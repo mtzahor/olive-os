@@ -851,10 +851,7 @@ static void inst_step_tick(u64 now_ns) {
         (void)rpc_stor_mkdir(g_target_esp_vol, "/EFI");
         (void)rpc_stor_mkdir(g_target_esp_vol, "/EFI/OLIVE");
         if (g_action == OLIVE_ACT_REPAIR || g_probe.state == OLIVE_INST_CORRUPT) {
-            log_push("[INFO] Repair mode: removing stale/corrupt /EFI/OLIVE/ files...", 0);
-            for (u32 i = 0; i < INSTALL_MOD_CNT; i++) {
-                (void)rpc_stor_unlink(g_target_esp_vol, k_install_mods[i].dst_path);
-            }
+            log_push("[INFO] Repair mode: checking & repairing /EFI/OLIVE/ files...", 0);
             (void)rpc_stor_unlink(g_target_esp_vol, "/EFI/OLIVE/GRUB_40.TXT");
             if (g_opt_systemd || g_probe.systemd_corrupt) {
                 (void)rpc_stor_unlink(g_target_esp_vol, "/loader/entries/olive-os.conf");
@@ -862,7 +859,7 @@ static void inst_step_tick(u64 now_ns) {
             if (g_opt_fallback && !g_lay.esp_bootx64_is_non_olive) {
                 (void)rpc_stor_unlink(g_target_esp_vol, "/EFI/BOOT/BOOTX64.EFI");
             }
-            log_push("[OK]   Cleaned stale Olive boot files for repair", 1);
+            log_push("[OK]   Cleaned stale Olive boot configs for repair", 1);
         } else if (g_action == OLIVE_ACT_UPGRADE) {
             char uline[80]; usize up = 0;
             a_append(uline, &up, sizeof(uline), "[INFO] Upgrading Olive OS (");
@@ -878,8 +875,9 @@ static void inst_step_tick(u64 now_ns) {
         app_flush_frame();
         const InstallModEntry *me = &k_install_mods[ph - 1];
         u32 bytes = 0;
+        bool unchanged = false;
         char err[40]; err[0] = 0;
-        i64 rc = rpc_stor_install_mod(g_target_esp_vol, me->mod_idx, me->dst_path, &bytes, err, sizeof(err));
+        i64 rc = rpc_stor_install_mod_ex(g_target_esp_vol, me->mod_idx, me->dst_path, &bytes, &unchanged, err, sizeof(err));
         char line[80]; usize lp = 0;
         if (rc == OLIVE_OK) {
             a_append(line, &lp, sizeof(line), "[OK]   ");
@@ -887,10 +885,10 @@ static void inst_step_tick(u64 now_ns) {
             a_append(line, &lp, sizeof(line), " (");
             if (bytes < 1024U) {
                 lp += a_fmt_u64(line + lp, sizeof(line) - lp, bytes);
-                a_append(line, &lp, sizeof(line), " B verified)");
+                a_append(line, &lp, sizeof(line), unchanged ? " B unchanged)" : " B verified)");
             } else {
                 lp += a_fmt_u64(line + lp, sizeof(line) - lp, bytes / 1024U);
-                a_append(line, &lp, sizeof(line), " KiB verified)");
+                a_append(line, &lp, sizeof(line), unchanged ? " KiB unchanged)" : " KiB verified)");
             }
             log_push(line, 1);
         } else if (rc == OLIVE_ERR_NOTFOUND &&
@@ -1016,7 +1014,7 @@ static void start_install_now(void) {
     g_install_ok = false;
     g_install_phase = 0;
     g_log_cnt = 0;
-    app_set_tick(60);
+    app_set_tick(16);
 }
 
 static void inst_key(u32 key, u32 mods) {

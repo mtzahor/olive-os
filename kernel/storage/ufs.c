@@ -51,6 +51,8 @@
 #define UFS_UCD_RESP_OFF    512U
 #define UFS_UCD_RESP_LEN    512U
 #define UFS_UCD_PRDT_OFF    1024U
+#define UFS_DMA_PAGES       16U
+#define UFS_DMA_MAX_BYTES   (UFS_DMA_PAGES * PAGE_SIZE)
 
 #define UFS_CT_STORAGE      (1U << 28)
 #define UFS_DD_NONE         (0U << 25)
@@ -96,8 +98,9 @@ typedef struct {
     u64 utmrl_phys;
     u64 ucd_phys;
     u8 *ucd;
-    u64 dma_phys;
-    u8 *dma;
+    u64 dma_phys[UFS_DMA_PAGES];
+    u8 *dma[UFS_DMA_PAGES];
+    u32 dma_pages;
     u8  tag;
 } UfsCtrl;
 
@@ -238,11 +241,43 @@ static bool ufs_nop_out(UfsCtrl *c, u32 timeout_ms) {
     return ok && rtxn == UFS_TXN_NOP_IN;
 }
 
+static void ufs_dma_copy_in(UfsCtrl *c, const u8 *src, u32 bytes) {
+    u32 off = 0, p = 0;
+    while (off < bytes && p < c->dma_pages) {
+        u32 chunk = bytes - off;
+        if (chunk > PAGE_SIZE) chunk = PAGE_SIZE;
+        memcpy(c->dma[p], src + off, chunk);
+        off += chunk;
+        p++;
+    }
+}
+
+static void ufs_dma_copy_out(const UfsCtrl *c, u8 *dst, u32 bytes) {
+    u32 off = 0, p = 0;
+    while (off < bytes && p < c->dma_pages) {
+        u32 chunk = bytes - off;
+        if (chunk > PAGE_SIZE) chunk = PAGE_SIZE;
+        memcpy(dst + off, c->dma[p], chunk);
+        off += chunk;
+        p++;
+    }
+}
+
 static bool ufs_scsi_cmd_locked(UfsCtrl *c, u8 lun, const u8 *cdb, usize cdb_len,
                                 u32 data_len, bool is_write, u8 *out_status, u32 timeout_ms) {
-    if (data_len > PAGE_SIZE) return false;
-    memset(c->ucd, 0, PAGE_SIZE);
-    if (data_len > 0 && !is_write) memset(c->dma, 0, data_len);
+    u32 max_bytes = c->dma_pages * PAGE_SIZE;
+    if (data_len > max_bytes) return false;
+    u32 prdt_cnt = (data_len > 0) ? ((data_len + PAGE_SIZE - 1U) / PAGE_SIZE) : 0U;
+    if (prdt_cnt > c->dma_pages) return false;
+    memset(c->ucd, 0, UFS_UCD_PRDT_OFF + prdt_cnt * sizeof(UfsPrd));
+    if (data_len > 0 && !is_write) {
+        u32 rem = data_len;
+        for (u32 p = 0; p < prdt_cnt; p++) {
+            u32 chunk = rem > PAGE_SIZE ? PAGE_SIZE : rem;
+            memset(c->dma[p], 0, chunk);
+            rem -= chunk;
+        }
+    }
 
     u8 *req = c->ucd;
     req[0] = UFS_TXN_COMMAND;
@@ -263,17 +298,22 @@ static bool ufs_scsi_cmd_locked(UfsCtrl *c, u8 lun, const u8 *cdb, usize cdb_len
     d->resp_off = (u16)(UFS_UCD_RESP_OFF >> 2);
     d->resp_len = (u16)(UFS_UCD_RESP_LEN >> 2);
     d->prdt_off = (u16)(UFS_UCD_PRDT_OFF >> 2);
-    d->prdt_len = data_len > 0 ? 1U : 0U;
+    d->prdt_len = (u16)prdt_cnt;
 
     if (data_len > 0) {
-        u32 prdt_bytes = ALIGN_UP(data_len, 4U);
-        if (prdt_bytes > PAGE_SIZE) return false;
-        if (prdt_bytes > data_len) memset(c->dma + data_len, 0, prdt_bytes - data_len);
         UfsPrd *prd = (UfsPrd *)(c->ucd + UFS_UCD_PRDT_OFF);
-        prd->base_lo = (u32)(c->dma_phys & 0xFFFFFFFFULL);
-        prd->base_hi = (u32)(c->dma_phys >> 32);
-        prd->reserved = 0;
-        prd->size_m1 = prdt_bytes - 1U;
+        u32 rem = data_len;
+        for (u32 p = 0; p < prdt_cnt; p++) {
+            u32 pbytes = rem > PAGE_SIZE ? PAGE_SIZE : rem;
+            u32 prdt_bytes = ALIGN_UP(pbytes, 4U);
+            if (prdt_bytes > PAGE_SIZE) return false;
+            if (prdt_bytes > pbytes) memset(c->dma[p] + pbytes, 0, prdt_bytes - pbytes);
+            prd[p].base_lo = (u32)(c->dma_phys[p] & 0xFFFFFFFFULL);
+            prd[p].base_hi = (u32)(c->dma_phys[p] >> 32);
+            prd[p].reserved = 0;
+            prd[p].size_m1 = prdt_bytes - 1U;
+            rem -= pbytes;
+        }
     }
 
     u8 ocs = 0xFF;
@@ -291,7 +331,7 @@ static bool ufs_scsi_cmd_locked(UfsCtrl *c, u8 lun, const u8 *cdb, usize cdb_len
 static bool ufs_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
     UfsLunCtx *lc = (UfsLunCtx *)ctx;
     UfsCtrl *c = lc->ctrl;
-    u32 max_per_cmd = PAGE_SIZE / lc->sector_size;
+    u32 max_per_cmd = (c->dma_pages * PAGE_SIZE) / lc->sector_size;
     if (max_per_cmd == 0) return false;
 
     u8 *dst = (u8 *)buf;
@@ -314,7 +354,7 @@ static bool ufs_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
             kmutex_lock(&c->lock);
             u8 st = 0xFF;
             bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb, 10, bytes, false, &st, 2000);
-            if (ok) memcpy(dst + (usize)done * lc->sector_size, c->dma, bytes);
+            if (ok) ufs_dma_copy_out(c, dst + (usize)done * lc->sector_size, bytes);
             kmutex_unlock(&c->lock);
             if (!ok) return false;
         } else {
@@ -329,7 +369,7 @@ static bool ufs_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
             kmutex_lock(&c->lock);
             u8 st = 0xFF;
             bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb16, 16, bytes, false, &st, 2000);
-            if (ok) memcpy(dst + (usize)done * lc->sector_size, c->dma, bytes);
+            if (ok) ufs_dma_copy_out(c, dst + (usize)done * lc->sector_size, bytes);
             kmutex_unlock(&c->lock);
             if (!ok) return false;
         }
@@ -341,7 +381,7 @@ static bool ufs_blk_read(void *ctx, u64 lba, u32 count, void *buf) {
 static bool ufs_blk_write(void *ctx, u64 lba, u32 count, const void *buf) {
     UfsLunCtx *lc = (UfsLunCtx *)ctx;
     UfsCtrl *c = lc->ctrl;
-    u32 max_per_cmd = PAGE_SIZE / lc->sector_size;
+    u32 max_per_cmd = (c->dma_pages * PAGE_SIZE) / lc->sector_size;
     if (max_per_cmd == 0) return false;
 
     const u8 *src = (const u8 *)buf;
@@ -362,7 +402,7 @@ static bool ufs_blk_write(void *ctx, u64 lba, u32 count, const void *buf) {
             cdb[7] = (u8)(n >> 8);
             cdb[8] = (u8)n;
             kmutex_lock(&c->lock);
-            memcpy(c->dma, src + (usize)done * lc->sector_size, bytes);
+            ufs_dma_copy_in(c, src + (usize)done * lc->sector_size, bytes);
             u8 st = 0xFF;
             bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb, 10, bytes, true, &st, 4000);
             kmutex_unlock(&c->lock);
@@ -377,7 +417,7 @@ static bool ufs_blk_write(void *ctx, u64 lba, u32 count, const void *buf) {
             cdb16[12] = (u8)(n >> 8);
             cdb16[13] = (u8)n;
             kmutex_lock(&c->lock);
-            memcpy(c->dma, src + (usize)done * lc->sector_size, bytes);
+            ufs_dma_copy_in(c, src + (usize)done * lc->sector_size, bytes);
             u8 st = 0xFF;
             bool ok = ufs_scsi_cmd_locked(c, lc->lun, cdb16, 16, bytes, true, &st, 4000);
             kmutex_unlock(&c->lock);
@@ -464,7 +504,7 @@ static void ufs_probe_lun(UfsCtrl *c, u8 lun) {
     u8 inq_buf[36];
     kmutex_lock(&c->lock);
     bool ok = ufs_scsi_cmd_locked(c, lun, inq, 6, 36, false, NULL, 1000);
-    if (ok) memcpy(inq_buf, c->dma, 36);
+    if (ok) memcpy(inq_buf, c->dma[0], 36);
     kmutex_unlock(&c->lock);
     if (!ok || (inq_buf[0] & 0x1FU) != 0) return;
 
@@ -482,7 +522,7 @@ static void ufs_probe_lun(UfsCtrl *c, u8 lun) {
     u8 rc_buf[32];
     kmutex_lock(&c->lock);
     ok = ufs_scsi_cmd_locked(c, lun, rc10, 10, 8, false, NULL, 1000);
-    if (ok) memcpy(rc_buf, c->dma, 8);
+    if (ok) memcpy(rc_buf, c->dma[0], 8);
     kmutex_unlock(&c->lock);
     if (!ok) return;
 
@@ -496,7 +536,7 @@ static void ufs_probe_lun(UfsCtrl *c, u8 lun) {
         rc16[13] = 32;
         kmutex_lock(&c->lock);
         ok = ufs_scsi_cmd_locked(c, lun, rc16, 16, 32, false, NULL, 1000);
-        if (ok) memcpy(rc_buf, c->dma, 32);
+        if (ok) memcpy(rc_buf, c->dma[0], 32);
         kmutex_unlock(&c->lock);
         if (!ok) return;
         last_lba = be64(rc_buf);
@@ -510,7 +550,7 @@ static void ufs_probe_lun(UfsCtrl *c, u8 lun) {
     u8 ms_buf[12];
     kmutex_lock(&c->lock);
     bool ms_ok = ufs_scsi_cmd_locked(c, lun, ms6, 6, 12, false, NULL, 1000);
-    if (ms_ok) memcpy(ms_buf, c->dma, 12);
+    if (ms_ok) memcpy(ms_buf, c->dma[0], 12);
     kmutex_unlock(&c->lock);
     if (ms_ok && (ms_buf[2] & 0x80U)) read_only = true;
 
@@ -614,16 +654,23 @@ void ufs_init(void) {
 
     if (!ls_ok || !(hcs & UFS_HCS_DP)) return;
 
-    /* Allocate DMA rings & bounce page below 4 GiB */
+    /* Allocate DMA rings & multi-page bounce pool below 4 GiB */
     g_ufs.utrl_phys  = pmm_alloc_zero_below(0x100000000ULL);
     g_ufs.utmrl_phys = pmm_alloc_zero_below(0x100000000ULL);
     g_ufs.ucd_phys   = pmm_alloc_zero_below(0x100000000ULL);
-    g_ufs.dma_phys   = pmm_alloc_zero_below(0x100000000ULL);
-    if (!g_ufs.utrl_phys || !g_ufs.utmrl_phys || !g_ufs.ucd_phys || !g_ufs.dma_phys) return;
+    if (!g_ufs.utrl_phys || !g_ufs.utmrl_phys || !g_ufs.ucd_phys) return;
+    g_ufs.dma_pages = 0;
+    for (u32 i = 0; i < UFS_DMA_PAGES; i++) {
+        u64 pa = pmm_alloc_zero_below(0x100000000ULL);
+        if (!pa) break;
+        g_ufs.dma_phys[i] = pa;
+        g_ufs.dma[i] = (u8 *)phys_to_virt(pa);
+        g_ufs.dma_pages++;
+    }
+    if (g_ufs.dma_pages == 0) return;
 
     g_ufs.utrl = (UfsUtrd *)phys_to_virt(g_ufs.utrl_phys);
     g_ufs.ucd  = (u8 *)phys_to_virt(g_ufs.ucd_phys);
-    g_ufs.dma  = (u8 *)phys_to_virt(g_ufs.dma_phys);
 
     ufs_w32(g_ufs.mmio, UFS_REG_UTRLBA,   (u32)(g_ufs.utrl_phys & 0xFFFFFFFFULL));
     ufs_w32(g_ufs.mmio, UFS_REG_UTRLBAU,  (u32)(g_ufs.utrl_phys >> 32));
@@ -667,6 +714,7 @@ bool ufs_selftest(void) {
     if ((UFS_UCD_RESP_OFF >> 2) != 128U) return false;
     if ((UFS_UCD_RESP_LEN >> 2) != 128U) return false;
     if ((UFS_UCD_PRDT_OFF >> 2) != 256U) return false;
+    if (UFS_UCD_PRDT_OFF + UFS_DMA_PAGES * sizeof(UfsPrd) > PAGE_SIZE) return false;
     if (bswap32(4096U) != 0x00100000U) return false;
     return true;
 }

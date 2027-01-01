@@ -460,7 +460,7 @@ i64 rpc_stor_rescan(u32 dev_id) {
     return rep.status;
 }
 
-i64 rpc_stor_install_mod(u32 vol_id, u32 mod_idx, const char *dst_path, u32 *out_bytes, char *err, usize err_cap) {
+i64 rpc_stor_install_mod_ex(u32 vol_id, u32 mod_idx, const char *dst_path, u32 *out_bytes, bool *out_unchanged, char *err, usize err_cap) {
     AppStorInstallModReq req; a_memset(&req, 0, sizeof(req));
     req.vol_id = vol_id; req.mod_idx = mod_idx;
     a_strcpy(req.dst_path, dst_path, sizeof(req.dst_path));
@@ -468,8 +468,13 @@ i64 rpc_stor_install_mod(u32 vol_id, u32 mod_idx, const char *dst_path, u32 *out
     WmRpcRepPayload rep;
     if (!rpc_call(RPC_STOR_INSTALL_MOD, NULL, sizeof(req), 0, &rep)) return OLIVE_ERR_CLOSED;
     if (out_bytes) *out_bytes = rep.v0;
+    if (out_unchanged) *out_unchanged = (rep.v1 != 0U);
     if (rep.status != OLIVE_OK && err && err_cap) a_strcpy(err, rep.err[0] ? rep.err : "install failed", err_cap);
     return rep.status;
+}
+
+i64 rpc_stor_install_mod(u32 vol_id, u32 mod_idx, const char *dst_path, u32 *out_bytes, char *err, usize err_cap) {
+    return rpc_stor_install_mod_ex(vol_id, mod_idx, dst_path, out_bytes, NULL, err, err_cap);
 }
 
 static void dispatch_wm_msg(const OliveMsg *m) {

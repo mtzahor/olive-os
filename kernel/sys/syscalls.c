@@ -1319,7 +1319,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
             req.path[sizeof(req.path) - 1] = 0;
             u32 max_l = req.max_len;
             if (max_l == 0) return 0;
-            if (max_l > 65536U) max_l = 65536U;
+            if (max_l > 262144U) max_l = 262144U;
             u8 *buf = (u8 *)kzalloc(max_l);
             if (!buf) return OLIVE_ERR_NOMEM;
             i64 got = blk_read_file(req.vol_id, req.path, req.offset, buf, max_l);
@@ -1358,7 +1358,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
             OliveStorWriteReq req;
             if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
             req.path[sizeof(req.path) - 1] = 0;
-            if (req.len > 65536U) return OLIVE_ERR_INVAL;
+            if (req.len > 262144U) return OLIVE_ERR_INVAL;
             u8 *buf = NULL;
             if (req.len > 0) {
                 buf = (u8 *)kmalloc(req.len);

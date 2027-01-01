@@ -440,7 +440,23 @@ static u32 g_stor_notify = 0;
 static volatile u32 g_stor_in_flight = 0;
 static bool g_stor_worker_ok = false;
 static u8 g_stor_worker_stack[32768] __attribute__((aligned(16)));
-static u8 s_stor_vbuf[32768];
+static u8 s_stor_vbuf[262144];
+
+static bool buf_eq_fast(const u8 *a, const u8 *b, u32 len) {
+    u32 i = 0;
+    while (i + 8U <= len) {
+        u64 va = 0, vb = 0;
+        g_memcpy(&va, a + i, 8);
+        g_memcpy(&vb, b + i, 8);
+        if (va != vb) return false;
+        i += 8U;
+    }
+    while (i < len) {
+        if (a[i] != b[i]) return false;
+        i++;
+    }
+    return true;
+}
 
 static bool async_req_push(AsyncReqRing *r, const AsyncRpcReq *item) {
     u_lock(&r->lock);
@@ -751,58 +767,92 @@ static void stor_rpc_worker_entry(u64 arg) {
                     break;
                 }
 
-                const u32 chunk_max = 32768U;
-                u32 off = 0;
-                i64 err = OLIVE_OK;
-                while (off < (u32)msize) {
-                    u32 chunk = (u32)msize - off;
-                    if (chunk > chunk_max) chunk = chunk_max;
-                    OliveStorWriteReq wr;
-                    g_memset(&wr, 0, sizeof(wr));
-                    wr.vol_id = im.vol_id;
-                    wr.offset = off;
-                    wr.len = chunk;
-                    wr.flags = (off == 0) ? (OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) : 0U;
-                    wr.buf_ptr = va + off;
-                    g_strcpy_lim(wr.path, im.dst_path, sizeof(wr.path));
-                    i64 wgot = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&wr);
-                    if (wgot != (i64)chunk) {
-                        err = (wgot < 0) ? wgot : OLIVE_ERR_FAULT;
-                        g_strcpy_lim(res.rep.err, "write failed", sizeof(res.rep.err));
-                        break;
+                const u32 chunk_max = 262144U;
+                const u8 *src = (const u8 *)(usize)va;
+                bool already_ok = false;
+
+                /* Fast path: if existing file matches byte-for-byte, skip rewriting */
+                {
+                    OliveDirEntry st;
+                    g_memset(&st, 0, sizeof(st));
+                    OliveStorStatReq sr;
+                    g_memset(&sr, 0, sizeof(sr));
+                    sr.vol_id = im.vol_id;
+                    sr.entry_ptr = (u64)&st;
+                    g_strcpy_lim(sr.path, im.dst_path, sizeof(sr.path));
+                    if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_STAT, (u64)&sr) == OLIVE_OK &&
+                        !st.is_dir && st.size == (u32)msize) {
+                        u32 poff = 0;
+                        bool match = true;
+                        while (poff < (u32)msize) {
+                            u32 chunk = (u32)msize - poff;
+                            if (chunk > chunk_max) chunk = chunk_max;
+                            OliveStorReadReq rr;
+                            g_memset(&rr, 0, sizeof(rr));
+                            rr.vol_id = im.vol_id;
+                            rr.offset = poff;
+                            rr.max_len = chunk;
+                            rr.buf_ptr = (u64)s_stor_vbuf;
+                            g_strcpy_lim(rr.path, im.dst_path, sizeof(rr.path));
+                            i64 rgot = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&rr);
+                            if (rgot != (i64)chunk || !buf_eq_fast(s_stor_vbuf, src + poff, chunk)) {
+                                match = false;
+                                break;
+                            }
+                            poff += chunk;
+                        }
+                        already_ok = match;
                     }
-                    off += chunk;
                 }
 
-                if (err == OLIVE_OK) {
-                    u32 voff = 0;
-                    const u8 *src = (const u8 *)(usize)va;
-                    while (voff < (u32)msize) {
-                        u32 chunk = (u32)msize - voff;
+                i64 err = OLIVE_OK;
+                if (!already_ok) {
+                    u32 off = 0;
+                    while (off < (u32)msize) {
+                        u32 chunk = (u32)msize - off;
                         if (chunk > chunk_max) chunk = chunk_max;
-                        OliveStorReadReq rr;
-                        g_memset(&rr, 0, sizeof(rr));
-                        rr.vol_id = im.vol_id;
-                        rr.offset = voff;
-                        rr.max_len = chunk;
-                        rr.buf_ptr = (u64)s_stor_vbuf;
-                        g_strcpy_lim(rr.path, im.dst_path, sizeof(rr.path));
-                        i64 rgot = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&rr);
-                        if (rgot != (i64)chunk) {
-                            err = OLIVE_ERR_FAULT;
-                            g_strcpy_lim(res.rep.err, "verify read failed", sizeof(res.rep.err));
+                        OliveStorWriteReq wr;
+                        g_memset(&wr, 0, sizeof(wr));
+                        wr.vol_id = im.vol_id;
+                        wr.offset = off;
+                        wr.len = chunk;
+                        wr.flags = (off == 0) ? (OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) : 0U;
+                        wr.buf_ptr = va + off;
+                        g_strcpy_lim(wr.path, im.dst_path, sizeof(wr.path));
+                        i64 wgot = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)&wr);
+                        if (wgot != (i64)chunk) {
+                            err = (wgot < 0) ? wgot : OLIVE_ERR_FAULT;
+                            g_strcpy_lim(res.rep.err, "write failed", sizeof(res.rep.err));
                             break;
                         }
-                        bool match = true;
-                        for (u32 k = 0; k < chunk; k++) {
-                            if (s_stor_vbuf[k] != src[voff + k]) { match = false; break; }
+                        off += chunk;
+                    }
+
+                    if (err == OLIVE_OK) {
+                        u32 voff = 0;
+                        while (voff < (u32)msize) {
+                            u32 chunk = (u32)msize - voff;
+                            if (chunk > chunk_max) chunk = chunk_max;
+                            OliveStorReadReq rr;
+                            g_memset(&rr, 0, sizeof(rr));
+                            rr.vol_id = im.vol_id;
+                            rr.offset = voff;
+                            rr.max_len = chunk;
+                            rr.buf_ptr = (u64)s_stor_vbuf;
+                            g_strcpy_lim(rr.path, im.dst_path, sizeof(rr.path));
+                            i64 rgot = sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&rr);
+                            if (rgot != (i64)chunk) {
+                                err = OLIVE_ERR_FAULT;
+                                g_strcpy_lim(res.rep.err, "verify read failed", sizeof(res.rep.err));
+                                break;
+                            }
+                            if (!buf_eq_fast(s_stor_vbuf, src + voff, chunk)) {
+                                err = OLIVE_ERR_FAULT;
+                                g_strcpy_lim(res.rep.err, "verify mismatch", sizeof(res.rep.err));
+                                break;
+                            }
+                            voff += chunk;
                         }
-                        if (!match) {
-                            err = OLIVE_ERR_FAULT;
-                            g_strcpy_lim(res.rep.err, "verify mismatch", sizeof(res.rep.err));
-                            break;
-                        }
-                        voff += chunk;
                     }
                 }
 
@@ -810,6 +860,7 @@ static void stor_rpc_worker_entry(u64 arg) {
                 sys_cap_close((u32)vcap);
                 res.rep.status = (err == OLIVE_OK) ? OLIVE_OK : (i32)err;
                 res.rep.v0 = (u32)msize;
+                res.rep.v1 = already_ok ? 1U : 0U;
                 break;
             }
 
