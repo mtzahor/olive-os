@@ -42,7 +42,7 @@
 #define PIPE_CTRL_POST_SYNC_IMM    (1U << 14)
 #define PIPE_CTRL_RT_FLUSH         (1U << 12)
 #define PIPE_CTRL_DC_FLUSH         (1U << 5)
-#define PIPE_CTRL_GGTT_IVB         (1U << 2)
+#define PIPE_CTRL_GGTT_IVB         (1U << 24)
 #define PIPE_CTRL_CMD_INVAL        (1U << 29)
 
 #define CMD_PIPELINE_SELECT_GPGPU  (0x69040000U | (3U << 8) | 1U)
@@ -145,7 +145,7 @@ static usize xe_rcs_emit_pipe_control(u32 *cs, u32 fence_ggtt, u32 seqno) {
     cs[0] = GFX_OP_PIPE_CONTROL_6;
     cs[1] = PIPE_CTRL_CMD_INVAL | PIPE_CTRL_CS_STALL | PIPE_CTRL_POST_SYNC_IMM |
             PIPE_CTRL_RT_FLUSH | PIPE_CTRL_DC_FLUSH | PIPE_CTRL_GGTT_IVB;
-    cs[2] = fence_ggtt & ~3U;
+    cs[2] = fence_ggtt & ~7U;
     cs[3] = 0U;
     cs[4] = seqno;
     cs[5] = 0U;
@@ -321,6 +321,8 @@ bool xe_rcs_selftest(void) {
     if (cs[0] != (MI_STORE_DATA_IMM | 2U) || cs[3] != RCS_SMOKE_MAGIC) return false;
     if (xe_rcs_emit_pipe_control(cs, 0x06000120U, 99U) != 6U) return false;
     if (cs[0] != GFX_OP_PIPE_CONTROL_6 || cs[4] != 99U) return false;
+    if ((cs[1] & (1U << 24)) == 0U || (cs[1] & (1U << 2)) != 0U) return false;
+    if ((cs[2] & 7U) != 0U) return false;
     if (xe_rcs_emit_pipeline_select_gpgpu(cs) != 1U || cs[0] != CMD_PIPELINE_SELECT_GPGPU) return false;
 
     /* 4. STATE_BASE_ADDRESS, MEDIA_VFE_STATE, MEDIA_INTERFACE_DESCRIPTOR_LOAD, GPGPU_WALKER */
@@ -405,6 +407,7 @@ void xe_rcs_init(void) {
     const u32 *sc = (const u32 *)phys_to_virt(g_rcs.scratch_phys);
     if (sc[0] != RCS_SMOKE_MAGIC) {
         g_rcs.diag_state = "vrfy";
+        g_rcs.diag_acthd = sc[0];
         kprintf("[GPU]  RCS0 scratch verify mismatch (got=0x%x want=0x%x)\n", sc[0], RCS_SMOKE_MAGIC);
         return;
     }
@@ -501,13 +504,20 @@ void xe_rcs_diag_text(char *buf, usize *pos, usize cap) {
     rcs_append(buf, pos, cap, "  RCS0:     ");
     rcs_append(buf, pos, cap, g_rcs.diag_state ? g_rcs.diag_state : "off");
     if (!g_rcs.ready && g_rcs.initialized) {
-        rcs_append(buf, pos, cap, " h=");
-        rcs_hex_c(buf, pos, cap, g_rcs.diag_head);
-        rcs_append(buf, pos, cap, " st=");
-        rcs_hex_c(buf, pos, cap, g_rcs.diag_status);
-        rcs_append(buf, pos, cap, " g=");
-        rcs_hex_c(buf, pos, cap, g_rcs.diag_guc);
+        if (g_rcs.diag_state && g_rcs.diag_state[0] == 'v') {
+            rcs_append(buf, pos, cap, " act=");
+            rcs_hex_c(buf, pos, cap, g_rcs.diag_acthd);
+        } else {
+            rcs_append(buf, pos, cap, " h=");
+            rcs_hex_c(buf, pos, cap, g_rcs.diag_head);
+            rcs_append(buf, pos, cap, " st=");
+            rcs_hex_c(buf, pos, cap, g_rcs.diag_status);
+            rcs_append(buf, pos, cap, " g=");
+            rcs_hex_c(buf, pos, cap, g_rcs.diag_guc);
+        }
     } else if (g_rcs.ready) {
+        rcs_append(buf, pos, cap, " s=");
+        rcs_hex_c(buf, pos, cap, g_rcs.submit_count);
         rcs_append(buf, pos, cap, " GPGPU ready");
     }
     rcs_append(buf, pos, cap, "\n");

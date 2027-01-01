@@ -576,6 +576,51 @@ static const AppCallbacks *lookup_cb(u64 app_id) {
     }
 }
 
+static void mask_bottom_corners(u32 *px, i32 w, i32 h, i32 stride) {
+    if (w < 32 || h < 16) return;
+    const i32 rad = 15;
+    const float fr = 15.0f;
+    for (i32 py = h - rad - 1; py < h; py++) {
+        float dy = ((float)py + 0.5f) - ((float)h - fr);
+        if (dy <= 0.0f) continue;
+        u32 *row = px + (usize)py * (usize)stride;
+        for (i32 px_x = 0; px_x <= rad; px_x++) {
+            float dx = fr - ((float)px_x + 0.5f);
+            if (dx <= 0.0f) continue;
+            float dist = a_sqrtf(dx * dx + dy * dy) - fr;
+            float cov = 0.5f - dist;
+            if (cov <= 0.0f) {
+                row[px_x] = 0U;
+            } else if (cov < 1.0f) {
+                u32 s = (u32)(cov * 256.0f);
+                u32 p = row[px_x];
+                u32 a = (((p >> 24) & 0xFFU) * s) >> 8;
+                u32 r = (((p >> 16) & 0xFFU) * s) >> 8;
+                u32 g = (((p >> 8)  & 0xFFU) * s) >> 8;
+                u32 b = (( p        & 0xFFU) * s) >> 8;
+                row[px_x] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        for (i32 px_x = w - rad - 1; px_x < w; px_x++) {
+            float dx = ((float)px_x + 0.5f) - ((float)w - fr);
+            if (dx <= 0.0f) continue;
+            float dist = a_sqrtf(dx * dx + dy * dy) - fr;
+            float cov = 0.5f - dist;
+            if (cov <= 0.0f) {
+                row[px_x] = 0U;
+            } else if (cov < 1.0f) {
+                u32 s = (u32)(cov * 256.0f);
+                u32 p = row[px_x];
+                u32 a = (((p >> 24) & 0xFFU) * s) >> 8;
+                u32 r = (((p >> 16) & 0xFFU) * s) >> 8;
+                u32 g = (((p >> 8)  & 0xFFU) * s) >> 8;
+                u32 b = (( p        & 0xFFU) * s) >> 8;
+                row[px_x] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+}
+
 static void render_if_dirty(void) {
     if (!g_dirty || g_w <= 0 || g_h <= 0 || !g_cb || !g_cb->draw) return;
     g_dirty = false;
@@ -592,6 +637,7 @@ static void render_if_dirty(void) {
                      row_bytes);
         }
     }
+    mask_bottom_corners(shm_px, g_w, g_h, g_stride);
     app_commit();
     (void)g_dirty_r;
 }

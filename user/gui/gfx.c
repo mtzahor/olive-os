@@ -1032,10 +1032,56 @@ void gfx_draw_shadow_ex(i32 x, i32 y, i32 w, i32 h, i32 r, i32 spread, u8 max_al
     /* 4 corner quadrants using exact SDF */
     float cx = (float)x + (float)w * 0.5f;
     float cy = (float)sy + (float)h * 0.5f;
+    float wcy = (float)y + (float)h * 0.5f;
     float hw = (float)w * 0.5f;
     float hh = (float)h * 0.5f;
     float fr = (float)r;
     i32 cs = r + spread;
+
+    /* Fill exposed shadow core when off_y > 0 strictly outside casting window */
+    if (off_y > 0) {
+        u32 core_a = lut[0];
+        i32 sy_mid_end = sy + h - r;
+
+        /* Bottom straight shadow band strictly below the window */
+        i32 band_y0 = (y + h) > c.y ? (y + h) : c.y;
+        i32 band_y1 = (sy + h) < (c.y + c.h) ? (sy + h) : (c.y + c.h);
+        for (i32 py = band_y0; py < band_y1; py++) {
+            i32 x0 = (py < sy_mid_end) ? x : (x + r);
+            i32 x1 = (py < sy_mid_end) ? (x + w) : (x + w - r);
+            if (x0 < c.x) x0 = c.x;
+            if (x1 > c.x + c.w) x1 = c.x + c.w;
+            if (x1 > x0) {
+                u32 *row = g_backbuf + (usize)py * g_fb_w;
+                for (i32 px = x0; px < x1; px++) row[px] = blend_over(row[px], sh_rgb, core_a);
+            }
+        }
+
+        /* Side corner gap strictly outside window bottom corners and above corners[2..3] */
+        i32 fill_y0 = y + h - r;
+        if (fill_y0 < sy + r) fill_y0 = sy + r;
+        i32 gap_y0 = fill_y0 > c.y ? fill_y0 : c.y;
+        i32 gap_y1 = (y + h) < sy_mid_end ? (y + h) : sy_mid_end;
+        if (gap_y1 > c.y + c.h) gap_y1 = c.y + c.h;
+        for (i32 py = gap_y0; py < gap_y1; py++) {
+            float fy = (float)py + 0.5f;
+            u32 *row = g_backbuf + (usize)py * g_fb_w;
+            i32 lx0 = x > c.x ? x : c.x;
+            i32 lx1 = (x + r) < (c.x + c.w) ? (x + r) : (c.x + c.w);
+            for (i32 px = lx0; px < lx1; px++) {
+                if (sdf_rrect((float)px + 0.5f, fy, cx, wcy, hw, hh, fr) > 0.0f) {
+                    row[px] = blend_over(row[px], sh_rgb, core_a);
+                }
+            }
+            i32 rx0 = (x + w - r) > c.x ? (x + w - r) : c.x;
+            i32 rx1 = (x + w) < (c.x + c.w) ? (x + w) : (c.x + c.w);
+            for (i32 px = rx0; px < rx1; px++) {
+                if (sdf_rrect((float)px + 0.5f, fy, cx, wcy, hw, hh, fr) > 0.0f) {
+                    row[px] = blend_over(row[px], sh_rgb, core_a);
+                }
+            }
+        }
+    }
 
     Rect corners[4] = {
         { x - spread, sy - spread, cs, cs },
@@ -1050,7 +1096,14 @@ void gfx_draw_shadow_ex(i32 x, i32 y, i32 w, i32 h, i32 r, i32 spread, u8 max_al
             u32 *row = g_backbuf + (usize)py * g_fb_w;
             for (i32 px = qr.x; px < qr.x + qr.w; px++) {
                 float d = sdf_rrect((float)px + 0.5f, fy, cx, cy, hw, hh, fr);
-                if (d <= 0.0f || d >= (float)spread) continue;
+                if (d <= 0.0f) {
+                    if (off_y > 0 && q >= 2 &&
+                        sdf_rrect((float)px + 0.5f, fy, cx, wcy, hw, hh, fr) > 0.0f) {
+                        row[px] = blend_over(row[px], sh_rgb, lut[0]);
+                    }
+                    continue;
+                }
+                if (d >= (float)spread) continue;
                 i32 idx = (i32)d;
                 if (idx > spread) idx = spread;
                 u32 a = lut[idx];

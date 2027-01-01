@@ -105,11 +105,13 @@
 #define XE_REG_PLANE_WM_TRANS_2(p)  (0x70368U + ((u32)(p) * 0x1000U))
 #define XE_REG_PLANE_BUF_CFG_2(p)   (0x7037CU + ((u32)(p) * 0x1000U))
 
-#define XE_PLANE_CTL_FORMAT_XRGB_8888    (4U << 24)
-#define XE_PLANE_CTL_ORDER_RGBX          (1U << 20)
-#define XE_PLANE_CTL_ALPHA_DISABLE       (0U << 4)
-#define XE_PLANE_CTL_ALPHA_SW_PREMULTIPLY (2U << 4)
-#define XE_PLANE_COLOR_PIPE_CSC_ENABLE   (1U << 23)
+#define XE_PLANE_CTL_FORMAT_XRGB_8888       (4U << 24)
+#define XE_PLANE_CTL_ORDER_RGBX             (1U << 20)
+#define XE_PLANE_COLOR_PIPE_CSC_ENABLE      (1U << 23)
+#define XE_PLANE_COLOR_ALPHA_MASK           (3U << 4)
+#define XE_PLANE_COLOR_ALPHA_DISABLE        (0U << 4)
+#define XE_PLANE_COLOR_ALPHA_SW_PREMULTIPLY (2U << 4)
+#define XE_PLANE_COLOR_ALPHA_HW_PREMULTIPLY (3U << 4)
 #define XE_OVL_DDB_BLOCKS                128U
 #define XE_OVL_GGTT_PAGES                4096U /* 16 MiB reusable window */
 
@@ -408,6 +410,7 @@ typedef struct {
     bool  ovl_active;
     bool  ovl_scaler_owned;
     u32   p1_color_ctl_saved;
+    u32   ovl_color_ctl_base;
     bool  p1_is_rgbx;
     const char *ovl_diag;
 
@@ -450,7 +453,7 @@ void xe_clflush_range(void *va, usize len) {
         for (; p < end; p += 64) {
             __asm__ volatile("clflushopt (%0)" :: "r"(p) : "memory");
         }
-        xe_sfence();
+        xe_mfence();
     } else {
         xe_mfence();
         for (; p < end; p += 64) {
@@ -828,6 +831,14 @@ static bool xe_calc_overlay_ddb(u32 p1_cfg, u32 max_wm_blocks, u32 *out_p1_cfg, 
     *out_p1_cfg = (new_p_end << 16) | p_start;
     *out_p2_cfg = (p_end << 16) | (new_p_end + 1U);
     return true;
+}
+
+/* Display Ver 10-13 PLANE_COLOR_CTL alpha & pipe-CSC encoder. */
+static u32 xe_encode_plane2_color_ctl(u32 p1_saved, bool opaque, bool pipe_csc) {
+    u32 cctl = p1_saved & ~XE_PLANE_COLOR_ALPHA_MASK;
+    cctl |= opaque ? XE_PLANE_COLOR_ALPHA_DISABLE : XE_PLANE_COLOR_ALPHA_SW_PREMULTIPLY;
+    if (pipe_csc) cctl |= XE_PLANE_COLOR_PIPE_CSC_ENABLE;
+    return cctl;
 }
 
 /* Pure integer Q16 (65536 == 1.0) -> Intel Pipe CSC 16-bit sign-exp-mantissa format. */
@@ -1248,6 +1259,16 @@ bool intel_xe_selftest(void) {
     if (xe_encode_csc_coeff(65536) != 0x7800U) return false;   /* 1.0 */
     if (xe_encode_csc_coeff(-65536) != 0xF800U) return false;  /* -1.0 */
 
+    /* 10b. Display Ver 13 PLANE_COLOR_CTL alpha mode & CSC encoding */
+    u32 cc_premul = xe_encode_plane2_color_ctl(0x00000030U, false, false);
+    if ((cc_premul & XE_PLANE_COLOR_ALPHA_MASK) != (2U << 4)) return false;
+    if ((cc_premul & XE_PLANE_COLOR_PIPE_CSC_ENABLE) != 0U) return false;
+    u32 cc_opaque = xe_encode_plane2_color_ctl(0x00000030U, true, false);
+    if ((cc_opaque & XE_PLANE_COLOR_ALPHA_MASK) != 0U) return false;
+    u32 cc_csc = xe_encode_plane2_color_ctl(0x00000000U, false, true);
+    if ((cc_csc & XE_PLANE_COLOR_ALPHA_MASK) != (2U << 4)) return false;
+    if ((cc_csc & XE_PLANE_COLOR_PIPE_CSC_ENABLE) == 0U) return false;
+
     /* 11. Gen12 RCS0 Execlist & GPGPU_WALKER encoders */
     if (!xe_rcs_selftest()) return false;
 
@@ -1408,6 +1429,8 @@ usize intel_xe_status_text(char *buf, usize cap) {
         sb_hex(buf, &p, cap, g_xe.diag_pctl, 8);
         sb_append(buf, &p, cap, " s=");
         sb_hex_compact(buf, &p, cap, g_xe.diag_surflive);
+        sb_append(buf, &p, cap, " cc=");
+        sb_hex_compact(buf, &p, cap, g_xe.p1_color_ctl_saved);
         sb_append(buf, &p, cap, "\n");
         xe_bcs_diag_text(buf, &p, cap);
         xe_rcs_diag_text(buf, &p, cap);
@@ -1692,13 +1715,11 @@ i64 intel_xe_plane_set(u32 owner_pid, const OliveGpuPlaneReq *req) {
     u32 pipe = g_xe.pipe;
     u32 ctl = XE_PLANE_CTL_ENABLE | XE_PLANE_CTL_FORMAT_XRGB_8888;
     if (g_xe.p1_is_rgbx) ctl |= XE_PLANE_CTL_ORDER_RGBX;
-    ctl |= (req->flags & OLIVE_GPU_PLANE_OPAQUE) ? XE_PLANE_CTL_ALPHA_DISABLE
-                                                 : XE_PLANE_CTL_ALPHA_SW_PREMULTIPLY;
 
-    u32 cctl = g_xe.p1_color_ctl_saved;
-    if (g_xe.color_ready && (g_xe.night_light_pct > 0U || g_xe.contrast_pct != 100U)) {
-        cctl |= XE_PLANE_COLOR_PIPE_CSC_ENABLE;
-    }
+    bool opaque = (req->flags & OLIVE_GPU_PLANE_OPAQUE) != 0U;
+    bool want_csc = g_xe.color_ready && (g_xe.night_light_pct > 0U || g_xe.contrast_pct != 100U);
+    g_xe.ovl_color_ctl_base = xe_encode_plane2_color_ctl(g_xe.p1_color_ctl_saved, opaque, false);
+    u32 cctl = xe_encode_plane2_color_ctl(g_xe.p1_color_ctl_saved, opaque, want_csc);
     xe_w32(XE_REG_PLANE_COLOR_CTL_2(pipe), cctl);
     xe_w32(XE_REG_PLANE_STRIDE_2(pipe), pitch / 64U);
     xe_w32(XE_REG_PLANE_OFFSET_2(pipe), ((req->src_y & 0x1FFFU) << 16) | (req->src_x & 0x1FFFU));
@@ -1754,7 +1775,7 @@ i64 intel_xe_set_color(const OliveGpuColorCfg *cfg) {
         xe_w32(XE_REG_PIPE_CSC_MODE(pipe), g_xe.orig_csc_mode & ~XE_ICL_CSC_ENABLE);
         xe_w32(XE_REG_PLANE_COLOR_CTL_1(pipe), g_xe.p1_color_ctl_saved);
         if (g_xe.ovl_active) {
-            xe_w32(XE_REG_PLANE_COLOR_CTL_2(pipe), g_xe.p1_color_ctl_saved);
+            xe_w32(XE_REG_PLANE_COLOR_CTL_2(pipe), g_xe.ovl_color_ctl_base);
         }
     } else {
         /* Warm diagonal matrix in Q16: R=1.0, G=1.0-0.14*nl, B=1.0-0.42*nl, scaled by ct */
@@ -1782,8 +1803,17 @@ i64 intel_xe_set_color(const OliveGpuColorCfg *cfg) {
         xe_w32(XE_REG_PIPE_CSC_MODE(pipe), g_xe.orig_csc_mode | XE_ICL_CSC_ENABLE);
         xe_w32(XE_REG_PLANE_COLOR_CTL_1(pipe), g_xe.p1_color_ctl_saved | XE_PLANE_COLOR_PIPE_CSC_ENABLE);
         if (g_xe.ovl_active) {
-            xe_w32(XE_REG_PLANE_COLOR_CTL_2(pipe), g_xe.p1_color_ctl_saved | XE_PLANE_COLOR_PIPE_CSC_ENABLE);
+            xe_w32(XE_REG_PLANE_COLOR_CTL_2(pipe), g_xe.ovl_color_ctl_base | XE_PLANE_COLOR_PIPE_CSC_ENABLE);
         }
+    }
+    /* Arm double-buffered PLANE_COLOR_CTL updates on active planes */
+    u32 surf1_arm = (g_xe.info.flags & OLIVE_GPU_FLAG_HW_FLIP)
+        ? ((g_xe.info.active_buf ? g_xe.surf1_ggtt : g_xe.surf0_ggtt) |
+           (g_xe.orig_surf_reg & ~XE_PLANE_SURF_ADDR_MASK))
+        : xe_r32(XE_REG_PLANE_SURF_1(pipe));
+    xe_w32(XE_REG_PLANE_SURF_1(pipe), surf1_arm);
+    if (g_xe.ovl_active) {
+        xe_w32(XE_REG_PLANE_SURF_2(pipe), g_xe.ovl_ggtt);
     }
     g_xe.night_light_pct = nl;
     g_xe.contrast_pct = ct;

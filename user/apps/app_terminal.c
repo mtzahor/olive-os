@@ -326,6 +326,25 @@ static void cmd_gpubench(void) {
     term_println_c(l1, 0);
     term_println_c(l2, 0);
     term_println_c(res.verified ? "  Verify:   PASS" : "  Verify:   FAIL", res.verified ? 1 : 5);
+
+    OliveGpuRcsBench rcsb;
+    a_memset(&rcsb, 0, sizeof(rcsb));
+    if (sys_gpu_ctl(APP_CAP_SYSINFO, OLIVE_GPU_OP_RCS_BENCH, (u64)&rcsb, 0) == OLIVE_OK) {
+        term_println_c("GPU Render/Compute (RCS0) Benchmark:", 1);
+        term_println_c(rcsb.hw_engine ? "  Engine:   Intel Xe Gen12 RCS0 (Hardware)"
+                                      : "  Engine:   Software Command Encoder Fallback", 3);
+        char l3[80];
+        usize p3 = 0;
+        a_append(l3, &p3, sizeof(l3), "  Submit:   ");
+        p3 += a_fmt_u64(l3 + p3, sizeof(l3) - p3, rcsb.ops_per_sec);
+        a_append(l3, &p3, sizeof(l3), " ops/s  (");
+        p3 += a_fmt_u64(l3 + p3, sizeof(l3) - p3, rcsb.total_us);
+        a_append(l3, &p3, sizeof(l3), " us, ");
+        p3 += a_fmt_u64(l3 + p3, sizeof(l3) - p3, rcsb.iterations);
+        a_append(l3, &p3, sizeof(l3), " submits)");
+        term_println_c(l3, 0);
+        term_println_c(rcsb.verified ? "  Verify:   PASS" : "  Verify:   FAIL", rcsb.verified ? 1 : 5);
+    }
 }
 
 static void cmd_brightness(const char *arg) {
