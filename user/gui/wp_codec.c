@@ -137,6 +137,20 @@ static inline i32 clamp_i32(i32 v) {
     return v;
 }
 
+static void wp_append(char *buf, usize *pos, usize cap, const char *s) {
+    while (*s && *pos + 1 < cap) buf[(*pos)++] = *s++;
+    if (cap) buf[*pos] = 0;
+}
+
+static void wp_append_u64(char *buf, usize *pos, usize cap, u64 v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    else while (v > 0) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n > 0 && *pos + 1 < cap) buf[(*pos)++] = tmp[--n];
+    if (cap) buf[*pos] = 0;
+}
+
 void wp_init(void) {
     g_pak_base = NULL;
     g_pak_size = 0;
@@ -178,11 +192,11 @@ void wp_init(void) {
     char msg[96];
     usize mp = 0;
     msg[0] = 0;
-    g_append(msg, &mp, sizeof(msg), "[WP] Loaded WALLPAPR.PAK (");
-    mp += g_fmt_u64(msg + mp, sizeof(msg) - mp, (u64)g_wp_count);
-    g_append(msg, &mp, sizeof(msg), " wallpapers, ");
-    mp += g_fmt_u64(msg + mp, sizeof(msg) - mp, sz / 1024);
-    g_append(msg, &mp, sizeof(msg), " KiB)\n");
+    wp_append(msg, &mp, sizeof(msg), "[WP] Loaded WALLPAPR.PAK (");
+    wp_append_u64(msg, &mp, sizeof(msg), (u64)g_wp_count);
+    wp_append(msg, &mp, sizeof(msg), " wallpapers, ");
+    wp_append_u64(msg, &mp, sizeof(msg), sz / 1024);
+    wp_append(msg, &mp, sizeof(msg), " KiB)\n");
     u_print(msg);
 }
 
