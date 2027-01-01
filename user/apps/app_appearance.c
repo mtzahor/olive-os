@@ -48,23 +48,23 @@ static int collect_wp(int out[OLIVE_WP_MAX_COUNT]) {
 
 static ARect th_rect(i32 w, int i) {
     i32 tw = (w - 40 - 12 * (THEME_COUNT - 1)) / THEME_COUNT;
-    return (ARect){ 20 + i * (tw + 12), 38, tw, 76 };
+    return (ARect){ 20 + i * (tw + 12), 38, tw, 84 };
 }
 
 static ARect pill_rect(i32 w, int i) {
-    if (i == 0) return (ARect){ 20, 132, 76, 28 };
-    if (i == 1) return (ARect){ 104, 132, 122, 28 };
-    if (i == 2) return (ARect){ 234, 132, 108, 28 };
-    return (ARect){ w - 20 - 152, 132, 152, 28 };
+    if (i == 0) return (ARect){ 20, 136, 76, 28 };
+    if (i == 1) return (ARect){ 104, 136, 122, 28 };
+    if (i == 2) return (ARect){ 234, 136, 108, 28 };
+    return (ARect){ w - 20 - 152, 136, 152, 28 };
 }
 
 static ARect wp_rect(i32 w, i32 h, int slot) {
     i32 pad = 20, gx = 14, gy = 12, cols = 3;
-    i32 grid_y = 172, avail_h = h - 190;
+    i32 grid_y = 176, avail_h = h - 196;
     i32 cw = (w - pad * 2 - gx * (cols - 1)) / cols;
     i32 ch = (avail_h - gy * 2) / 3;
     if (ch > 122) ch = 122;
-    if (ch < 84) ch = 84;
+    if (ch < 72) ch = 72;
     return (ARect){ pad + (slot % cols) * (cw + gx), grid_y + (slot / cols) * (ch + gy), cw, ch };
 }
 
@@ -74,14 +74,35 @@ static void ap_draw(i32 w, i32 h) {
         ARect tr = th_rect(w, i);
         bool act = ((int)g_theme_id == i);
         const Theme *t = &g_themes[i];
-        agfx_fill_rrect(tr.x, tr.y, tr.w, tr.h, 12, act ? g_th->card_bg_alt : (g_hov_th == i ? g_th->surface_hover : g_th->card_bg));
-        agfx_stroke_rrect_thick(tr.x, tr.y, tr.w, tr.h, 12, act ? 2 : 1, act ? g_th->accent : g_th->border_subtle);
-        agfx_fill_circle(tr.x + 20, tr.y + 26, 7, t->wp_glow1);
-        agfx_fill_circle(tr.x + 31, tr.y + 26, 7, t->wp_glow2);
-        agfx_fill_circle(tr.x + 42, tr.y + 26, 7, t->accent);
-        const char *m = t->is_light ? "Light" : "Dark";
-        agfx_draw_text(&g_font_ui12, tr.x + tr.w - agfx_text_w(&g_font_ui12, m) - 12, tr.y + 18, m, g_th->text_muted);
-        agfx_draw_text_trunc(&g_font_ui14, tr.x + 14, tr.y + 44, tr.w - 28, t->name, act ? g_th->accent : g_th->text_primary);
+        /* Miniature stylized desktop preview swatch */
+        agfx_fill_rrect_vgrad(tr.x, tr.y, tr.w, tr.h, 12, t->wp_top, t->wp_base);
+        agfx_fill_rrect(tr.x, tr.y, tr.w, 12, 8, t->menubar_bg);
+        /* Tiny ambient glow orbs */
+        agfx_fill_circle(tr.x + tr.w - 30, tr.y + 30, 22, (t->wp_glow1 & 0x00FFFFFFU) | (74U << 24));
+        agfx_fill_circle(tr.x + 28, tr.y + 34, 18, (t->wp_glow2 & 0x00FFFFFFU) | (64U << 24));
+        /* Mini floating glass window inside preview */
+        i32 wx = tr.x + 12, wy = tr.y + 18, ww = tr.w - 24, wh = 34;
+        agfx_fill_rrect(wx, wy, ww, wh, 6, (t->win_bg & 0x00FFFFFFU) | (218U << 24));
+        agfx_stroke_rrect(wx, wy, ww, wh, 6, t->win_border);
+        agfx_fill_circle(wx + 8, wy + 7, 2, RGB(242, 95, 87));
+        agfx_fill_circle(wx + 14, wy + 7, 2, RGB(245, 190, 72));
+        agfx_fill_circle(wx + 20, wy + 7, 2, RGB(92, 204, 108));
+        agfx_fill_rrect(wx + 8, wy + 15, ww - 36, 4, 2, t->text_muted);
+        agfx_fill_rrect(wx + 8, wy + 22, 34, 6, 3, t->accent);
+        /* Flat-top bottom scrim with crisp theme name & Active badge */
+        u32 scrim = t->is_light ? ARGB(226, 250, 248, 242) : ARGB(202, 10, 14, 12);
+        agfx_fill_rrect(tr.x + 1, tr.y + tr.h - 28, tr.w - 2, 27, 10, scrim);
+        agfx_fill_rect(tr.x + 1, tr.y + tr.h - 28, tr.w - 2, 11, scrim);
+        agfx_hline(tr.x + 1, tr.y + tr.h - 28, tr.w - 2, t->is_light ? ARGB(34, 42, 48, 36) : ARGB(36, 255, 255, 255));
+        agfx_draw_text_trunc(&g_font_ui14, tr.x + 10, tr.y + tr.h - 23, tr.w - (act ? 66 : 20),
+                             t->name, act ? t->accent : t->text_primary);
+        if (act) {
+            ARect badge = { tr.x + tr.w - 54, tr.y + tr.h - 23, 46, 17 };
+            agfx_fill_rrect(badge.x, badge.y, badge.w, badge.h, 8, t->accent);
+            agfx_draw_text_center(&g_font_ui12, badge, "Active", t->accent_text);
+        }
+        agfx_stroke_rrect_thick(tr.x, tr.y, tr.w, tr.h, 12, act ? 2 : 1,
+                                act ? g_th->accent : (g_hov_th == i ? g_th->border_light : g_th->border_subtle));
     }
 
     static const char *flbls[4] = { "All (9)", "Olive Trees (4)", "Themes (5)", "Replay Boot Tree" };

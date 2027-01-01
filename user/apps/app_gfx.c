@@ -491,15 +491,30 @@ void agfx_draw_text_trunc(const AaFont *f, i32 x, i32 y, i32 max_w, const char *
 }
 
 void aui_card(i32 x, i32 y, i32 w, i32 h) {
-    agfx_fill_rrect(x, y, w, h, 10, g_th->card_bg);
-    agfx_stroke_rrect(x, y, w, h, 10, g_th->border_subtle);
+    bool lt = g_th->is_light;
+    agfx_fill_rrect(x, y, w, h, 12, g_th->card_bg);
+    i32 sh = (h * 2) / 5;
+    if (sh > 2 && w > 4) {
+        agfx_fill_rrect_vgrad(x + 1, y + 1, w - 2, sh, 11,
+                              lt ? ARGB(64, 255, 255, 255) : ARGB(18, 255, 255, 255),
+                              ARGB(0, 255, 255, 255));
+    }
+    agfx_stroke_rrect(x, y, w, h, 12, g_th->border_subtle);
+    if (w > 28) {
+        agfx_hline(x + 14, y + 1, w - 28, lt ? ARGB(190, 255, 255, 255) : ARGB(46, 255, 255, 255));
+    }
 }
 
 void aui_button(ARect r, const char *label, bool primary, bool hovered) {
-    u32 bg = primary ? (hovered ? g_th->accent_hover : g_th->accent)
-                     : (hovered ? g_th->surface_hover : g_th->pill_bg);
+    u32 base = primary ? (hovered ? g_th->accent_hover : g_th->accent)
+                       : (hovered ? g_th->surface_hover : g_th->pill_bg);
     u32 fg = primary ? g_th->accent_text : g_th->text_primary;
-    agfx_fill_rrect(r.x, r.y, r.w, r.h, 8, bg);
-    if (!primary) agfx_stroke_rrect(r.x, r.y, r.w, r.h, 8, g_th->border_subtle);
+    u32 hi = lerp_argb(base, 0xFFFFFFFFU, primary ? 38U : (g_th->is_light ? 48U : 22U));
+    u32 lo = lerp_argb(base, 0x00000000U, primary ? 26U : 12U);
+    if (primary) hi = (hi & 0x00FFFFFFU) | (0xFFU << 24);
+    if (primary) lo = (lo & 0x00FFFFFFU) | (0xFFU << 24);
+    agfx_fill_rrect_vgrad(r.x, r.y, r.w, r.h, 8, hi, lo);
+    if (!primary) agfx_stroke_rrect(r.x, r.y, r.w, r.h, 8, hovered ? g_th->border_light : g_th->border_subtle);
+    if (r.w > 18) agfx_hline(r.x + 9, r.y + 1, r.w - 18, primary ? ARGB(88, 255, 255, 255) : ARGB(g_th->is_light ? 120 : 34, 255, 255, 255));
     agfx_draw_text_center(&g_font_ui12, r, label, fg);
 }

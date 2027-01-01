@@ -121,6 +121,7 @@ void gfx_draw_line(i32 x0, i32 y0, i32 x1, i32 y1, u32 argb, i32 thick);
 void gfx_draw_line_aa(i32 x0, i32 y0, i32 x1, i32 y1, u32 argb);
 void gfx_hline(i32 x, i32 y, i32 w, u32 argb);
 void gfx_vline(i32 x, i32 y, i32 h, u32 argb);
+void gfx_vline_fade(i32 x, i32 y, i32 h, u32 argb);
 
 /* Typography */
 i32  gfx_text_w(const AaFont *f, const char *s);
@@ -135,6 +136,8 @@ void gfx_draw_olive_logo(i32 cx, i32 cy, u32 accent, u32 berry);
 void gfx_draw_olive_logo_sz(i32 cx, i32 cy, i32 size, u32 accent);
 void gfx_draw_app_icon(AppId id, i32 x, i32 y, i32 size);
 void gfx_draw_launcher_icon(i32 x, i32 y, i32 size);
+void gfx_invalidate_icon_cache(void);
+void gfx_set_calendar_day(u32 day);
 void gfx_draw_shield_icon(i32 cx, i32 cy, i32 size, u32 col);
 void gfx_draw_dock_power_icon(i32 x, i32 y, i32 size);
 void gfx_draw_power_icon(i32 cx, i32 cy, u32 rgb);

@@ -173,6 +173,7 @@ RAMFS_OBJS := \
 
 DESKTOP_SRCS := \
 	user/gui/gfx.c \
+	user/gui/icons.c \
 	user/gui/wp_codec.c \
 	user/gui/bootsplash_ui.c \
 	user/gui/app_host.c \
@@ -305,7 +306,7 @@ $(BUILD)/user/lib/%.o: user/lib/%.c user/lib/acpi_user.h user/lib/posix_sh.h use
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-$(BUILD)/user/gui/%.o: user/gui/%.c user/gui/gui.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h include/olive/ramfs.h user/olive.h include/olive/syscall.h include/olive/time_tz.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/types.h
+$(BUILD)/user/gui/%.o: user/gui/%.c user/gui/gui.h user/gui/icons.h user/gui/themes_data.h user/gui/fonts_aa.h include/olive/wm_proto.h include/olive/ramfs.h user/olive.h include/olive/syscall.h include/olive/time_tz.h include/olive/input.h include/olive/net.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(GUI_CFLAGS) -c $< -o $@
 

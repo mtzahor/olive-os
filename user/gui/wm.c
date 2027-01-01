@@ -548,6 +548,7 @@ void wm_set_theme(ThemeId id) {
     if (id >= THEME_COUNT) return;
     g_theme_id = id;
     g_th = &g_themes[id];
+    gfx_invalidate_icon_cache();
     int def_wp = (int)g_th->default_wp;
     if (wp_count() > 0 && def_wp < wp_count()) wm_set_wallpaper(def_wp);
     else gfx_build_wallpaper(g_th);
@@ -1631,6 +1632,7 @@ static void draw_menubar(void) {
         }
     }
     if (g_fb_w >= 960) {
+        gfx_vline_fade(x - 9, 6, MENUBAR_H - 12, g_th->border_subtle);
         int running = 0;
         for (int i = 0; i < APP_COUNT; i++) if (host_is_running((AppId)i)) running++;
         char info[64];
@@ -1660,6 +1662,7 @@ static void draw_menubar(void) {
     if (sys_get_time_info(&ti) == OLIVE_OK && ti.wall_valid) {
         OliveDateTime dt;
         olive_unix_to_datetime(ti.unix_sec, &ti, &dt);
+        gfx_set_calendar_day(dt.day);
         if (g_fb_w >= 1100U) {
             olive_format_datetime(&dt, ti.unix_sec, "%a %b %e  %H:%M %Z", clk, sizeof(clk));
         } else {
@@ -1682,6 +1685,7 @@ static void draw_menubar(void) {
     Rect cpill = menubar_clock_pill_rect();
     if (g_clock_menu || pt_in_rect(g_cur_x, g_cur_y, cpill)) {
         gfx_fill_rrect(cpill.x, cpill.y, cpill.w, cpill.h, 7, g_th->surface_hover);
+        gfx_stroke_rrect(cpill.x, cpill.y, cpill.w, cpill.h, 7, g_th->border_subtle);
     }
     gfx_draw_text(&g_font_ui15b, ((i32)g_fb_w - lw) / 2, (MENUBAR_H - g_font_ui15b.line_height) / 2, clk,
                   g_clock_menu ? g_th->accent : g_th->text_primary);
@@ -1690,7 +1694,10 @@ static void draw_menubar(void) {
     i32 ix = (i32)g_fb_w - 156 - ilw - 14;
     if (g_fb_w >= 1400U) {
         Rect gp = menubar_gpu_pill_rect();
-        if (pt_in_rect(g_cur_x, g_cur_y, gp)) gfx_fill_rrect(gp.x, gp.y, gp.w, gp.h, 6, g_th->surface_hover);
+        if (pt_in_rect(g_cur_x, g_cur_y, gp)) {
+            gfx_fill_rrect(gp.x, gp.y, gp.w, gp.h, 6, g_th->surface_hover);
+            gfx_stroke_rrect(gp.x, gp.y, gp.w, gp.h, 6, g_th->border_subtle);
+        }
         char gtxt[28];
         usize gpos = 0;
         gpos += g_fmt_u64(gtxt + gpos, sizeof(gtxt) - gpos, g_fb_w);
@@ -1755,12 +1762,21 @@ static void draw_menubar(void) {
                   ((g_battery.has_battery && !g_battery.pct_valid) || !g_battery.ac_online) ? g_th->text_muted : g_th->text_secondary);
 
     Rect tb = menubar_theme_btn_rect();
-    if (g_theme_menu || pt_in_rect(g_cur_x, g_cur_y, tb)) gfx_fill_rrect(tb.x, tb.y, tb.w, tb.h, 6, g_th->surface_hover);
-    gfx_fill_circle(tb.x + tb.w / 2, tb.y + tb.h / 2, 6, g_th->accent);
-    gfx_stroke_circle(tb.x + tb.w / 2, tb.y + tb.h / 2, 6, g_th->border_light);
+    if (g_theme_menu || pt_in_rect(g_cur_x, g_cur_y, tb)) {
+        gfx_fill_rrect(tb.x, tb.y, tb.w, tb.h, 6, g_th->surface_hover);
+        gfx_stroke_rrect(tb.x, tb.y, tb.w, tb.h, 6, g_th->border_subtle);
+    }
+    /* Dual-tone ringed theme orb */
+    i32 tcx = tb.x + tb.w / 2, tcy = tb.y + tb.h / 2;
+    gfx_fill_circle(tcx, tcy, 6, g_th->wp_glow1);
+    gfx_fill_circle(tcx + 1, tcy - 1, 4, g_th->accent);
+    gfx_stroke_circle(tcx, tcy, 6, g_th->border_light);
 
     Rect pb = menubar_power_btn_rect();
-    if (g_power_menu || pt_in_rect(g_cur_x, g_cur_y, pb)) gfx_fill_rrect(pb.x, pb.y, pb.w, pb.h, 6, ARGB(52, 239, 98, 92));
+    if (g_power_menu || pt_in_rect(g_cur_x, g_cur_y, pb)) {
+        gfx_fill_rrect(pb.x, pb.y, pb.w, pb.h, 6, ARGB(56, 239, 98, 92));
+        gfx_stroke_rrect(pb.x, pb.y, pb.w, pb.h, 6, ARGB(92, 239, 98, 92));
+    }
     gfx_draw_power_icon(pb.x + pb.w / 2, pb.y + pb.h / 2, g_power_menu ? g_th->danger : g_th->text_primary);
 }
 
@@ -1821,10 +1837,10 @@ static void draw_window(Window *w) {
     bool active = (w->id == g_focused);
     Rect r = w->rect;
 
-    gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, WIN_RADIUS, active ? 30 : 20,
-                       active ? (g_th->is_light ? 60 : 104) : (g_th->is_light ? 36 : 64), active ? 13 : 8);
-    gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, WIN_RADIUS, 5,
-                       active ? (g_th->is_light ? 36 : 70) : (g_th->is_light ? 20 : 40), 2);
+    gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, WIN_RADIUS, active ? 34 : 22,
+                       active ? (g_th->is_light ? 64 : 112) : (g_th->is_light ? 34 : 62), active ? 14 : 8);
+    gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, WIN_RADIUS, 6,
+                       active ? (g_th->is_light ? 38 : 76) : (g_th->is_light ? 20 : 40), 2);
 
     const i32 ps = WIN_RADIUS + 1;
     i32 qx[4] = { r.x, r.x + r.w - ps, r.x, r.x + r.w - ps };
@@ -1866,20 +1882,32 @@ static void draw_window(Window *w) {
     for (int i = 0; i < 3; i++) {
         i32 cx = r.x + 20 + i * 20;
         gfx_fill_circle(cx, cy, 6, cols[i]);
-        gfx_stroke_circle(cx, cy, 6, ARGB(g_th->is_light ? 44 : 68, 0, 0, 0));
+        gfx_stroke_circle(cx, cy, 6, ARGB(g_th->is_light ? 48 : 78, 0, 0, 0));
+        if (active && w->hover_ctrl == 0) {
+            gfx_blend_px(cx - 2, cy - 2, 0xFFFFFFU, 130);
+            gfx_blend_px(cx - 1, cy - 2, 0xFFFFFFU, 72);
+        }
         if (w->hover_ctrl > 0) {
-            u32 gc = ARGB(205, 24, 24, 24);
-            if (i == 0) { gfx_draw_line(cx - 2, cy - 2, cx + 2, cy + 2, gc, 1); gfx_draw_line(cx + 2, cy - 2, cx - 2, cy + 2, gc, 1); }
+            u32 gc = ARGB(215, 24, 24, 24);
+            if (i == 0) { gfx_draw_line_aa(cx - 2, cy - 2, cx + 2, cy + 2, gc); gfx_draw_line_aa(cx + 2, cy - 2, cx - 2, cy + 2, gc); }
             else if (i == 1) gfx_hline(cx - 3, cy, 6, gc);
-            else gfx_draw_line(cx - 2, cy + 2, cx + 2, cy - 2, gc, 1);
+            else gfx_draw_line_aa(cx - 2, cy + 2, cx + 2, cy - 2, gc);
         }
     }
 
     i32 tw = gfx_text_w(&g_font_ui15b, w->title);
-    gfx_draw_text(&g_font_ui15b, r.x + (r.w - tw) / 2, r.y + (TITLEBAR_H - g_font_ui15b.line_height) / 2,
+    bool show_ico = (r.w >= 260);
+    i32 ico_sz = 18;
+    i32 block_w = show_ico ? (ico_sz + 7 + tw) : tw;
+    i32 bx = r.x + (r.w - block_w) / 2;
+    if (show_ico) {
+        gfx_draw_app_icon(w->id, bx, r.y + (TITLEBAR_H - ico_sz) / 2, ico_sz);
+        bx += ico_sz + 7;
+    }
+    gfx_draw_text(&g_font_ui15b, bx, r.y + (TITLEBAR_H - g_font_ui15b.line_height) / 2,
                   w->title, active ? g_th->text_primary : g_th->text_secondary);
 
-    /* Subtle right-side subtitle + isolated PID tag */
+    /* Subtle right-side subtitle + isolated PID pill badge */
     char sub[36];
     usize sp = 0;
     if (w->crashed) {
@@ -1895,9 +1923,21 @@ static void draw_window(Window *w) {
     }
     if (sub[0]) {
         i32 sw = gfx_text_w(&g_font_ui12, sub);
-        gfx_draw_text(&g_font_ui12, r.x + r.w - sw - 14,
-                      r.y + (TITLEBAR_H - g_font_ui12.line_height) / 2,
-                      sub, w->crashed ? g_th->warn : g_th->text_muted);
+        if (r.w >= 380) {
+            i32 pw = sw + 14;
+            i32 ph = 20;
+            i32 px_r = r.x + r.w - pw - 10;
+            i32 py_r = r.y + (TITLEBAR_H - ph) / 2;
+            u32 pbg = w->crashed ? ARGB(44, 242, 188, 78) : g_th->pill_bg;
+            gfx_fill_rrect(px_r, py_r, pw, ph, 6, pbg);
+            gfx_stroke_rrect(px_r, py_r, pw, ph, 6, w->crashed ? g_th->warn : g_th->border_subtle);
+            gfx_draw_text_center(&g_font_ui12, (Rect){ px_r, py_r, pw, ph }, sub,
+                                 w->crashed ? g_th->warn : g_th->text_muted);
+        } else {
+            gfx_draw_text(&g_font_ui12, r.x + r.w - sw - 14,
+                          r.y + (TITLEBAR_H - g_font_ui12.line_height) / 2,
+                          sub, w->crashed ? g_th->warn : g_th->text_muted);
+        }
     }
 
     Rect content = rect_intersect((Rect){ r.x + 1, r.y + TITLEBAR_H, r.w - 2, r.h - TITLEBAR_H - 1 }, prev_clip);
@@ -1961,7 +2001,8 @@ static void draw_window(Window *w) {
 
 static void draw_dock(void) {
     Rect d = dock_rect();
-    gfx_draw_shadow_ex(d.x, d.y, d.w, d.h, DOCK_RADIUS, 24, g_th->is_light ? 52 : 96, 10);
+    gfx_draw_shadow_ex(d.x, d.y, d.w, d.h, DOCK_RADIUS, 28, g_th->is_light ? 56 : 108, 12);
+    gfx_draw_shadow_ex(d.x, d.y, d.w, d.h, DOCK_RADIUS, 6, g_th->is_light ? 30 : 62, 3);
     gfx_draw_frost_panel(d.x, d.y, d.w, d.h, DOCK_RADIUS, g_th->glass_tint);
 
     i32 hov_top = d.y, hov_cx = d.x;
@@ -1975,15 +2016,22 @@ static void draw_dock(void) {
         i32 cx_slot = ir.x + DOCK_ICON_SZ / 2;
         i32 ix = cx_slot - sz / 2;
         i32 iy = (ir.y + DOCK_ICON_SZ) - sz;
-        if (sc > 1.04f) gfx_draw_shadow_ex(ix, iy, sz, sz, (i32)((float)sz * 0.26f), 10, g_th->is_light ? 44 : 78, 5);
+        /* Grounded soft contact shadow under every dock icon */
+        gfx_draw_shadow_ex(ix + 3, iy + sz - 4, sz - 6, 4, 2,
+                           sc > 1.04f ? 9 : 6,
+                           g_th->is_light ? (sc > 1.04f ? 42 : 28) : (sc > 1.04f ? 84 : 58),
+                           2);
 
         if (id == -1) {
             gfx_draw_launcher_icon(ix, iy, sz);
-            gfx_vline(ir.x + DOCK_ICON_SZ + 11, d.y + 14, d.h - 28, g_th->border_subtle);
+            gfx_vline_fade(ir.x + DOCK_ICON_SZ + 11, d.y + 12, d.h - 24, g_th->border_light);
             if (g_hover_dock == i) { hov_top = iy; hov_cx = cx_slot; hov_lbl = "All Apps (Alt+Space)"; }
-            if (g_launcher_open) gfx_fill_rrect(cx_slot - 6, d.y + d.h - 7, 12, 3, 2, g_th->accent);
+            if (g_launcher_open) {
+                gfx_fill_rrect(cx_slot - 8, d.y + d.h - 8, 16, 5, 2, g_th->accent_soft);
+                gfx_fill_rrect(cx_slot - 6, d.y + d.h - 7, 12, 3, 2, g_th->accent);
+            }
         } else if (id == -2) {
-            gfx_vline(ir.x - 11, d.y + 14, d.h - 28, g_th->border_subtle);
+            gfx_vline_fade(ir.x - 11, d.y + 12, d.h - 24, g_th->border_light);
             gfx_draw_dock_power_icon(ix, iy, sz);
             if (g_hover_dock == i) { hov_top = iy; hov_cx = cx_slot; hov_lbl = "Power"; }
         } else {
@@ -1993,6 +2041,7 @@ static void draw_dock(void) {
                 if (g_wins[id].crashed) {
                     gfx_fill_circle(cx_slot, d.y + d.h - 6, 3, g_th->warn);
                 } else if (g_focused == (AppId)id && !g_wins[id].minimized) {
+                    gfx_fill_rrect(cx_slot - 8, d.y + d.h - 8, 16, 5, 2, g_th->accent_soft);
                     gfx_fill_rrect(cx_slot - 6, d.y + d.h - 7, 12, 3, 2, g_th->accent);
                 } else {
                     gfx_fill_circle(cx_slot, d.y + d.h - 6, 2, g_th->text_muted);
@@ -2002,12 +2051,17 @@ static void draw_dock(void) {
     }
 
     if (hov_lbl) {
-        i32 tw = gfx_text_w(&g_font_ui12, hov_lbl) + 20;
+        i32 tw = gfx_text_w(&g_font_ui12, hov_lbl) + 22;
         i32 tx = hov_cx - tw / 2;
-        i32 ty = hov_top - 14 - 26;
-        if (ty < MENUBAR_H + 4) ty = d.y - 38;
-        gfx_draw_shadow_ex(tx, ty, tw, 26, 10, 10, g_th->is_light ? 46 : 86, 4);
-        gfx_draw_frost_panel(tx, ty, tw, 26, 10, (g_th->glass_tint & 0x00FFFFFFU) | (216U << 24));
+        i32 ty = hov_top - 16 - 26;
+        if (ty < MENUBAR_H + 4) ty = d.y - 40;
+        gfx_draw_shadow_ex(tx, ty, tw, 26, 10, 12, g_th->is_light ? 48 : 92, 4);
+        gfx_draw_frost_panel(tx, ty, tw, 26, 10, (g_th->glass_tint & 0x00FFFFFFU) | (222U << 24));
+        /* Delicate downward caret pointing to hovered icon */
+        float cpx[3] = { -5.0f, 5.0f, 0.0f };
+        float cpy[3] = { 0.0f, 0.0f, 5.0f };
+        gfx_fill_polygon_aa(cpx, cpy, 3, hov_cx, ty + 25,
+                            (g_th->glass_tint & 0x00FFFFFFU) | (222U << 24));
         gfx_draw_text_center(&g_font_ui12, (Rect){ tx, ty, tw, 26 }, hov_lbl, g_th->text_primary);
     }
 }
@@ -2018,19 +2072,21 @@ static void draw_launcher(void) {
     gfx_draw_shadow_ex(lr.x, lr.y, lr.w, lr.h, 24, 34, g_th->is_light ? 64 : 120, 12);
     gfx_draw_frost_panel(lr.x, lr.y, lr.w, lr.h, 24, (g_th->glass_tint & 0x00FFFFFFU) | (222U << 24));
 
-    /* Search box */
-    Rect sb = { lr.x + 28, lr.y + 24, lr.w - 56, 40 };
-    gfx_fill_rrect(sb.x, sb.y, sb.w, sb.h, 12, g_th->term_bg);
-    gfx_stroke_rrect(sb.x, sb.y, sb.w, sb.h, 12, g_th->border_subtle);
+    /* Search box with magnifying glass icon */
+    Rect sb = { lr.x + 28, lr.y + 24, lr.w - 56, 42 };
+    gfx_fill_rrect(sb.x, sb.y, sb.w, sb.h, 13, g_th->term_bg);
+    gfx_stroke_rrect(sb.x, sb.y, sb.w, sb.h, 13, g_launcher_qlen > 0 ? g_th->accent : g_th->border_subtle);
+    gfx_stroke_circle(sb.x + 21, sb.y + 19, 6, g_th->text_muted);
+    gfx_draw_line_aa(sb.x + 25, sb.y + 23, sb.x + 30, sb.y + 28, g_th->text_muted);
     if (g_launcher_qlen == 0) {
         char hint[72]; usize hp = 0;
         g_append(hint, &hp, sizeof(hint), "Search ");
         hp += g_fmt_u64(hint + hp, sizeof(hint) - hp, APP_COUNT);
         g_append(hint, &hp, sizeof(hint), " isolated Olive OS apps... (type to filter, Esc to close)");
-        gfx_draw_text(&g_font_ui14, sb.x + 16, sb.y + (sb.h - g_font_ui14.line_height) / 2,
+        gfx_draw_text(&g_font_ui14, sb.x + 40, sb.y + (sb.h - g_font_ui14.line_height) / 2,
                       hint, g_th->text_muted);
     } else {
-        gfx_draw_text(&g_font_ui14, sb.x + 16, sb.y + (sb.h - g_font_ui14.line_height) / 2,
+        gfx_draw_text(&g_font_ui14, sb.x + 40, sb.y + (sb.h - g_font_ui14.line_height) / 2,
                       g_launcher_query, g_th->text_primary);
     }
 
@@ -2040,21 +2096,27 @@ static void draw_launcher(void) {
         Rect cr = launcher_card_rect(i);
         bool hov = (g_launcher_hover == i);
         if (hov) {
-            gfx_fill_rrect(cr.x, cr.y, cr.w, cr.h, 14, g_th->surface_hover);
-            gfx_stroke_rrect(cr.x, cr.y, cr.w, cr.h, 14, g_th->border_subtle);
+            gfx_fill_rrect_vgrad(cr.x, cr.y, cr.w, cr.h, 14,
+                                 g_th->is_light ? ARGB(34, 42, 48, 36) : ARGB(38, 255, 255, 255),
+                                 g_th->surface_hover);
+            gfx_stroke_rrect(cr.x, cr.y, cr.w, cr.h, 14, g_th->border_light);
         }
-        i32 isz = g_fb_w >= 1600U ? 48 : 44;
+        i32 isz = g_fb_w >= 1600U ? 52 : 48;
         i32 ix = cr.x + (cr.w - isz) / 2;
-        i32 iy = cr.y + 8;
+        i32 iy = cr.y + 6;
+        gfx_draw_shadow_ex(ix + 4, iy + isz - 4, isz - 8, 4, 2, 7, g_th->is_light ? 30 : 62, 3);
         gfx_draw_app_icon((AppId)id, ix, iy, isz);
 
-        /* Status dot (green = running, amber = crashed) */
-        if (g_wins[id].crashed) gfx_fill_circle(ix + isz - 4, iy + 4, 4, g_th->warn);
-        else if (host_is_running((AppId)id)) gfx_fill_circle(ix + isz - 4, iy + 4, 4, g_th->ok);
+        /* Ringed status dot (green = running, amber = crashed) */
+        if (g_wins[id].crashed || host_is_running((AppId)id)) {
+            u32 dot_c = g_wins[id].crashed ? g_th->warn : g_th->ok;
+            gfx_fill_circle(ix + isz - 3, iy + 3, 5, g_th->is_light ? RGB(248, 246, 240) : RGB(18, 22, 18));
+            gfx_fill_circle(ix + isz - 3, iy + 3, 3, dot_c);
+        }
 
-        Rect tr = { cr.x + 4, cr.y + isz + 12, cr.w - 8, 18 };
+        Rect tr = { cr.x + 4, cr.y + isz + 10, cr.w - 8, 18 };
         gfx_draw_text_center(&g_font_ui12, tr, g_app_meta[id].title, g_th->text_primary);
-        Rect sr = { cr.x + 4, cr.y + isz + 28, cr.w - 8, 16 };
+        Rect sr = { cr.x + 4, cr.y + isz + 26, cr.w - 8, 16 };
         gfx_draw_text_center(&g_font_ui12, sr, g_app_meta[id].category, g_th->text_muted);
     }
 
