@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <olive/types.h>
+#include <olive/time_tz.h>
 #include "fat32.h"
 #include "mm/heap.h"
 
@@ -11,6 +12,13 @@ void *kzalloc(usize size) { return calloc(1, size ? size : 1); }
 void  kfree(void *ptr)    { free(ptr); }
 
 u64 timer_wall_unix_sec(void) { return 1767000000ULL; }
+void timer_get_time_info(OliveTimeInfo *out) {
+    if (!out) return;
+    olive_tz_zero(out, sizeof(*out));
+    olive_tz_resolve("UTC", out);
+    out->unix_sec = 1767000000ULL;
+    out->wall_valid = 1U;
+}
 
 typedef struct {
     const u8 *data;
