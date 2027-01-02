@@ -18,6 +18,7 @@ static u32 g_line_count = 0;
 static i32 g_scroll = 0;
 static char g_input[TERM_INPUT_MAX];
 static usize g_in_len = 0;
+static usize g_cursor = 0;
 static char g_hist[HIST_MAX][TERM_INPUT_MAX];
 static i32  g_hist_cnt = 0;
 static i32  g_hist_pos = -1;
@@ -1193,13 +1194,109 @@ static void cmd_faultstorm(void) {
     }
 }
 
+static const char *const k_app_names[APP_COUNT] = {
+    "terminal", "monitor", "files", "notes", "calc", "browser", "appearance",
+    "clock", "paint", "calendar", "converter", "2048", "mines", "snake",
+    "crashlab", "bench3d", "wifi", "installer"
+};
+
 static int find_app_id(const char *s) {
-    static const char *names[APP_COUNT] = {
-        "terminal","monitor","files","notes","calc","browser","appearance",
-        "clock","paint","calendar","converter","2048","mines","snake","crashlab","bench3d","wifi","installer"
-    };
-    for (int i = 0; i < APP_COUNT; i++) if (u_strcmp(s, names[i]) == 0) return i;
+    for (int i = 0; i < APP_COUNT; i++) if (u_strcmp(s, k_app_names[i]) == 0) return i;
     return -1;
+}
+
+static const char *const k_term_native_cmds[] = {
+    "help", "apps", "sysinfo", "mem", "cpus", "lspci", "gpu", "gpubench", "bench3d",
+    "wifi", "brightness", "volume", "beep", "acpi", "diskls", "diskcat", "write",
+    "audio", "chime", "lsblk", "sync", "partls", "lsusb", "usb", "input", "ps",
+    "caps", "klog", "ramprobe", "bootlog", "savelog", "stortest", "storguardtest",
+    "ipcbench", "fputest", "sectest", "ecsectest", "faultstorm", "net", "ping",
+    "nslookup", "curl", "open", "kill", "crash", "theme", "wallpaper", "bootsplash",
+    "fps", NULL
+};
+
+static void tc_add_list(const char *const *list, const char *prefix,
+                        void (*add_item)(void *add_ctx, const char *text, bool is_dir, bool add_space),
+                        void *add_ctx) {
+    usize plen = u_strlen(prefix);
+    for (int i = 0; list[i]; i++) {
+        if (plen == 0 || u_strncmp(list[i], prefix, plen) == 0) {
+            add_item(add_ctx, list[i], false, true);
+        }
+    }
+}
+
+static bool term_native_complete(void *ctx, const char *cmd, int arg_idx,
+                                 const char *prev_arg, const char *prefix,
+                                 void (*add_item)(void *add_ctx, const char *text, bool is_dir, bool add_space),
+                                 void *add_ctx) {
+    (void)ctx;
+    if (u_strcmp(cmd, "open") == 0 || u_strcmp(cmd, "kill") == 0) {
+        if (arg_idx == 1) {
+            usize plen = u_strlen(prefix);
+            for (int i = 0; i < APP_COUNT; i++) {
+                if (plen == 0 || u_strncmp(k_app_names[i], prefix, plen) == 0) {
+                    add_item(add_ctx, k_app_names[i], false, true);
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+    if (u_strcmp(cmd, "acpi") == 0) {
+        if (arg_idx == 1) {
+            static const char *const k_acpi[] = {
+                "info", "tables", "devices", "thermal", "battery", "batdebug",
+                "ec", "dump", "poweroff", "reboot", NULL
+            };
+            tc_add_list(k_acpi, prefix, add_item, add_ctx);
+            return true;
+        }
+        if (arg_idx == 2 && u_strcmp(prev_arg, "dump") == 0) {
+            static const char *const k_tbls[] = {
+                "FACP", "DSDT", "APIC", "MCFG", "HPET", "SSDT", "FACS", "XSDT", "RSDT", NULL
+            };
+            tc_add_list(k_tbls, prefix, add_item, add_ctx);
+            return true;
+        }
+        return false;
+    }
+    if (u_strcmp(cmd, "wifi") == 0 && arg_idx == 1) {
+        static const char *const k_wifi[] = { "scan", "connect", "disconnect", "status", NULL };
+        tc_add_list(k_wifi, prefix, add_item, add_ctx);
+        return true;
+    }
+    if (u_strcmp(cmd, "crash") == 0 && arg_idx == 1) {
+        static const char *const k_crash[] = { "pf", "div0", "ud", NULL };
+        tc_add_list(k_crash, prefix, add_item, add_ctx);
+        return true;
+    }
+    if (u_strcmp(cmd, "help") == 0 && arg_idx == 1) {
+        static const char *const k_help[] = { "posix", NULL };
+        tc_add_list(k_help, prefix, add_item, add_ctx);
+        return true;
+    }
+    if (u_strcmp(cmd, "theme") == 0 && arg_idx == 1) {
+        static const char *const k_th[] = { "0", "1", "2", "3", NULL };
+        tc_add_list(k_th, prefix, add_item, add_ctx);
+        return true;
+    }
+    if (u_strcmp(cmd, "wallpaper") == 0 && arg_idx == 1) {
+        static const char *const k_wp[] = { "0", "1", "2", "3", "4", "5", "6", "7", "8", NULL };
+        tc_add_list(k_wp, prefix, add_item, add_ctx);
+        return true;
+    }
+    if (u_strcmp(cmd, "stortest") == 0 && arg_idx == 2) {
+        static const char *const k_st[] = { "repair", "upgrade", "flush", "killio", "filldisk", "filldisk2", NULL };
+        tc_add_list(k_st, prefix, add_item, add_ctx);
+        return true;
+    }
+    if (u_strcmp(cmd, "storguardtest") == 0 && arg_idx == 2) {
+        static const char *const k_sg[] = { "corrupt", NULL };
+        tc_add_list(k_sg, prefix, add_item, add_ctx);
+        return true;
+    }
+    return false;
 }
 
 static bool is_man_heading(const char *s, usize len) {
@@ -1492,6 +1589,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
             term_println_c("Desktop:  theme <0-3>  wallpaper <0-8>  bootsplash  fps  clear", 0);
             term_println_c("Network:  net  wifi [scan|connect|disconnect]  ping  nslookup  curl", 0);
             term_println_c("Power:    reboot  shutdown  poweroff", 0);
+            term_println_c("Tips:     Tab autocomplete  Up/Down history  Left/Right cursor  Ctrl+L clear", 2);
         }
     } else if (u_strcmp(c, "apps") == 0) {
         term_println_c("16 Isolated Ring 3 Apps:", 1);
@@ -1775,6 +1873,7 @@ static void term_init(void) {
     g_line_count = 0;
     g_scroll = 0;
     g_in_len = 0;
+    g_cursor = 0;
     g_input[0] = 0;
     PosixShOps ops;
     a_memset(&ops, 0, sizeof(ops));
@@ -1806,6 +1905,8 @@ static void term_init(void) {
     ops.launch_vi = term_launch_vi;
     ops.exec_elf = term_exec_elf;
     ops.native_hook = term_native_hook;
+    ops.native_cmds = k_term_native_cmds;
+    ops.native_complete = term_native_complete;
     psh_init(&g_sh, &ops);
 
     push_line("Olive Desktop Terminal  //  Isolated Ring 3 POSIX Shell", 1);
@@ -2021,8 +2122,19 @@ static void term_draw(i32 w, i32 h) {
     psh_prompt(&g_sh, prompt, sizeof(prompt));
     i32 py = body_h - 24;
     i32 px = agfx_draw_text(&g_font_mono13, 14, py, prompt, g_th->accent);
-    px = agfx_draw_textn(&g_font_mono13, px, py, g_input, g_in_len, g_th->text_primary);
-    if (g_blink_on) agfx_fill_rect(px + 2, py + 1, 7, 15, g_th->accent);
+    i32 cx = agfx_draw_textn(&g_font_mono13, px, py, g_input, g_cursor, g_th->text_primary);
+    if (g_cursor < g_in_len) {
+        agfx_draw_textn(&g_font_mono13, cx, py, g_input + g_cursor, g_in_len - g_cursor, g_th->text_primary);
+        if (g_blink_on) agfx_fill_rect(cx, py + 1, 2, 15, g_th->accent);
+    } else if (g_blink_on) {
+        agfx_fill_rect(cx + 2, py + 1, 7, 15, g_th->accent);
+    }
+}
+
+static void term_input_clear(void) {
+    for (volatile usize zi = 0; zi < sizeof(g_input); zi++) ((volatile char *)g_input)[zi] = 0;
+    g_in_len = 0;
+    g_cursor = 0;
 }
 
 static void term_key(u32 key, u32 mods) {
@@ -2045,35 +2157,112 @@ static void term_key(u32 key, u32 mods) {
         a_append(ln, &lp, sizeof(ln), prompt); a_append(ln, &lp, sizeof(ln), red_in);
         a_append(ln, &lp, sizeof(ln), "^C");
         push_line(ln, 2);
-        for (volatile usize zi = 0; zi < sizeof(g_input); zi++) ((volatile char *)g_input)[zi] = 0;
-        g_in_len = 0; g_hist_pos = -1;
+        term_input_clear();
+        g_hist_pos = -1;
         return;
     }
     if ((mods & OLIVE_MOD_CTRL) && (key == 'u' || key == 'U')) {
-        for (volatile usize zi = 0; zi < sizeof(g_input); zi++) ((volatile char *)g_input)[zi] = 0;
-        g_in_len = 0; return;
+        term_input_clear();
+        return;
+    }
+    if ((mods & OLIVE_MOD_CTRL) && (key == 'a' || key == 'A')) {
+        g_cursor = 0; g_blink_on = true; return;
+    }
+    if ((mods & OLIVE_MOD_CTRL) && (key == 'e' || key == 'E')) {
+        g_cursor = g_in_len; g_blink_on = true; return;
+    }
+    if ((mods & OLIVE_MOD_CTRL) && (key == 'k' || key == 'K')) {
+        for (volatile usize zi = g_cursor; zi < g_in_len; zi++) ((volatile char *)g_input)[zi] = 0;
+        g_in_len = g_cursor; g_blink_on = true; return;
+    }
+    if ((mods & OLIVE_MOD_CTRL) && (key == 'w' || key == 'W')) {
+        usize p = g_cursor;
+        while (p > 0 && (g_input[p - 1] == ' ' || g_input[p - 1] == '\t')) p--;
+        while (p > 0 && g_input[p - 1] != ' ' && g_input[p - 1] != '\t' && g_input[p - 1] != '/') p--;
+        if (p < g_cursor) {
+            usize rm = g_cursor - p;
+            for (usize i = g_cursor; i < g_in_len; i++) g_input[i - rm] = g_input[i];
+            for (volatile usize zi = g_in_len - rm; zi < g_in_len; zi++) ((volatile char *)g_input)[zi] = 0;
+            g_in_len -= rm;
+            g_cursor = p;
+        }
+        g_blink_on = true;
+        return;
+    }
+    if (key == OLIVE_KEY_TAB && !(mods & (OLIVE_MOD_ALT | OLIVE_MOD_CTRL))) {
+        static PshCompleteResult s_comp;
+        static PshBuf s_comp_buf;
+        g_input[g_in_len] = 0;
+        psh_complete(&g_sh, g_input, g_cursor, &s_comp);
+        PshCompAction act = psh_complete_apply(&s_comp, g_input, sizeof(g_input), &g_in_len, &g_cursor);
+        g_blink_on = true;
+        g_scroll = 0;
+        if (act == PSH_COMP_LIST) {
+            char prompt[48];
+            psh_prompt(&g_sh, prompt, sizeof(prompt));
+            char red_in[TERM_INPUT_MAX];
+            redact_wifi_cmd(g_input, red_in, sizeof(red_in));
+            char echo[TERM_MAX_COLS]; usize ep = 0;
+            a_append(echo, &ep, sizeof(echo), prompt);
+            a_append(echo, &ep, sizeof(echo), red_in);
+            push_line(echo, 1);
+            if (g_mirror_serial) {
+                serial_write_chunked(echo, u_strlen(echo));
+                sys_debug_write(APP_CAP_CONSOLE, "\n", 1);
+            }
+            psh_complete_format_list(&s_comp, 76, &s_comp_buf);
+            term_println_c(s_comp_buf.data, 3);
+        }
+        return;
     }
     if (key == '\n' || key == '\r') {
         g_input[g_in_len] = 0;
         exec_cmd(g_input);
-        for (volatile usize zi = 0; zi < sizeof(g_input); zi++) ((volatile char *)g_input)[zi] = 0;
-        g_in_len = 0;
+        term_input_clear();
     } else if (key == '\b' || key == 127) {
-        if (g_in_len > 0) g_input[--g_in_len] = 0;
+        if (g_cursor > 0) {
+            for (usize i = g_cursor; i < g_in_len; i++) g_input[i - 1] = g_input[i];
+            g_in_len--;
+            g_cursor--;
+            g_input[g_in_len] = 0;
+            g_blink_on = true;
+        }
+    } else if (key == OLIVE_KEY_DELETE) {
+        if (g_cursor < g_in_len) {
+            for (usize i = g_cursor + 1; i < g_in_len; i++) g_input[i - 1] = g_input[i];
+            g_in_len--;
+            g_input[g_in_len] = 0;
+            g_blink_on = true;
+        }
+    } else if (key == OLIVE_KEY_LEFT) {
+        if (g_cursor > 0) g_cursor--;
+        g_blink_on = true;
+    } else if (key == OLIVE_KEY_RIGHT) {
+        if (g_cursor < g_in_len) g_cursor++;
+        g_blink_on = true;
+    } else if (key == OLIVE_KEY_HOME) {
+        g_cursor = 0; g_blink_on = true;
+    } else if (key == OLIVE_KEY_END) {
+        g_cursor = g_in_len; g_blink_on = true;
     } else if (key == OLIVE_KEY_UP && g_hist_cnt > 0) {
         if (g_hist_pos < 0) g_hist_pos = g_hist_cnt - 1;
         else if (g_hist_pos > 0) g_hist_pos--;
         a_strcpy(g_input, g_hist[g_hist_pos], sizeof(g_input));
         g_in_len = u_strlen(g_input);
+        g_cursor = g_in_len;
     } else if (key == OLIVE_KEY_DOWN && g_hist_cnt > 0) {
         if (g_hist_pos >= 0 && g_hist_pos < g_hist_cnt - 1) {
             g_hist_pos++;
             a_strcpy(g_input, g_hist[g_hist_pos], sizeof(g_input));
             g_in_len = u_strlen(g_input);
-        } else { g_hist_pos = -1; g_in_len = 0; g_input[0] = 0; }
+            g_cursor = g_in_len;
+        } else { g_hist_pos = -1; g_in_len = 0; g_cursor = 0; g_input[0] = 0; }
     } else if (key >= 0x20 && key < 0x7F && g_in_len + 1 < sizeof(g_input)) {
-        g_input[g_in_len++] = (char)key;
+        for (usize i = g_in_len; i > g_cursor; i--) g_input[i] = g_input[i - 1];
+        g_input[g_cursor++] = (char)key;
+        g_in_len++;
         g_input[g_in_len] = 0;
+        g_blink_on = true;
     }
 }
 

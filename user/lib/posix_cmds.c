@@ -2018,26 +2018,31 @@ static i32 cmd_free(PosixShell *sh, int argc, char **argv, PshBuf *out) {
 
 /* ==================== Builtin Table & Dispatcher ==================== */
 
+static const char *const k_psh_builtins[] = {
+    ":", "true", "false", "echo", "printf", "cd", "pwd", "export", "unset",
+    "env", "set", "shift", "alias", "unalias", "read", "test", "[", "expr",
+    "eval", ".", "source", "sh", "type", "which", "command", "history",
+    "clear", "sleep", "time", "exit", "return", "break", "continue",
+    "ls", "mkdir", "rmdir", "touch", "cp", "mv", "rm", "cat", "stat", "chmod",
+    "basename", "dirname", "realpath", "readlink", "find", "tree", "du", "df",
+    "cmp", "diff", "cksum",
+    "head", "tail", "wc", "grep", "egrep", "fgrep", "sed", "cut", "tr",
+    "sort", "uniq", "tee", "nl", "rev", "tac", "fold", "hexdump", "od", "xxd",
+    "strings", "seq", "yes", "xargs", "awk", "base64",
+    "uname", "hostname", "whoami", "id", "nproc", "free", "uptime", "date", "timedatectl", "tz",
+    "dmesg", "reboot", "poweroff", "shutdown",
+    "man", "apropos", "whatis", "vi", "view", "ex", "cc", "occ",
+    NULL
+};
+
+const char *const *psh_builtin_list(void) {
+    return k_psh_builtins;
+}
+
 bool psh_is_builtin_or_util(const char *name) {
     if (!name || !name[0]) return false;
-    static const char *const k_cmds[] = {
-        ":", "true", "false", "echo", "printf", "cd", "pwd", "export", "unset",
-        "env", "set", "shift", "alias", "unalias", "read", "test", "[", "expr",
-        "eval", ".", "source", "sh", "type", "which", "command", "history",
-        "clear", "sleep", "time", "exit", "return", "break", "continue",
-        "ls", "mkdir", "rmdir", "touch", "cp", "mv", "rm", "cat", "stat", "chmod",
-        "basename", "dirname", "realpath", "readlink", "find", "tree", "du", "df",
-        "cmp", "diff", "cksum",
-        "head", "tail", "wc", "grep", "egrep", "fgrep", "sed", "cut", "tr",
-        "sort", "uniq", "tee", "nl", "rev", "tac", "fold", "hexdump", "od", "xxd",
-        "strings", "seq", "yes", "xargs", "awk", "base64",
-        "uname", "hostname", "whoami", "id", "nproc", "free", "uptime", "date", "timedatectl", "tz",
-        "dmesg", "reboot", "poweroff", "shutdown",
-        "man", "apropos", "whatis", "vi", "view", "ex", "cc", "occ",
-        NULL
-    };
-    for (int i = 0; k_cmds[i]; i++) {
-        if (psh_strcmp(name, k_cmds[i]) == 0) return true;
+    for (int i = 0; k_psh_builtins[i]; i++) {
+        if (psh_strcmp(name, k_psh_builtins[i]) == 0) return true;
     }
     return false;
 }

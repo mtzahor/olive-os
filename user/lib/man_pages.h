@@ -15,6 +15,8 @@ typedef struct {
 } ManPage;
 
 const ManPage *man_find(const char *topic, u8 section);
+usize man_page_count(void);
+const ManPage *man_page_at(usize idx);
 bool man_format_page(const ManPage *pg, PshBuf *out);
 void man_render_roff(const char *src, usize len, PshBuf *out);
 

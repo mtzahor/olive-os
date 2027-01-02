@@ -132,6 +132,11 @@ REQUIRED_MARKERS = [
     "JST+0900",
     "Time zone: Asia/Jerusalem",
     "Local time:",
+    "autocomplete-ok",
+    "tab-vfs-complete-ok",
+    "tab-var-complete=/home",
+    "tab-fat32=/mnt/vol0/efi/olive/KERNEL.ELF",
+    "gpubench",
     "Shutting down...",
 ]
 
@@ -244,6 +249,14 @@ def main() -> int:
         "timedatectl",
         "date +%Z",
         "timedatectl set-timezone UTC",
+        "ech\tautocomplete-ok",
+        "mkdir -p /tmp/compdir && echo tab-vfs-complete-ok > /tmp/compdir/tabfile.txt",
+        "cat /tmp/compd\ttabf\t",
+        "echo tab-var-complete=$HOM\t",
+        "printf 'tab-fat32=%s\\n' /mnt/vol0/efi/olive/ker\t",
+        "ac\tbatt\t",
+        "gp\t\t",
+        "rm -rf /tmp/compdir",
         "open calc; open monitor; open wifi selftest; sleep 1; ls -la /etc; cat /etc/wifi.conf; cat /etc//wifi.conf; chmod 0644 /etc/wifi.conf; rm /etc/wifi.conf; echo hacked > /etc/wifi.conf; kill wifi",
         "open browser selftest; sleep 1; kill browser; open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown",
     ]

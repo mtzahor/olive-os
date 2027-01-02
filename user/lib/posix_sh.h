@@ -156,6 +156,17 @@ typedef struct {
     /* Optional Olive OS native command hook (returns >=0 exit code if handled, -1 if not) */
     i32 (*native_hook)(void *ctx, const char *raw_cmd, int argc, char **argv,
                        const PshBuf *stdin_buf, PshBuf *stdout_buf, PshBuf *stderr_buf);
+
+    /* Optional host-specific native command names (NULL-terminated array) for Tab autocomplete */
+    const char *const *native_cmds;
+
+    /* Optional host-specific argument autocomplete callback.
+     * Return true if the host owns completion for this (cmd, arg_idx) slot
+     * (suppressing default path fallback even if 0 candidates match). */
+    bool (*native_complete)(void *ctx, const char *cmd, int arg_idx,
+                            const char *prev_arg, const char *prefix,
+                            void (*add_item)(void *add_ctx, const char *text, bool is_dir, bool add_space),
+                            void *add_ctx);
 } PosixShOps;
 
 typedef struct PosixShell {
@@ -294,3 +305,38 @@ i32 psh_exec_simple_argv(PosixShell *sh, int argc, char **argv,
 i32  psh_dispatch_cmd(PosixShell *sh, const char *raw_cmd, int argc, char **argv,
                       const PshBuf *in, PshBuf *out, PshBuf *err);
 bool psh_is_builtin_or_util(const char *name);
+const char *const *psh_builtin_list(void);
+
+/* Context-aware Tab autocomplete (implemented in user/lib/posix_complete.c) */
+#define PSH_COMP_MAX      192U
+#define PSH_COMP_NAME_MAX 64U
+
+typedef struct {
+    char text[PSH_COMP_NAME_MAX];
+    bool is_dir;
+    bool add_space;
+} PshCompItem;
+
+typedef struct {
+    usize       replace_start;
+    usize       replace_end;
+    char        prefix_dir[PSH_MAX_PATH];
+    char        common[PSH_MAX_PATH];
+    char        suffix_char;
+    PshCompItem items[PSH_COMP_MAX];
+    u32         count;
+    u32         total;
+    bool        is_path;
+    bool        is_var;
+} PshCompleteResult;
+
+typedef enum {
+    PSH_COMP_NONE     = 0,
+    PSH_COMP_UNIQUE   = 1,
+    PSH_COMP_EXTENDED = 2,
+    PSH_COMP_LIST     = 3,
+} PshCompAction;
+
+void          psh_complete(PosixShell *sh, const char *line, usize cursor, PshCompleteResult *out);
+PshCompAction psh_complete_apply(const PshCompleteResult *res, char *buf, usize cap, usize *len, usize *cursor);
+void          psh_complete_format_list(const PshCompleteResult *res, usize cols, PshBuf *out);

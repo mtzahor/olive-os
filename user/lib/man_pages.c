@@ -864,6 +864,14 @@ static const ManPage g_man_pages[] = {
 
 static const usize g_man_count = sizeof(g_man_pages) / sizeof(g_man_pages[0]);
 
+usize man_page_count(void) {
+    return g_man_count;
+}
+
+const ManPage *man_page_at(usize idx) {
+    return (idx < g_man_count) ? &g_man_pages[idx] : NULL;
+}
+
 static bool alias_contains(const char *aliases, const char *topic) {
     if (!aliases || !topic || !topic[0]) return false;
     const char *p = aliases;

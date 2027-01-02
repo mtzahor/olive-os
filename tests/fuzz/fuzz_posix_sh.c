@@ -172,5 +172,26 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (g_sh.top_out.len >= PSH_IO_CAP || g_sh.top_err.len >= PSH_IO_CAP) abort();
     if (g_sh.top_out.data[g_sh.top_out.len] != 0) abort();
     if (g_sh.top_err.data[g_sh.top_err.len] != 0) abort();
+
+    static PshCompleteResult s_comp;
+    static PshBuf s_list;
+    char cbuf[1025];
+    size_t clen = n;
+    size_t ccur = n;
+    memcpy(cbuf, script, n + 1);
+    psh_complete(&g_sh, cbuf, ccur, &s_comp);
+    if (s_comp.count > PSH_COMP_MAX || s_comp.replace_start > s_comp.replace_end || s_comp.replace_end > ccur) abort();
+    (void)psh_complete_apply(&s_comp, cbuf, sizeof(cbuf), &clen, &ccur);
+    if (clen >= sizeof(cbuf) || cbuf[clen] != 0 || ccur > clen) abort();
+    psh_complete_format_list(&s_comp, 76, &s_list);
+    if (s_list.len >= PSH_IO_CAP || s_list.data[s_list.len] != 0) abort();
+
+    clen = n;
+    ccur = n / 2;
+    memcpy(cbuf, script, n + 1);
+    psh_complete(&g_sh, cbuf, ccur, &s_comp);
+    if (s_comp.count > PSH_COMP_MAX || s_comp.replace_start > s_comp.replace_end || s_comp.replace_end > ccur) abort();
+    (void)psh_complete_apply(&s_comp, cbuf, sizeof(cbuf), &clen, &ccur);
+    if (clen >= sizeof(cbuf) || cbuf[clen] != 0 || ccur > clen) abort();
     return 0;
 }

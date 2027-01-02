@@ -70,6 +70,9 @@ jobs:
       - name: Run HTML5 & CSS3 web engine host test suite
         run: make web-test
 
+      - name: Run POSIX shell autocomplete host test suite
+        run: make shell-test
+
       - name: Run time, date & time zone host test suite
         run: make time-test
 

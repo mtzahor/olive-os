@@ -36,6 +36,7 @@ ANALYZER_TARGETS = [
     ("user/lib/acpi_user.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/posix_sh.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/posix_cmds.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/lib/posix_complete.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/man_pages.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/vi_editor.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/occ.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),

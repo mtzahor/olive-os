@@ -164,6 +164,7 @@ SHELL_OBJS := \
 	$(BUILD)/user/lib/acpi_user.o \
 	$(BUILD)/user/lib/posix_sh.o \
 	$(BUILD)/user/lib/posix_cmds.o \
+	$(BUILD)/user/lib/posix_complete.o \
 	$(BUILD)/user/lib/man_pages.o \
 	$(BUILD)/user/lib/vi_editor.o \
 	$(BUILD)/user/lib/occ.o \
@@ -211,6 +212,7 @@ APPS_OBJS := \
 	$(BUILD)/user/lib/acpi_user.o \
 	$(BUILD)/user/lib/posix_sh.o \
 	$(BUILD)/user/lib/posix_cmds.o \
+	$(BUILD)/user/lib/posix_complete.o \
 	$(BUILD)/user/lib/man_pages.o \
 	$(BUILD)/user/lib/vi_editor.o \
 	$(BUILD)/user/lib/occ.o \
@@ -261,7 +263,7 @@ QEMU_FLAGS := \
 	-drive format=raw,file=$(IMAGE_OUT) \
 	-no-reboot
 
-.PHONY: all clean clean-symbols run run-headless test bootlog-test installer-test shots info fetch-fw fuzz fault-test security-audit tls-test acpi-test time-test web-test commit-stamp
+.PHONY: all clean clean-symbols run run-headless test bootlog-test installer-test shots info fetch-fw fuzz fault-test security-audit tls-test acpi-test time-test web-test shell-test commit-stamp
 
 all: $(IMAGE_OUT)
 
@@ -451,6 +453,16 @@ web-test:
 		-o $(BUILD)/tests/test_web_engine
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
 		$(BUILD)/tests/test_web_engine
+
+shell-test:
+	@mkdir -p $(BUILD)/tests
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-Iinclude -Iuser/lib -Itests/fuzz/mocks \
+		tests/test_posix_complete.c user/lib/posix_sh.c user/lib/posix_cmds.c user/lib/posix_complete.c \
+		user/lib/man_pages.c user/lib/vi_editor.c user/lib/occ.c \
+		-o $(BUILD)/tests/test_posix_complete
+	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
+		$(BUILD)/tests/test_posix_complete
 
 security-audit: $(IMAGE_OUT)
 	python3 tools/security_audit.py --sarif $(BUILD)/security-audit.sarif

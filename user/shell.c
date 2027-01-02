@@ -545,6 +545,7 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
         sout("  Docs:  man [sec] <topic>  apropos <kw>  whatis <topic>  vi/view/ex [file]  cc/occ <file.c>\n");
         sout("  POSIX: sh ls cd pwd mkdir rmdir touch cp mv rm cat grep sed awk cut tr sort uniq wc head tail\n");
         sout("         find tree df du stat chmod echo printf test [ expr env export alias unalias history base64\n");
+        sout("  Tips:  Tab autocomplete  Up/Down history\n");
     } else if (u_strcmp(c, "acpi") == 0) {
         static UAcpiState s_ac;
         if (uacpi_query(INIT_CAP_SYSINFO, &s_ac)) {
@@ -853,6 +854,37 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
     return handled ? 0 : -1;
 }
 
+static const char *const k_shell_native_cmds[] = {
+    "help", "acpi", "sysinfo", "mem", "cpus", "lspci", "usb", "caps", "ps",
+    "klog", "ramprobe", "bootlog", "lsblk", "sync", "partls", "stortest",
+    "storguardtest", "savelog", "write", "ipcbench", "fputest", "ecsectest",
+    NULL
+};
+
+static bool shell_native_complete(void *ctx, const char *cmd, int arg_idx,
+                                  const char *prev_arg, const char *prefix,
+                                  void (*add_item)(void *add_ctx, const char *text, bool is_dir, bool add_space),
+                                  void *add_ctx) {
+    (void)ctx; (void)prev_arg;
+    usize plen = u_strlen(prefix);
+    if (u_strcmp(cmd, "acpi") == 0 && arg_idx == 1) {
+        static const char *const k_acpi[] = { "info", "tables", "devices", "battery", "batdebug", NULL };
+        for (int i = 0; k_acpi[i]; i++) {
+            if (plen == 0 || psh_strncmp(k_acpi[i], prefix, plen) == 0) {
+                add_item(add_ctx, k_acpi[i], false, true);
+            }
+        }
+        return true;
+    }
+    if (u_strcmp(cmd, "storguardtest") == 0 && arg_idx == 2) {
+        if (plen == 0 || psh_strncmp("corrupt", prefix, plen) == 0) {
+            add_item(add_ctx, "corrupt", false, true);
+        }
+        return true;
+    }
+    return false;
+}
+
 static void replace_line(char *line, usize *len, const char *replacement) {
     while (*len > 0) { (*len)--; u_print("\b \b"); }
     usize i = 0;
@@ -893,6 +925,8 @@ int main(void) {
     ops.launch_vi = shell_launch_vi;
     ops.exec_elf = shell_exec_elf;
     ops.native_hook = shell_native_hook;
+    ops.native_cmds = k_shell_native_cmds;
+    ops.native_complete = shell_native_complete;
     psh_init(&g_sh, &ops);
 
     u_print("\n[SHELL] Olive Ring 3 POSIX shell online (type 'help' for commands)\n");
@@ -930,6 +964,26 @@ int main(void) {
                 continue;
             }
             if (ch == 27) { esc_state = 1; continue; }
+            if (ch == '\t') {
+                static PshCompleteResult s_comp;
+                static PshBuf s_list;
+                line[len] = 0;
+                usize old_len = len;
+                usize cur = len;
+                psh_complete(&g_sh, line, cur, &s_comp);
+                PshCompAction act = psh_complete_apply(&s_comp, line, sizeof(line), &len, &cur);
+                if (act == PSH_COMP_UNIQUE || act == PSH_COMP_EXTENDED) {
+                    while (old_len > 0) { old_len--; u_print("\b \b"); }
+                    u_print(line);
+                } else if (act == PSH_COMP_LIST) {
+                    u_print("\n");
+                    psh_complete_format_list(&s_comp, 76, &s_list);
+                    u_print(s_list.data);
+                    u_print(prompt);
+                    u_print(line);
+                }
+                continue;
+            }
             if (ch == '\n' || ch == '\r') { u_print("\n"); line[len] = 0; break; }
             if (ch == '\b' || ch == 127) {
                 if (len > 0) { len--; u_print("\b \b"); }
