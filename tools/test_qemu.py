@@ -247,7 +247,8 @@ def main() -> int:
         "/tmp/hello | grep fib | tr a-z A-Z",
         "printf 'int main(){int a[4];int *p=a;int i=0;while(i<4){p[i]=(i+1)*10;i++;}printf(\"arr=%%d\\\\n\",a[0]+a[3]);return 0;}\\n' > /tmp/arr.c",
         "cc -run /tmp/arr.c",
-        "printf '#include <stdint.h>\\nint main(){int a[4];int *p=a,*q=a;uint8_t u=200;p+=3;unsigned long x=10;x/=2;printf(\"occ-fix=%%d,%%d,%%d,%%d,%%d\\\\n\",(int)sizeof(a),(int)u,u>100,(int)(p-q),(int)x+4);return 0;}\\n' > /tmp/fix.c",
+        "printf '#include <stdint.h>\\nint main(){int a[4];int *p=a,*q=a;uint8_t u=200;p+=3;unsigned long x=10;x/=2;' > /tmp/fix.c",
+        "printf 'printf(\"occ-fix=%%d,%%d,%%d,%%d,%%d\\\\n\",(int)sizeof(a),(int)u,u>100,(int)(p-q),(int)x+4);return 0;}\\n' >> /tmp/fix.c",
         "cc -run /tmp/fix.c",
         "case foo in foo|bar) echo case-ok ;; esac",
         "echo shr=$((-8 >> 1))",
@@ -335,6 +336,9 @@ def main() -> int:
             if sent_cmds and cmd_idx < len(commands) and (time.monotonic() - last_send) > 0.38:
                 cmd_str = commands[cmd_idx]
                 waited = time.monotonic() - last_send
+                if cmd_str == "case foo in foo|bar) echo case-ok ;; esac":
+                    if not ("occ-fix=16,200,1,3,9" in full or waited > 10.0):
+                        continue
                 if cmd_str == "cc -run /home/c11_suite.c":
                     if not (("[FILES] Selftest PASS" in full and waited > 4.5) or waited > 20.0):
                         continue
