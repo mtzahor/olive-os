@@ -592,8 +592,8 @@ static OccTypeId parse_specifiers(u8 *out_storage, u16 *out_align) {
         if (k == TK_SHORT)    { base_k = TYK_SHORT; got_base = true; g_occ.tok_pos++; continue; }
         if (k == TK_INT_KW)   { if (!got_base) base_k = TYK_INT; got_base = true; g_occ.tok_pos++; continue; }
         if (k == TK_LONG)     { if (base_k != TYK_DOUBLE) base_k = TYK_LONG; got_base = true; g_occ.tok_pos++; continue; }
-        if (k == TK_FLOAT_KW) { base_k = TYK_FLOAT; got_base = true; g_occ.tok_pos++; continue; }
-        if (k == TK_DOUBLE)   { base_k = TYK_DOUBLE; got_base = true; g_occ.tok_pos++; continue; }
+        if (k == TK_FLOAT_KW) { if (!g_occ.in_runtime_compile) g_occ.uses_fp = true; base_k = TYK_FLOAT; got_base = true; g_occ.tok_pos++; continue; }
+        if (k == TK_DOUBLE)   { if (!g_occ.in_runtime_compile) g_occ.uses_fp = true; base_k = TYK_DOUBLE; got_base = true; g_occ.tok_pos++; continue; }
         if (!got_base && k == TK_IDENT) {
             i32 td = occ_find_typedef(occ_tok_str(occ_tok_cur()));
             if (td >= 0) {
@@ -798,13 +798,6 @@ static OccTypeId parse_type_name(void) {
 
 static void emit_addr_local(i32 disp) { occ_emit_lea_rbp(disp); }
 
-static void emit_value_as_xmm0(OccTypeId ty) {
-    if (!g_occ.last_in_xmm) {
-        occ_emit_convert(ty, TYID_DOUBLE);
-        g_occ.last_in_xmm = true;
-    }
-}
-
 static void emit_value_as_rax(OccTypeId ty) {
     if (g_occ.last_in_xmm) {
         occ_emit_convert(ty, TYID_LONG);
@@ -963,8 +956,8 @@ static OccTypeId parse_generic(void) {
 static OccTypeId parse_call_args(bool is_indirect, const char *fname, OccTypeId fn_sig_ty) {
     /* For indirect call, callee address is already on stack */
     u32 gp_args = 0, fp_args = 0;
-    u8 is_fp_arg[12];
-    OccTypeId arg_tys[12];
+    u8 is_fp_arg[14];
+    OccTypeId arg_tys[14];
     u32 nargs = 0;
     bool is_var = false;
     OccTypeId ret_ty = TYID_INT;
@@ -988,18 +981,37 @@ static OccTypeId parse_call_args(bool is_indirect, const char *fname, OccTypeId 
         }
     }
 
+    bool has_sret = occ_ty_is_agg(ret_ty);
+    if (has_sret) {
+        u32 ssz = occ_ty_size(ret_ty);
+        u16 sal = occ_ty_align(ret_ty);
+        if (ssz < 8) ssz = 8;
+        if (sal < 8) sal = 8;
+        while (((u32)g_occ.stack_bytes % sal) != 0) g_occ.stack_bytes++;
+        g_occ.stack_bytes += (i32)ssz;
+        if (!g_occ.in_sizeof_eval && g_occ.stack_bytes > g_occ.max_stack_bytes) {
+            g_occ.max_stack_bytes = g_occ.stack_bytes;
+        }
+        i32 sret_disp = -g_occ.stack_bytes;
+        occ_emit_lea_rbp(sret_disp);
+        occ_emit_push_rax();
+        is_fp_arg[0] = 0;
+        arg_tys[0] = TYID_VOID_PTR;
+        gp_args = 1;
+        nargs = 1;
+    }
+
     if (occ_tok_cur()->kind != TK_RPAREN) {
         for (;;) {
-            if (nargs >= 12) { occ_fail("too many call args (max 12)", occ_tok_cur()->line); break; }
+            if (nargs >= (has_sret ? 13U : 12U)) { occ_fail("too many call args (max 12)", occ_tok_cur()->line); break; }
+            u32 user_idx = nargs - (has_sret ? 1U : 0U);
             OccTypeId at = parse_assign();
-            if (fsig && nargs < fsig->nparams) {
-                OccTypeId pt = fsig->param_tys[nargs];
-                if (occ_ty_is_fp(pt) && !occ_ty_is_fp(at)) {
-                    occ_emit_convert(at, pt); at = pt; g_occ.last_in_xmm = true;
-                } else if (!occ_ty_is_fp(pt) && occ_ty_is_fp(at)) {
-                    occ_emit_convert(at, pt); at = pt; g_occ.last_in_xmm = false;
-                } else if (occ_ty_is_fp(pt) && occ_ty_is_fp(at) && pt != at) {
-                    occ_emit_convert(at, pt); at = pt; g_occ.last_in_xmm = true;
+            if (fsig && user_idx < fsig->nparams) {
+                OccTypeId pt = fsig->param_tys[user_idx];
+                if (!occ_ty_is_agg(pt)) {
+                    occ_emit_convert(at, pt);
+                    at = pt;
+                    g_occ.last_in_xmm = occ_ty_is_fp(pt);
                 }
             } else if (is_var && occ_ty_is_fp(at) && g_occ.types[at].kind == TYK_FLOAT) {
                 occ_emit_convert(at, TYID_DOUBLE);
@@ -1361,12 +1373,21 @@ static OccTypeId parse_primary(void) {
         occ_emit_mov_rax_imm(t->val);
         g_occ.last_is_const = true;
         g_occ.last_const_val = t->val;
-        if (t->flags & TKF_UNSIGNED) return (t->flags & TKF_LONG) ? TYID_ULONG : TYID_UINT;
-        if (t->flags & TKF_LONG) return TYID_LONG;
-        return ((i64)t->val >= -2147483648LL && (i64)t->val <= 2147483647LL) ? TYID_INT : TYID_LONG;
+        bool nondec = (t->flags & TKF_NONDEC) != 0;
+        if (t->flags & TKF_UNSIGNED) {
+            return ((t->flags & TKF_LONG) || t->val > 0xFFFFFFFFULL) ? TYID_ULONG : TYID_UINT;
+        }
+        if (t->flags & TKF_LONG) {
+            return (nondec && t->val > 0x7FFFFFFFFFFFFFFFULL) ? TYID_ULONG : TYID_LONG;
+        }
+        if (t->val <= 0x7FFFFFFFULL) return TYID_INT;
+        if (nondec && t->val <= 0xFFFFFFFFULL) return TYID_UINT;
+        if (t->val <= 0x7FFFFFFFFFFFFFFFULL) return TYID_LONG;
+        return TYID_ULONG;
     }
     if (t->kind == TK_FLOAT) {
         g_occ.tok_pos++;
+        if (!g_occ.in_runtime_compile) g_occ.uses_fp = true;
         bool f32 = (t->flags & TKF_F32) != 0;
         occ_emit_mov_xmm0_bits(t->val, f32);
         g_occ.last_in_xmm = true;
@@ -1562,14 +1583,32 @@ static OccTypeId parse_unary(void) {
     OccTypeId r = TYID_INT;
     if (occ_tok_match(TK_PLUS)) {
         r = parse_unary();
+        if (occ_ty_is_int(r)) r = occ_ty_promote(r);
     } else if (occ_tok_match(TK_MINUS)) {
         r = parse_unary();
-        if (occ_ty_is_fp(r)) occ_emit_neg_fp(r);
-        else { occ_emit_u8(0x48); occ_emit_u8(0xF7); occ_emit_u8(0xD8); }
+        if (occ_ty_is_fp(r)) {
+            occ_emit_neg_fp(r);
+        } else {
+            r = occ_ty_promote(r);
+            if (occ_ty_size(r) == 4 && g_occ.types[r].kind != TYK_BITINT) {
+                occ_emit_u8(0xF7); occ_emit_u8(0xD8); /* neg eax */
+                if (!occ_ty_is_unsigned(r)) { occ_emit_u8(0x48); occ_emit_u8(0x63); occ_emit_u8(0xC0); }
+            } else {
+                occ_emit_u8(0x48); occ_emit_u8(0xF7); occ_emit_u8(0xD8); /* neg rax */
+                if (g_occ.types[r].kind == TYK_BITINT) occ_emit_convert(TYID_LONG, r);
+            }
+        }
     } else if (occ_tok_match(TK_TILDE)) {
         r = parse_unary();
         emit_value_as_rax(r);
-        occ_emit_u8(0x48); occ_emit_u8(0xF7); occ_emit_u8(0xD0);
+        r = occ_ty_promote(r);
+        if (occ_ty_size(r) == 4 && g_occ.types[r].kind != TYK_BITINT) {
+            occ_emit_u8(0xF7); occ_emit_u8(0xD0); /* not eax */
+            if (!occ_ty_is_unsigned(r)) { occ_emit_u8(0x48); occ_emit_u8(0x63); occ_emit_u8(0xC0); }
+        } else {
+            occ_emit_u8(0x48); occ_emit_u8(0xF7); occ_emit_u8(0xD0); /* not rax */
+            if (g_occ.types[r].kind == TYK_BITINT) occ_emit_convert(TYID_LONG, r);
+        }
     } else if (occ_tok_match(TK_BANG)) {
         r = parse_unary();
         occ_emit_to_bool(r);
@@ -1777,12 +1816,13 @@ static OccTypeId parse_mul(void) {
             g_occ.last_in_xmm = true;
             l = c;
         } else {
-            if (!occ_try_peep_binop_imm(k, l, r, push_off)) {
+            OccTypeId c = occ_ty_usual_arith(l, r);
+            if (!occ_try_peep_binop_imm(k, c, push_off)) {
                 occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xC1); /* rcx = rhs */
                 occ_emit_pop_rax();
-                occ_emit_binop_int(k, l, r);
+                occ_emit_binop_int(k, c);
             }
-            l = occ_ty_usual_arith(l, r);
+            l = c;
             g_occ.last_in_xmm = false;
         }
     }
@@ -1815,22 +1855,24 @@ static OccTypeId parse_add(void) {
             g_occ.last_in_xmm = true;
             l = c;
         } else {
-            if (!occ_ty_is_ptr(l) && !occ_ty_is_ptr(r) &&
-                occ_try_peep_binop_imm(k, l, r, push_off)) {
-                l = occ_ty_usual_arith(l, r);
-                g_occ.last_in_xmm = false;
-                continue;
+            if (!occ_ty_is_ptr(l) && !occ_ty_is_ptr(r)) {
+                OccTypeId c = occ_ty_usual_arith(l, r);
+                if (occ_try_peep_binop_imm(k, c, push_off)) {
+                    l = c;
+                    g_occ.last_in_xmm = false;
+                    continue;
+                }
             }
             occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xC1); /* rcx = rhs */
             occ_emit_pop_rax(); /* rax = lhs */
             if (occ_ty_is_ptr(l) && !occ_ty_is_ptr(r)) {
                 u32 es = occ_ty_elem_size(occ_ty_deref(l));
                 if (es > 1) { occ_emit_u8(0x48); occ_emit_u8(0x69); occ_emit_u8(0xC9); occ_emit_i32((i32)es); }
-                occ_emit_binop_int(k, l, r);
+                occ_emit_binop_int(k, l);
             } else if (k == TK_PLUS && !occ_ty_is_ptr(l) && occ_ty_is_ptr(r)) {
                 u32 es = occ_ty_elem_size(occ_ty_deref(r));
                 if (es > 1) { occ_emit_u8(0x48); occ_emit_u8(0x69); occ_emit_u8(0xC0); occ_emit_i32((i32)es); }
-                occ_emit_binop_int(TK_PLUS, l, r);
+                occ_emit_binop_int(TK_PLUS, r);
                 l = r;
             } else if (k == TK_MINUS && occ_ty_is_ptr(l) && occ_ty_is_ptr(r)) {
                 occ_emit_u8(0x48); occ_emit_u8(0x29); occ_emit_u8(0xC8);
@@ -1842,8 +1884,9 @@ static OccTypeId parse_add(void) {
                 }
                 l = TYID_LONG;
             } else {
-                occ_emit_binop_int(k, l, r);
-                l = occ_ty_usual_arith(l, r);
+                OccTypeId c = occ_ty_usual_arith(l, r);
+                occ_emit_binop_int(k, c);
+                l = c;
             }
             g_occ.last_in_xmm = false;
         }
@@ -1857,13 +1900,14 @@ static OccTypeId parse_shift(void) {
         u8 k = occ_tok_cur()->kind;
         if (k != TK_SHL && k != TK_SHR) break;
         g_occ.tok_pos++;
+        l = occ_ty_promote(l);
         u32 push_off = g_occ.text_len;
         occ_emit_push_rax();
-        OccTypeId r = parse_add();
-        if (!occ_try_peep_binop_imm(k, l, r, push_off)) {
+        (void)parse_add();
+        if (!occ_try_peep_binop_imm(k, l, push_off)) {
             occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xC1);
             occ_emit_pop_rax();
-            occ_emit_binop_int(k, l, TYID_INT);
+            occ_emit_binop_int(k, l);
         }
     }
     return l;
@@ -1890,10 +1934,13 @@ static OccTypeId parse_rel(void) {
             } else occ_emit_convert(l, c);
             occ_emit_cmp_fp(k, c);
         } else {
+            OccTypeId c = (occ_ty_is_ptr(l) || occ_ty_is_ptr(r)) ? TYID_ULONG : occ_ty_usual_arith(l, r);
+            bool cmp32 = !occ_ty_is_ptr(c) && occ_ty_size(c) == 4 && g_occ.types[c].kind != TYK_BITINT;
             occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xC1);
             occ_emit_pop_rax();
-            occ_emit_u8(0x48); occ_emit_u8(0x39); occ_emit_u8(0xC8);
-            bool uns = occ_ty_is_unsigned(l) || occ_ty_is_unsigned(r) || occ_ty_is_ptr(l) || occ_ty_is_ptr(r);
+            if (!cmp32) occ_emit_u8(0x48);
+            occ_emit_u8(0x39); occ_emit_u8(0xC8); /* cmp eax/rax, ecx/rcx */
+            bool uns = occ_ty_is_unsigned(c) || occ_ty_is_ptr(c);
             u8 cc = uns ? ((k == TK_LT) ? 0x92 : (k == TK_LE ? 0x96 : (k == TK_GT ? 0x97 : 0x93)))
                         : ((k == TK_LT) ? 0x9C : (k == TK_LE ? 0x9E : (k == TK_GT ? 0x9F : 0x9D)));
             occ_emit_u8(0x0F); occ_emit_u8(cc); occ_emit_u8(0xC0);
@@ -1926,9 +1973,12 @@ static OccTypeId parse_eq(void) {
             } else occ_emit_convert(l, c);
             occ_emit_cmp_fp(k, c);
         } else {
+            OccTypeId c = (occ_ty_is_ptr(l) || occ_ty_is_ptr(r)) ? TYID_ULONG : occ_ty_usual_arith(l, r);
+            bool cmp32 = !occ_ty_is_ptr(c) && occ_ty_size(c) == 4 && g_occ.types[c].kind != TYK_BITINT;
             occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xC1);
             occ_emit_pop_rax();
-            occ_emit_u8(0x48); occ_emit_u8(0x39); occ_emit_u8(0xC8);
+            if (!cmp32) occ_emit_u8(0x48);
+            occ_emit_u8(0x39); occ_emit_u8(0xC8); /* cmp eax/rax, ecx/rcx */
             occ_emit_u8(0x0F); occ_emit_u8(k == TK_EQEQ ? 0x94 : 0x95); occ_emit_u8(0xC0);
             occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0xB6); occ_emit_u8(0xC0);
         }
@@ -1944,12 +1994,13 @@ static OccTypeId parse_bit(u8 op, OccTypeId (*sub)(void)) {
         u32 push_off = g_occ.text_len;
         occ_emit_push_rax();
         OccTypeId r = sub();
-        if (!occ_try_peep_binop_imm(op, l, r, push_off)) {
+        OccTypeId c = occ_ty_usual_arith(l, r);
+        if (!occ_try_peep_binop_imm(op, c, push_off)) {
             occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xC1);
             occ_emit_pop_rax();
-            occ_emit_binop_int(op, l, r);
+            occ_emit_binop_int(op, c);
         }
-        l = occ_ty_usual_arith(l, r);
+        l = c;
     }
     return l;
 }
@@ -2005,16 +2056,33 @@ static OccTypeId parse_tern(void) {
         occ_emit_u8(0x48); occ_emit_u8(0x85); occ_emit_u8(0xC0);
         u32 jelse = occ_emit_je();
         OccTypeId t1 = parse_expr();
-        bool f1 = g_occ.last_in_xmm;
         occ_tok_expect(TK_COLON, "expected ':' in ternary");
+        /* Probe t2 type so both branches convert to the exact common C type */
+        u32 sp = g_occ.tok_pos, st = g_occ.text_len, spt = g_occ.patch_cnt, sd = g_occ.data_len, ss = g_occ.peep_saved;
+        bool sf = g_occ.failed;
+        g_occ.in_sizeof_eval = true;
+        OccTypeId t2_probe = parse_tern();
+        g_occ.in_sizeof_eval = false;
+        g_occ.tok_pos = sp; g_occ.text_len = st; g_occ.patch_cnt = spt; g_occ.data_len = sd; g_occ.peep_saved = ss; g_occ.failed = sf;
+        occ_peep_barrier();
+        OccTypeId res_t = (occ_ty_is_arith(t1) && occ_ty_is_arith(t2_probe))
+                              ? occ_ty_usual_arith(t1, t2_probe)
+                              : t1;
+        if (occ_ty_is_arith(t1) && occ_ty_is_arith(res_t)) {
+            occ_emit_convert(t1, res_t);
+            g_occ.last_in_xmm = occ_ty_is_fp(res_t);
+        }
         u32 jend = occ_emit_jmp();
         occ_patch_rel32(jelse, g_occ.text_len);
         occ_peep_barrier();
         OccTypeId t2 = parse_tern();
-        if (f1 && !g_occ.last_in_xmm) { occ_emit_convert(t2, t1); g_occ.last_in_xmm = true; }
+        if (occ_ty_is_arith(t2) && occ_ty_is_arith(res_t)) {
+            occ_emit_convert(t2, res_t);
+            g_occ.last_in_xmm = occ_ty_is_fp(res_t);
+        }
         occ_patch_rel32(jend, g_occ.text_len);
         occ_peep_barrier();
-        l = (occ_ty_is_fp(t1) || occ_ty_is_fp(t2)) ? occ_ty_usual_arith(t1, t2) : t1;
+        l = res_t;
     }
     return l;
 }
@@ -2038,8 +2106,8 @@ static OccTypeId parse_assign(void) {
             if (op == TK_EQ) {
                 OccTypeId rt = parse_assign();
                 if (l_fp) {
-                    emit_value_as_xmm0(rt);
-                    if (rt != lt) occ_emit_convert(rt, lt);
+                    occ_emit_convert(rt, lt);
+                    g_occ.last_in_xmm = true;
                 } else if (occ_ty_is_agg(lt)) {
                     occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xC1); /* rcx = src addr */
                     occ_emit_pop_rax(); /* dst addr */
@@ -2047,7 +2115,8 @@ static OccTypeId parse_assign(void) {
                     g_occ.last_in_xmm = false;
                     return lt;
                 } else {
-                    emit_value_as_rax(rt);
+                    occ_emit_convert(rt, lt);
+                    g_occ.last_in_xmm = false;
                 }
             } else {
                 if (l_fp) {
@@ -2067,11 +2136,15 @@ static OccTypeId parse_assign(void) {
                     emit_value_as_rax(rt);
                     occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xC1);
                     occ_emit_pop_rax();
+                    OccTypeId cty = (op == TK_SHLEQ || op == TK_SHREQ)
+                                        ? occ_ty_promote(lt)
+                                        : (occ_ty_is_ptr(lt) ? lt : occ_ty_usual_arith(lt, rt));
                     if ((op == TK_PLUSEQ || op == TK_MINUSEQ) && occ_ty_is_ptr(lt) && !occ_ty_is_ptr(rt)) {
                         u32 es = occ_ty_elem_size(occ_ty_deref(lt));
                         if (es > 1) { occ_emit_u8(0x48); occ_emit_u8(0x69); occ_emit_u8(0xC9); occ_emit_i32((i32)es); }
                     }
-                    occ_emit_binop_int(op, lt, rt);
+                    occ_emit_binop_int(op, cty);
+                    if (!occ_ty_is_ptr(lt)) occ_emit_convert(cty, lt);
                 }
             }
             if (l_fp) {
@@ -2237,11 +2310,11 @@ static void emit_init_obj(OccTypeId ty, i32 base_rbp, u64 static_va, bool is_sta
         if (is_static) occ_emit_mov_rax_imm(static_va); else occ_emit_lea_rbp(base_rbp);
         occ_emit_memcpy_rax_from_rcx(sz);
     } else if (occ_ty_is_fp(ty)) {
-        if (!occ_ty_is_fp(rt) || rt != ty) occ_emit_convert(rt, ty);
+        occ_emit_convert(rt, ty);
         if (is_static) occ_emit_mov_rax_imm(static_va); else occ_emit_lea_rbp(base_rbp);
         occ_emit_store(ty);
     } else {
-        emit_value_as_rax(rt);
+        occ_emit_convert(rt, ty);
         occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xC1);
         if (is_static) occ_emit_mov_rax_imm(static_va); else occ_emit_lea_rbp(base_rbp);
         occ_emit_store(ty);
@@ -2692,26 +2765,40 @@ static void parse_stmt(void) {
         }
     } else if (occ_tok_match(TK_RETURN)) {
         if (g_occ.in_defer) { occ_fail("return inside defer not allowed", occ_tok_cur()->line); g_occ.depth--; return; }
+        OccTypeId fn_ret = g_occ.funcs[g_occ.cur_func_idx].ret_ty;
         bool has_val = (occ_tok_cur()->kind != TK_SEMI);
         bool is_fp_ret = false;
         OccTypeId rt = TYID_VOID;
         if (has_val) {
             rt = parse_expr();
-            is_fp_ret = occ_ty_is_fp(rt);
+            if (g_occ.has_sret) {
+                occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xC1); /* rcx = &returned_struct */
+                occ_emit_lea_rbp(g_occ.sret_rbp);
+                occ_emit_load(TYID_VOID_PTR);                          /* rax = sret_ptr */
+                occ_emit_memcpy_rax_from_rcx(occ_ty_size(fn_ret));
+                is_fp_ret = false;
+            } else {
+                occ_emit_convert(rt, fn_ret);
+                is_fp_ret = occ_ty_is_fp(fn_ret);
+                g_occ.last_in_xmm = is_fp_ret;
+            }
         }
         occ_tok_expect(TK_SEMI, "expected ';' after return");
         if (g_occ.defer_cnt > 0) {
-            /* Save return value across deferred cleanup statements */
-            if (has_val) {
+            if (has_val && !g_occ.has_sret) {
                 if (is_fp_ret) occ_emit_push_xmm0(); else occ_emit_push_rax();
             }
             emit_defers_down_to(1);
-            if (has_val) {
+            if (has_val && !g_occ.has_sret) {
                 if (is_fp_ret) {
                     occ_emit_pop_rax();
                     occ_emit_u8(0x66); occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0x6E); occ_emit_u8(0xC0);
                 } else occ_emit_pop_rax();
             }
+        }
+        if (g_occ.has_sret) {
+            occ_emit_lea_rbp(g_occ.sret_rbp);
+            occ_emit_load(TYID_VOID_PTR);
         }
         if (g_occ.ret_patch_cnt < OCC_MAX_LOOP_JMP) {
             g_occ.ret_patches[g_occ.ret_patch_cnt++] = occ_emit_jmp();
@@ -3007,12 +3094,39 @@ static void parse_top(void) {
             }
         }
 
-        /* Spill params into local stack slots (SysV GP + XMM + stack overflow) */
+        /* Spill params into local stack slots (SysV GP + XMM + sret + stack overflow) */
+        g_occ.has_sret = occ_ty_is_agg(ret_ty);
+        g_occ.sret_rbp = 0;
         u32 gp_i = 0, fp_i = 0, stack_arg_idx = 0;
+        if (g_occ.has_sret) {
+            g_occ.stack_bytes += 8;
+            if (g_occ.stack_bytes > g_occ.max_stack_bytes) g_occ.max_stack_bytes = g_occ.stack_bytes;
+            g_occ.sret_rbp = -g_occ.stack_bytes;
+            occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xBD); occ_emit_i32(g_occ.sret_rbp); /* mov [rbp+sret], rdi */
+            gp_i = 1;
+        }
         for (u32 i = 0; i < nparams; i++) {
             alloc_local_slot(pnames[i][0] ? pnames[i] : "__arg", ptys[i], 8);
             i32 disp = g_occ.locals[g_occ.local_cnt - 1].rbp_off;
-            if (occ_ty_is_fp(ptys[i])) {
+            if (occ_ty_is_agg(ptys[i])) {
+                occ_emit_u8(0x51); /* push rcx (preserve param #3 across rep movsb) */
+                switch (gp_i) {
+                case 0: occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xF9); break; /* mov rcx, rdi */
+                case 1: occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xF1); break; /* mov rcx, rsi */
+                case 2: occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xD1); break; /* mov rcx, rdx */
+                case 3: break; /* already in rcx */
+                case 4: occ_emit_u8(0x4C); occ_emit_u8(0x89); occ_emit_u8(0xC1); break; /* mov rcx, r8 */
+                case 5: occ_emit_u8(0x4C); occ_emit_u8(0x89); occ_emit_u8(0xC9); break; /* mov rcx, r9 */
+                default:
+                    occ_emit_u8(0x48); occ_emit_u8(0x8B); occ_emit_u8(0x8D); occ_emit_i32(16 + (i32)stack_arg_idx * 8);
+                    stack_arg_idx++;
+                    break;
+                }
+                occ_emit_lea_rbp(disp);
+                occ_emit_memcpy_rax_from_rcx(occ_ty_size(ptys[i]));
+                occ_emit_u8(0x59); /* pop rcx */
+                gp_i++;
+            } else if (occ_ty_is_fp(ptys[i])) {
                 bool f32 = (g_occ.types[ptys[i]].kind == TYK_FLOAT);
                 if (fp_i < 8) {
                     occ_emit_u8(f32 ? 0xF3 : 0xF2); occ_emit_u8(0x0F); occ_emit_u8(0x11);
@@ -3254,6 +3368,11 @@ bool occ_compile(PosixShell *sh, const char *src, usize src_len,
 }
 
 static u8 g_cc_elf_buf[OCC_MAX_ELF];
+
+u8 *occ_shared_elf_buf(usize *out_cap) {
+    if (out_cap) *out_cap = sizeof(g_cc_elf_buf);
+    return g_cc_elf_buf;
+}
 
 i32 occ_cmd_cc(PosixShell *sh, int argc, char **argv, PshBuf *out, PshBuf *err) {
     OccOptions opts;

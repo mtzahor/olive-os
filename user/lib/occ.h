@@ -58,4 +58,5 @@ bool occ_preprocess_only(PosixShell *sh, const char *src, usize src_len,
 bool occ_compile(PosixShell *sh, const char *src, usize src_len,
                  u8 *elf_out, usize elf_cap, OccResult *res);
 bool occ_validate_elf(const u8 *elf, usize len);
+u8  *occ_shared_elf_buf(usize *out_cap);
 i32  occ_cmd_cc(PosixShell *sh, int argc, char **argv, PshBuf *out, PshBuf *err);

@@ -54,10 +54,72 @@ static void expect_fail(const char *label, const char *src, const OccOptions *op
     }
 }
 
-int main(void) {
+static int cli_compile(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s --compile <in.c> <out.elf> [-std=c11|c23|c2y] [-O0|-O1|-O2]\n", argv[0]);
+        return 2;
+    }
+    const char *in_path = argv[2];
+    const char *out_path = argv[3];
+    OccOptions o;
+    memset(&o, 0, sizeof(o));
+    o.std_ver = OCC_STD_C2Y;
+    o.opt_level = 1;
+    o.src_name = in_path;
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "-std=c11") == 0) o.std_ver = OCC_STD_C11;
+        else if (strcmp(argv[i], "-std=c23") == 0) o.std_ver = OCC_STD_C23;
+        else if (strcmp(argv[i], "-std=c2y") == 0 || strcmp(argv[i], "-std=c26") == 0) o.std_ver = OCC_STD_C2Y;
+        else if (strcmp(argv[i], "-O0") == 0) o.opt_level = 0;
+        else if (strcmp(argv[i], "-O1") == 0) o.opt_level = 1;
+        else if (strcmp(argv[i], "-O2") == 0) o.opt_level = 2;
+        else {
+            fprintf(stderr, "unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    FILE *fi = fopen(in_path, "rb");
+    if (!fi) { perror(in_path); return 1; }
+    fseek(fi, 0, SEEK_END);
+    long fsz = ftell(fi);
+    fseek(fi, 0, SEEK_SET);
+    if (fsz <= 0 || fsz > 262144L) { fclose(fi); fprintf(stderr, "invalid input size: %ld\n", fsz); return 1; }
+    char *src = (char *)malloc((size_t)fsz + 1);
+    if (!src) { fclose(fi); return 1; }
+    size_t nr = fread(src, 1, (size_t)fsz, fi);
+    fclose(fi);
+    src[nr] = 0;
+
+    OccResult res;
+    bool ok = occ_compile_ex(&g_sh, src, nr, &o, g_elf, sizeof(g_elf), &res);
+    free(src);
+    if (!ok) {
+        fprintf(stderr, "occ error: %s\n", res.err);
+        return 1;
+    }
+    if (!occ_validate_elf(g_elf, res.elf_len)) {
+        fprintf(stderr, "occ produced invalid ELF\n");
+        return 1;
+    }
+    FILE *fo = fopen(out_path, "wb");
+    if (!fo) { perror(out_path); return 1; }
+    size_t nw = fwrite(g_elf, 1, res.elf_len, fo);
+    fclose(fo);
+    if (nw != res.elf_len) {
+        fprintf(stderr, "short write to %s\n", out_path);
+        return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
     memset(&g_sh, 0, sizeof(g_sh));
     g_sh.ops.fs_read = mock_fs_read;
     strcpy(g_sh.cwd, "/");
+
+    if (argc >= 2 && strcmp(argv[1], "--compile") == 0) {
+        return cli_compile(argc, argv);
+    }
 
     /* 1. Minimal hello world stays < 8192B (RAMFS limit) */
     OccResult r_hello;

@@ -117,6 +117,12 @@ typedef struct {
     char             prompt_buf[64];
     usize            prompt_len;
 
+    /* Transfer & verification buffers (in VMO-backed state, not .bss) */
+    u8               io_buf[8192];
+    u8               ver_buf[8192];
+    bool             test_fail_flush;
+    bool             test_fail_verify;
+
     /* Double-click tracking & misc */
     u64              last_click_ns;
     i32              last_click_idx;
@@ -722,6 +728,10 @@ static void f_close_tab(i32 idx) {
 
 /* ---------- File & Folder Operations ---------- */
 
+static bool f_path_exists(i32 vol_id, const char *path, bool *out_is_dir, u32 *out_size, u16 *out_mode);
+static bool f_pick_copy_name(i32 vol_id, const char *dir, const char *orig_name,
+                             char *dst_out, usize dst_cap);
+
 static void f_open_in_notes(const FilesItem *it) {
     FilesTab *t = f_tab();
     if (!it || it->is_dir) return;
@@ -739,12 +749,114 @@ static void f_open_in_notes(const FilesItem *it) {
         return;
     }
     if (!g_fs->prev_bin && !g_fs->prev_restricted && g_fs->prev_len > 0) {
-        if (rpc_fs_write(it->name, (const char *)g_fs->prev_buf, (usize)g_fs->prev_len) == OLIVE_OK) {
-            (void)rpc_fs_chmod(it->name, 0666);
-            app_open_app(APP_NOTES, it->name);
+        char dst[FILES_PATH_MAX];
+        f_join_path("/", it->name, dst, sizeof(dst));
+        if (f_path_exists(-1, dst, NULL, NULL, NULL)) {
+            if (!f_pick_copy_name(-1, "/", it->name, dst, sizeof(dst))) {
+                app_toast("Copy exists in RAMFS (not overwritten)");
+                return;
+            }
+        }
+        const char *rel = f_ramfs_rel(dst);
+        if (rpc_fs_write(rel, (const char *)g_fs->prev_buf, (usize)g_fs->prev_len) == OLIVE_OK) {
+            (void)rpc_fs_chmod(rel, 0666);
+            app_open_app(APP_NOTES, rel);
             app_toast("Opened copy in RAMFS");
         }
     }
+}
+
+static bool f_path_same(i32 vol_a, const char *pa, i32 vol_b, const char *pb) {
+    if (vol_a != vol_b) return false;
+    if (vol_a < 0) return u_strcmp(pa, pb) == 0;
+    return f_strcasecmp(pa, pb) == 0;
+}
+
+static i64 f_stat_fat32(u32 vol_id, const char *path, OliveDirEntry *out) {
+    if (!g_shm->has_sysinfo || !path || !out) return OLIVE_ERR_ACCESS;
+    OliveStorStatReq req;
+    a_memset(&req, 0, sizeof(req));
+    req.vol_id = vol_id;
+    req.entry_ptr = (u64)out;
+    a_strcpy(req.path, path, sizeof(req.path));
+    return sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_STAT, (u64)&req);
+}
+
+static i64 f_read_fat32_chunk(u32 vol_id, const char *path, u32 offset, u8 *buf, u32 len) {
+    if (!g_shm->has_sysinfo || !path || !buf) return OLIVE_ERR_ACCESS;
+    OliveStorReadReq req;
+    a_memset(&req, 0, sizeof(req));
+    req.vol_id = vol_id;
+    req.offset = offset;
+    req.max_len = len;
+    req.buf_ptr = (u64)buf;
+    a_strcpy(req.path, path, sizeof(req.path));
+    return sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&req);
+}
+
+static bool f_path_exists(i32 vol_id, const char *path, bool *out_is_dir, u32 *out_size, u16 *out_mode) {
+    if (out_is_dir) *out_is_dir = false;
+    if (out_size) *out_size = 0;
+    if (out_mode) *out_mode = 0;
+    if (!path || !path[0]) return false;
+    if (vol_id < 0) {
+        const char *rel = f_ramfs_rel(path);
+        if (!rel[0]) {
+            if (out_is_dir) *out_is_dir = true;
+            return true;
+        }
+        i32 cnt = rpc_fs_list_ex(g_fs->ramfs_raw, RAMFS_MAX_FILES);
+        if (cnt < 0) return false;
+        g_fs->ramfs_raw_cnt = cnt;
+        for (i32 i = 0; i < cnt; i++) {
+            if (u_strcmp(g_fs->ramfs_raw[i].name, rel) == 0) {
+                if (out_is_dir) *out_is_dir = ((g_fs->ramfs_raw[i].flags & RAMFS_FLAG_DIR) != 0);
+                if (out_size) *out_size = g_fs->ramfs_raw[i].size;
+                if (out_mode) *out_mode = g_fs->ramfs_raw[i].mode;
+                return true;
+            }
+        }
+        return false;
+    }
+    OliveDirEntry ent;
+    a_memset(&ent, 0, sizeof(ent));
+    if (f_stat_fat32((u32)vol_id, path, &ent) == OLIVE_OK) {
+        if (out_is_dir) *out_is_dir = (ent.is_dir != 0);
+        if (out_size) *out_size = ent.size;
+        if (out_mode) *out_mode = 0644;
+        return true;
+    }
+    return false;
+}
+
+static bool f_pick_copy_name(i32 vol_id, const char *dir, const char *orig_name,
+                             char *dst_out, usize dst_cap) {
+    for (u32 n = 1; n <= 99; n++) {
+        char alt[FILES_NAME_MAX];
+        usize ap = 0;
+        a_append(alt, &ap, sizeof(alt), "copy");
+        if (n >= 2) ap += a_fmt_u64(alt + ap, sizeof(alt) - ap, (u64)n);
+        a_append(alt, &ap, sizeof(alt), "_");
+        a_append(alt, &ap, sizeof(alt), orig_name);
+        if (ap >= FILES_NAME_MAX - 1) return false;
+        char cand[FILES_PATH_MAX];
+        f_join_path(dir, alt, cand, sizeof(cand));
+        if (vol_id < 0 && u_strlen(f_ramfs_rel(cand)) >= RAMFS_MAX_NAME) return false;
+        if (!f_path_exists(vol_id, cand, NULL, NULL, NULL)) {
+            a_strcpy(dst_out, cand, dst_cap);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool f_verify_ramfs_copy(const char *dst_rel, const u8 *expected, u32 expected_len) {
+    i64 vgot = rpc_fs_read(dst_rel, (char *)g_fs->ver_buf, RAMFS_MAX_FILE_SZ);
+    if (vgot != (i64)expected_len) return false;
+    for (u32 i = 0; i < expected_len; i++) {
+        if (g_fs->ver_buf[i] != expected[i]) return false;
+    }
+    return true;
 }
 
 static bool f_create_dir(const char *name) {
@@ -778,6 +890,10 @@ static bool f_create_file(const char *name) {
     if (!f_vol_writable(t->src_vol)) { app_toast("Volume is read-only"); return false; }
     char fp[FILES_PATH_MAX];
     f_join_path(t->path, name, fp, sizeof(fp));
+    if (f_path_exists(t->src_vol, fp, NULL, NULL, NULL)) {
+        app_toast("File already exists");
+        return false;
+    }
     const char *body = "New Olive OS document.\n";
     if (t->src_vol < 0) {
         if (rpc_fs_write(f_ramfs_rel(fp), body, u_strlen(body)) == OLIVE_OK) {
@@ -808,10 +924,18 @@ static bool f_rename_selected(const char *new_name) {
     char dst[FILES_PATH_MAX];
     f_join_path(t->path, new_name, dst, sizeof(dst));
     if (u_strcmp(dst, it.full_path) == 0) return true;
+    if (!f_path_same(t->src_vol, it.full_path, t->src_vol, dst) &&
+        f_path_exists(t->src_vol, dst, NULL, NULL, NULL)) {
+        app_toast("Destination exists (not overwritten)");
+        return false;
+    }
 
     if (t->src_vol >= 0) {
         if (rpc_stor_rename((u32)t->src_vol, it.full_path, dst) == OLIVE_OK) {
-            (void)rpc_stor_sync((u32)t->src_vol, 0);
+            if (rpc_stor_sync((u32)t->src_vol, 0) != OLIVE_OK) {
+                app_toast("Rename flush failed");
+                return false;
+            }
             f_refresh();
             app_toast("Renamed on FAT32");
             return true;
@@ -824,14 +948,24 @@ static bool f_rename_selected(const char *new_name) {
         app_toast("Rename directory: move files manually");
         return false;
     }
-    static char tmp[RAMFS_MAX_FILE_SZ + 1];
-    i64 got = rpc_fs_read(f_ramfs_rel(it.full_path), tmp, sizeof(tmp));
+    i64 got = rpc_fs_read(f_ramfs_rel(it.full_path), (char *)g_fs->io_buf, RAMFS_MAX_FILE_SZ);
     if (got < 0) { app_toast("Permission denied"); return false; }
-    if (rpc_fs_write_mode(f_ramfs_rel(dst), tmp, (usize)got, it.mode ? it.mode : 0644) != OLIVE_OK) {
+    if (rpc_fs_write_mode(f_ramfs_rel(dst), (const char *)g_fs->io_buf, (usize)got,
+                          it.mode ? it.mode : 0644) != OLIVE_OK) {
         app_toast("Rename failed");
         return false;
     }
-    (void)rpc_fs_remove(f_ramfs_rel(it.full_path));
+    if (g_fs->test_fail_flush || g_fs->test_fail_verify ||
+        !f_verify_ramfs_copy(f_ramfs_rel(dst), g_fs->io_buf, (u32)got)) {
+        (void)rpc_fs_remove(f_ramfs_rel(dst));
+        app_toast("Rename verify failed - source kept");
+        return false;
+    }
+    if (rpc_fs_remove(f_ramfs_rel(it.full_path)) != OLIVE_OK) {
+        app_toast("Renamed copy kept; source remove failed");
+        f_refresh();
+        return false;
+    }
     f_refresh();
     app_toast("Renamed file");
     return true;
@@ -853,58 +987,191 @@ static void f_copy_clip(bool is_cut) {
     app_toast(is_cut ? "Cut to clipboard" : "Copied to clipboard");
 }
 
-static bool f_paste_clip(void) {
-    if (!g_fs->clip.valid || g_fs->clip.is_dir) return false;
-    FilesTab *t = f_tab();
-    if (!f_vol_writable(t->src_vol)) { app_toast("Destination is read-only"); return false; }
-
-    static u8 buf[RAMFS_MAX_FILE_SZ + 1];
-    i64 got = -1;
-    if (g_fs->clip.src_vol < 0) {
-        got = rpc_fs_read(f_ramfs_rel(g_fs->clip.full_path), (char *)buf, sizeof(buf));
-        if (got < 0) { app_toast("Permission denied"); return false; }
-    } else if (g_shm->has_sysinfo) {
-        OliveStorReadReq req;
-        a_memset(&req, 0, sizeof(req));
-        req.vol_id = (u32)g_fs->clip.src_vol;
-        req.offset = 0;
-        req.max_len = RAMFS_MAX_FILE_SZ;
-        req.buf_ptr = (u64)buf;
-        a_strcpy(req.path, g_fs->clip.full_path, sizeof(req.path));
-        got = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&req);
-        if (got < 0) { app_toast("Read failed"); return false; }
-    }
+static bool f_transfer_file(i32 src_vol, const char *src_path, const char *src_name,
+                            i32 dst_vol, const char *dst_dir, bool is_cut) {
+    if (!f_vol_writable(dst_vol)) { app_toast("Destination is read-only"); return false; }
 
     char dst[FILES_PATH_MAX];
-    f_join_path(t->path, g_fs->clip.name, dst, sizeof(dst));
-    if (u_strcmp(dst, g_fs->clip.full_path) == 0 && t->src_vol == g_fs->clip.src_vol) {
-        char alt[FILES_NAME_MAX]; usize ap = 0;
-        a_append(alt, &ap, sizeof(alt), "copy_");
-        a_append(alt, &ap, sizeof(alt), g_fs->clip.name);
-        f_join_path(t->path, alt, dst, sizeof(dst));
+    f_join_path(dst_dir, src_name, dst, sizeof(dst));
+    if (f_path_same(src_vol, src_path, dst_vol, dst)) {
+        if (is_cut) {
+            g_fs->clip.valid = false;
+            app_toast("Already in this folder");
+            return true;
+        }
+        if (!f_pick_copy_name(dst_vol, dst_dir, src_name, dst, sizeof(dst))) {
+            app_toast("Destination exists (not overwritten)");
+            return false;
+        }
+    } else if (f_path_exists(dst_vol, dst, NULL, NULL, NULL)) {
+        app_toast("Destination exists (not overwritten)");
+        return false;
     }
 
-    bool wok = false;
-    if (t->src_vol < 0) {
-        wok = (rpc_fs_write(f_ramfs_rel(dst), (const char *)buf, (usize)got) == OLIVE_OK);
+    /* Inspect source type, size, and mode before writing anything */
+    bool src_is_dir = false;
+    u32 src_size = 0;
+    u16 src_mode = 0644;
+    if (src_vol < 0) {
+        if (!f_path_exists(-1, src_path, &src_is_dir, NULL, &src_mode) || src_is_dir) {
+            app_toast("Source unavailable");
+            return false;
+        }
+        i64 got = rpc_fs_read(f_ramfs_rel(src_path), (char *)g_fs->io_buf, RAMFS_MAX_FILE_SZ);
+        if (got < 0) { app_toast("Permission denied"); return false; }
+        src_size = (u32)got;
     } else {
-        wok = (rpc_stor_write((u32)t->src_vol, dst, 0, buf, (u32)got,
-                              OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) >= 0);
-        if (wok) (void)rpc_stor_sync((u32)t->src_vol, 0);
+        OliveDirEntry st;
+        a_memset(&st, 0, sizeof(st));
+        if (f_stat_fat32((u32)src_vol, src_path, &st) != OLIVE_OK || st.is_dir) {
+            app_toast("Source stat failed");
+            return false;
+        }
+        src_size = st.size;
+        src_mode = 0644;
     }
-    if (!wok) { app_toast("Paste failed"); return false; }
 
-    if (g_fs->clip.is_cut) {
-        if (g_fs->clip.src_vol < 0) (void)rpc_fs_remove(f_ramfs_rel(g_fs->clip.full_path));
-        else {
-            (void)rpc_stor_unlink((u32)g_fs->clip.src_vol, g_fs->clip.full_path);
-            (void)rpc_stor_sync((u32)g_fs->clip.src_vol, 0);
+    if (dst_vol < 0) {
+        if (src_size > RAMFS_MAX_FILE_SZ) {
+            app_toast("Too large for RAMFS (max 8 KiB)");
+            return false;
+        }
+        if (u_strlen(f_ramfs_rel(dst)) >= RAMFS_MAX_NAME) {
+            app_toast("Destination name too long");
+            return false;
+        }
+    }
+
+    bool dst_created = false;
+    const char *fail_msg = "Copy failed - source kept";
+
+    /* Stream the entire file into destination in 8 KiB chunks */
+    if (dst_vol < 0) {
+        if (src_vol >= 0 && src_size > 0) {
+            i64 got = f_read_fat32_chunk((u32)src_vol, src_path, 0, g_fs->io_buf, src_size);
+            if (got != (i64)src_size) { fail_msg = "Read failed - source kept"; goto fail_cleanup; }
+        }
+        if (rpc_fs_write_mode(f_ramfs_rel(dst), (const char *)g_fs->io_buf,
+                              (usize)src_size, src_mode ? src_mode : 0644) != OLIVE_OK) {
+            goto fail_cleanup;
+        }
+        dst_created = true;
+    } else {
+        if (src_size == 0) {
+            if (rpc_stor_write((u32)dst_vol, dst, 0, g_fs->io_buf, 0,
+                               OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != 0) {
+                goto fail_cleanup;
+            }
+            dst_created = true;
+        } else {
+            for (u32 off = 0; off < src_size; ) {
+                u32 chunk = src_size - off;
+                if (chunk > 8192U) chunk = 8192U;
+                const u8 *wp = g_fs->io_buf;
+                if (src_vol >= 0) {
+                    i64 rg = f_read_fat32_chunk((u32)src_vol, src_path, off, g_fs->io_buf, chunk);
+                    if (rg != (i64)chunk) { fail_msg = "Read failed - source kept"; goto fail_cleanup; }
+                } else {
+                    wp = g_fs->io_buf + off;
+                }
+                u32 wflags = (off == 0) ? (OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) : 0U;
+                i64 wg = rpc_stor_write((u32)dst_vol, dst, off, wp, chunk, wflags);
+                if (wg != (i64)chunk) goto fail_cleanup;
+                dst_created = true;
+                off += chunk;
+            }
+        }
+    }
+
+    /* Flush destination before verification or deleting source */
+    if (g_fs->test_fail_flush) {
+        fail_msg = "Flush failed - source kept";
+        goto fail_cleanup;
+    }
+    if (dst_vol >= 0 && rpc_stor_sync((u32)dst_vol, 0) != OLIVE_OK) {
+        fail_msg = "Flush failed - source kept";
+        goto fail_cleanup;
+    }
+
+    /* Verify destination size and full byte-for-byte content */
+    if (g_fs->test_fail_verify) {
+        fail_msg = "Verify failed - source kept";
+        goto fail_cleanup;
+    }
+    if (dst_vol < 0) {
+        if (!f_verify_ramfs_copy(f_ramfs_rel(dst), g_fs->io_buf, src_size)) {
+            fail_msg = "Verify failed - source kept";
+            goto fail_cleanup;
+        }
+    } else {
+        OliveDirEntry dst_st;
+        a_memset(&dst_st, 0, sizeof(dst_st));
+        if (f_stat_fat32((u32)dst_vol, dst, &dst_st) != OLIVE_OK ||
+            dst_st.is_dir || dst_st.size != src_size) {
+            fail_msg = "Verify failed - source kept";
+            goto fail_cleanup;
+        }
+        for (u32 off = 0; off < src_size; ) {
+            u32 chunk = src_size - off;
+            if (chunk > 8192U) chunk = 8192U;
+            i64 dg = f_read_fat32_chunk((u32)dst_vol, dst, off, g_fs->ver_buf, chunk);
+            if (dg != (i64)chunk) { fail_msg = "Verify failed - source kept"; goto fail_cleanup; }
+            const u8 *sp = g_fs->io_buf;
+            if (src_vol >= 0) {
+                i64 sg = f_read_fat32_chunk((u32)src_vol, src_path, off, g_fs->io_buf, chunk);
+                if (sg != (i64)chunk) { fail_msg = "Verify failed - source kept"; goto fail_cleanup; }
+            } else {
+                sp = g_fs->io_buf + off;
+            }
+            for (u32 i = 0; i < chunk; i++) {
+                if (sp[i] != g_fs->ver_buf[i]) {
+                    fail_msg = "Verify failed - source kept";
+                    goto fail_cleanup;
+                }
+            }
+            off += chunk;
+        }
+    }
+
+    /* Delete source ONLY AFTER full stream, flush, and content verification succeed */
+    if (is_cut) {
+        bool rm_ok = false;
+        if (src_vol < 0) {
+            rm_ok = (rpc_fs_remove(f_ramfs_rel(src_path)) == OLIVE_OK);
+        } else {
+            rm_ok = (rpc_stor_unlink((u32)src_vol, src_path) == OLIVE_OK &&
+                     rpc_stor_sync((u32)src_vol, 0) == OLIVE_OK);
+        }
+        if (!rm_ok) {
+            f_refresh();
+            app_toast("Verified copy saved; source delete failed");
+            return false;
         }
         g_fs->clip.valid = false;
     }
+
     f_refresh();
-    app_toast(g_fs->clip.is_cut ? "Moved file" : "Pasted file");
+    app_toast(is_cut ? "Moved & verified file" : "Copied & verified file");
     return true;
+
+fail_cleanup:
+    if (dst_created) {
+        if (dst_vol < 0) (void)rpc_fs_remove(f_ramfs_rel(dst));
+        else {
+            (void)rpc_stor_unlink((u32)dst_vol, dst);
+            (void)rpc_stor_sync((u32)dst_vol, 0);
+        }
+    }
+    f_refresh();
+    app_toast(fail_msg);
+    return false;
+}
+
+static bool f_paste_clip(void) {
+    if (!g_fs->clip.valid || g_fs->clip.is_dir) return false;
+    FilesTab *t = f_tab();
+    return f_transfer_file(g_fs->clip.src_vol, g_fs->clip.full_path, g_fs->clip.name,
+                           t->src_vol, t->path, g_fs->clip.is_cut);
 }
 
 static void f_delete_selected(void) {
@@ -943,7 +1210,8 @@ static void f_run_selftest(void) {
     f_tab()->view_mode = FILES_VIEW_COLUMNS;
     f_refresh();
     if (!(g_fs->parent_cnt > 0 && g_fs->tree_cnt >= 2)) fail_mask |= (1U << 2);
-    /* 2. Mkdir, create, copy, rename, delete inside /tmp/filestest */
+
+    /* 2. Mkdir, create, non-overwriting copy/rename, flush/verify fail safety in /tmp/filestest */
     f_navigate(-1, "/tmp", true);
     if (!f_create_dir("filestest")) fail_mask |= (1U << 3);
     f_navigate(-1, "/tmp/filestest", true);
@@ -952,8 +1220,46 @@ static void f_run_selftest(void) {
     if (f_tab()->sel < 0) fail_mask |= (1U << 5);
     f_copy_clip(false);
     if (!f_paste_clip()) fail_mask |= (1U << 6);
+    /* Second copy in same dir must create copy2_alpha.txt, never overwrite copy_alpha.txt */
+    if (!f_paste_clip()) fail_mask |= (1U << 9);
+    if (!f_path_exists(-1, "/tmp/filestest/copy_alpha.txt", NULL, NULL, NULL) ||
+        !f_path_exists(-1, "/tmp/filestest/copy2_alpha.txt", NULL, NULL, NULL)) {
+        fail_mask |= (1U << 9);
+    }
+    /* Rename onto existing file must fail and keep both */
     f_tab()->sel = f_find_item_named(g_fs->items, g_fs->item_cnt, "alpha.txt");
+    if (f_rename_selected("copy_alpha.txt")) fail_mask |= (1U << 10);
     if (!f_rename_selected("beta.txt")) fail_mask |= (1U << 7);
+
+    /* Cross-dir overwrite refusal + simulated flush/verify failure keep source intact */
+    if (!f_create_dir("sub")) fail_mask |= (1U << 11);
+    if (rpc_fs_write("tmp/filestest/sub/beta.txt", "KEEP", 4) != OLIVE_OK) fail_mask |= (1U << 11);
+    f_tab()->sel = f_find_item_named(g_fs->items, g_fs->item_cnt, "beta.txt");
+    f_copy_clip(true);
+    f_navigate(-1, "/tmp/filestest/sub", true);
+    if (f_paste_clip()) fail_mask |= (1U << 12); /* must refuse overwrite */
+    if (!f_path_exists(-1, "/tmp/filestest/beta.txt", NULL, NULL, NULL)) fail_mask |= (1U << 12);
+    char keep_chk[16];
+    i64 kr = rpc_fs_read("tmp/filestest/sub/beta.txt", keep_chk, sizeof(keep_chk));
+    if (kr != 4 || u_strcmp(keep_chk, "KEEP") != 0) fail_mask |= (1U << 12);
+    if (rpc_fs_remove("tmp/filestest/sub/beta.txt") != OLIVE_OK) fail_mask |= (1U << 12);
+
+    g_fs->test_fail_flush = true;
+    if (f_paste_clip()) fail_mask |= (1U << 13);
+    g_fs->test_fail_flush = false;
+    if (!f_path_exists(-1, "/tmp/filestest/beta.txt", NULL, NULL, NULL) ||
+        f_path_exists(-1, "/tmp/filestest/sub/beta.txt", NULL, NULL, NULL)) fail_mask |= (1U << 13);
+
+    g_fs->test_fail_verify = true;
+    if (f_paste_clip()) fail_mask |= (1U << 14);
+    g_fs->test_fail_verify = false;
+    if (!f_path_exists(-1, "/tmp/filestest/beta.txt", NULL, NULL, NULL) ||
+        f_path_exists(-1, "/tmp/filestest/sub/beta.txt", NULL, NULL, NULL)) fail_mask |= (1U << 14);
+
+    if (!f_paste_clip()) fail_mask |= (1U << 15); /* real move succeeds */
+    if (f_path_exists(-1, "/tmp/filestest/beta.txt", NULL, NULL, NULL) ||
+        !f_path_exists(-1, "/tmp/filestest/sub/beta.txt", NULL, NULL, NULL)) fail_mask |= (1U << 15);
+
     /* 3. Cross-process mode 0600 check for SSH private key if present */
     for (i32 i = 0; i < g_fs->ramfs_raw_cnt; i++) {
         if (u_strcmp(g_fs->ramfs_raw[i].name, "home/.ssh/id_ed25519") == 0) {
@@ -965,21 +1271,102 @@ static void f_run_selftest(void) {
             break;
         }
     }
-    /* 4. Cleanup */
-    (void)rpc_fs_remove("tmp/filestest/beta.txt");
+
+    /* 4. Disposable FAT32 24 KiB streaming copy/move/verify/no-overwrite test */
+    bool fat_tested = false;
+    if (g_shm->has_sysinfo && sys_storage_info(APP_CAP_SYSINFO, &g_fs->stor) == OLIVE_OK) {
+        i32 tvol = -1;
+        for (u32 vi = 0; vi < g_fs->stor.vol_count; vi++) {
+            if (g_fs->stor.vols[vi].read_only) continue;
+            char tag[48]; a_memset(tag, 0, sizeof(tag));
+            i64 tn = f_read_fat32_chunk(vi, "/FILES.TAG", 0, (u8 *)tag, sizeof(tag) - 1);
+            if (tn > 0 && u_strcmp(tag, "OLIVE_FILES_TEST_DISPOSABLE\n") == 0) {
+                tvol = (i32)vi;
+                break;
+            }
+        }
+        if (tvol >= 0) {
+            OliveDirEntry bst; a_memset(&bst, 0, sizeof(bst));
+            const u32 expect_sz = 24576U;
+            if (f_stat_fat32((u32)tvol, "/BIGTEST.BIN", &bst) != OLIVE_OK || bst.size != expect_sz) {
+                fail_mask |= (1U << 16);
+            } else {
+                fat_tested = true;
+                (void)rpc_stor_mkdir((u32)tvol, "/FILESTST");
+                (void)rpc_stor_mkdir((u32)tvol, "/FILESTST/SUB");
+                (void)rpc_stor_sync((u32)tvol, 0);
+
+                /* Copy 24 KiB FAT32 -> FAT32 and verify full size + content */
+                if (!f_transfer_file(tvol, "/BIGTEST.BIN", "BIGTEST.BIN", tvol, "/FILESTST", false)) {
+                    fail_mask |= (1U << 17);
+                }
+                /* Refuse overwrite of existing /FILESTST/BIGTEST.BIN */
+                if (f_transfer_file(tvol, "/BIGTEST.BIN", "BIGTEST.BIN", tvol, "/FILESTST", false)) {
+                    fail_mask |= (1U << 18);
+                }
+                /* Refuse >8 KiB copy into RAMFS and leave no file behind */
+                if (f_transfer_file(tvol, "/BIGTEST.BIN", "BIGTEST.BIN", -1, "/tmp/filestest", false) ||
+                    f_path_exists(-1, "/tmp/filestest/BIGTEST.BIN", NULL, NULL, NULL)) {
+                    fail_mask |= (1U << 19);
+                }
+                /* Simulated flush failure on FAT32 Cut+Paste keeps source intact */
+                g_fs->test_fail_flush = true;
+                if (f_transfer_file(tvol, "/FILESTST/BIGTEST.BIN", "BIGTEST.BIN", tvol, "/FILESTST/SUB", true)) {
+                    fail_mask |= (1U << 20);
+                }
+                g_fs->test_fail_flush = false;
+                if (!f_path_exists(tvol, "/FILESTST/BIGTEST.BIN", NULL, NULL, NULL) ||
+                    f_path_exists(tvol, "/FILESTST/SUB/BIGTEST.BIN", NULL, NULL, NULL)) {
+                    fail_mask |= (1U << 20);
+                }
+                /* Real FAT32 move succeeds, verifies all 24 KiB, and deletes source */
+                if (!f_transfer_file(tvol, "/FILESTST/BIGTEST.BIN", "BIGTEST.BIN", tvol, "/FILESTST/SUB", true)) {
+                    fail_mask |= (1U << 21);
+                }
+                OliveDirEntry mst; a_memset(&mst, 0, sizeof(mst));
+                if (f_path_exists(tvol, "/FILESTST/BIGTEST.BIN", NULL, NULL, NULL) ||
+                    f_stat_fat32((u32)tvol, "/FILESTST/SUB/BIGTEST.BIN", &mst) != OLIVE_OK ||
+                    mst.size != expect_sz) {
+                    fail_mask |= (1U << 21);
+                }
+                for (u32 off = 0; off < expect_sz; off += 8192U) {
+                    u32 chunk = expect_sz - off; if (chunk > 8192U) chunk = 8192U;
+                    if (f_read_fat32_chunk((u32)tvol, "/BIGTEST.BIN", off, g_fs->io_buf, chunk) != (i64)chunk ||
+                        f_read_fat32_chunk((u32)tvol, "/FILESTST/SUB/BIGTEST.BIN", off, g_fs->ver_buf, chunk) != (i64)chunk) {
+                        fail_mask |= (1U << 21);
+                        break;
+                    }
+                    for (u32 i = 0; i < chunk; i++) {
+                        if (g_fs->io_buf[i] != g_fs->ver_buf[i]) { fail_mask |= (1U << 21); break; }
+                    }
+                }
+                (void)rpc_stor_unlink((u32)tvol, "/FILESTST/SUB/BIGTEST.BIN");
+                (void)rpc_stor_unlink((u32)tvol, "/FILESTST/SUB");
+                (void)rpc_stor_unlink((u32)tvol, "/FILESTST");
+                (void)rpc_stor_sync((u32)tvol, 0);
+            }
+        }
+    }
+
+    /* 5. Cleanup RAMFS */
+    (void)rpc_fs_remove("tmp/filestest/sub/beta.txt");
+    (void)rpc_fs_remove("tmp/filestest/sub");
     (void)rpc_fs_remove("tmp/filestest/copy_alpha.txt");
+    (void)rpc_fs_remove("tmp/filestest/copy2_alpha.txt");
     (void)rpc_fs_remove("tmp/filestest");
     g_fs->clip.valid = false;
     f_close_tab(g_fs->cur_tab);
     f_navigate(-1, "/", false);
     if (fail_mask == 0) {
-        const char *msg = "[FILES] Selftest PASS (tree, tabs, miller, mkdir/copy/rename)\n";
+        const char *msg = fat_tested
+            ? "[FILES] Selftest PASS (tree, tabs, miller, mkdir/copy/move/verify/no-overwrite, fat32-24k)\n"
+            : "[FILES] Selftest PASS (tree, tabs, miller, mkdir/copy/move/verify/no-overwrite)\n";
         sys_debug_write(APP_CAP_CONSOLE, msg, u_strlen(msg));
         app_toast("Files selftest PASS");
     } else {
         char msg[80]; usize mp = 0;
         a_append(msg, &mp, sizeof(msg), "[FILES] Selftest FAIL (mask=0x");
-        mp += a_fmt_hex(msg + mp, sizeof(msg) - mp, fail_mask, 3);
+        mp += a_fmt_hex(msg + mp, sizeof(msg) - mp, fail_mask, 6);
         a_append(msg, &mp, sizeof(msg), ")\n");
         sys_debug_write(APP_CAP_CONSOLE, msg, mp);
         app_toast("Files selftest FAIL");

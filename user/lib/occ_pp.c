@@ -2023,7 +2023,7 @@ void occ_tokenize(const char *s, usize len) {
                 u32 d = pp_hex_val(s[k++]);
                 if (d < base) v = v * base + d;
             }
-            u8 flags = 0;
+            u8 flags = (base != 10) ? TKF_NONDEC : 0;
             while (i < len) {
                 char sc = s[i];
                 if (sc == 'u' || sc == 'U') { flags |= TKF_UNSIGNED; i++; }

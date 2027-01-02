@@ -2697,19 +2697,43 @@ i32 psh_dispatch_cmd(PosixShell *sh, const char *raw_cmd, int argc, char **argv,
         return occ_cmd_cc(sh, argc, argv, out, err);
     }
 
-    /* Direct execution of compiled ELF64 binaries stored in VFS (e.g. /tmp/hello or ./a.out) */
+    /* Direct execution of compiled ELF64 binaries stored in VFS (e.g. /tmp/hello or /mnt/volN/app.elf) */
     if (sh->ops.exec_elf) {
         char abs_p[PSH_MAX_PATH];
         psh_resolve_path(sh, c, abs_p, sizeof(abs_p));
         PshVfsEntry st;
         if (psh_vfs_stat(sh, abs_p, &st) && !st.is_dir && st.size >= 64) {
-            i64 got = psh_vfs_read(sh, abs_p, sh->cmd_tmp_c.data, PSH_IO_CAP);
-            if (got >= 64 &&
-                (u8)sh->cmd_tmp_c.data[0] == 0x7F &&
-                sh->cmd_tmp_c.data[1] == 'E' &&
-                sh->cmd_tmp_c.data[2] == 'L' &&
-                sh->cmd_tmp_c.data[3] == 'F') {
-                return sh->ops.exec_elf(sh->ops.ctx, c, (const u8 *)sh->cmd_tmp_c.data, (usize)got, out, err);
+            i32 mvol = -1;
+            const char *msub = "/";
+            if (psh_is_mnt_path(abs_p, &mvol, &msub) && sh->ops.stor_read && mvol >= 0 &&
+                st.size <= OCC_MAX_ELF) {
+                usize ecap = 0;
+                u8 *ebuf = occ_shared_elf_buf(&ecap);
+                if (ebuf && st.size <= ecap) {
+                    u32 off = 0;
+                    bool ok = true;
+                    while (off < st.size) {
+                        u32 chunk = st.size - off;
+                        if (chunk > 8192U) chunk = 8192U;
+                        i64 rg = sh->ops.stor_read(sh->ops.ctx, (u32)mvol, msub, off, ebuf + off, chunk);
+                        if (rg != (i64)chunk) { ok = false; break; }
+                        off += chunk;
+                    }
+                    if (ok &&
+                        ebuf[0] == 0x7F && ebuf[1] == 'E' && ebuf[2] == 'L' && ebuf[3] == 'F') {
+                        return sh->ops.exec_elf(sh->ops.ctx, c, ebuf, (usize)st.size, out, err);
+                    }
+                }
+            }
+            if (st.size < PSH_IO_CAP) {
+                i64 got = psh_vfs_read(sh, abs_p, sh->cmd_tmp_c.data, PSH_IO_CAP);
+                if (got >= 64 &&
+                    (u8)sh->cmd_tmp_c.data[0] == 0x7F &&
+                    sh->cmd_tmp_c.data[1] == 'E' &&
+                    sh->cmd_tmp_c.data[2] == 'L' &&
+                    sh->cmd_tmp_c.data[3] == 'F') {
+                    return sh->ops.exec_elf(sh->ops.ctx, c, (const u8 *)sh->cmd_tmp_c.data, (usize)got, out, err);
+                }
             }
         }
     }

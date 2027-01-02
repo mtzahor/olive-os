@@ -476,7 +476,7 @@ shell-test:
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
 		$(BUILD)/tests/test_posix_complete
 
-occ-test:
+occ-test: $(IMAGE_OUT)
 	@mkdir -p $(BUILD)/tests
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
 		-Iinclude -Iuser/lib -Itests/fuzz/mocks \
@@ -486,6 +486,8 @@ occ-test:
 		-o $(BUILD)/tests/test_occ
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
 		$(BUILD)/tests/test_occ
+	@if [ -z "$(OVMF_CODE)" ]; then echo "Error: OVMF_CODE firmware not found"; exit 1; fi
+	python3 tools/test_occ_diff.py --occ $(BUILD)/tests/test_occ --cc $(CC) --ovmf $(OVMF_CODE) --image $(IMAGE_OUT)
 
 ssh-test:
 	@mkdir -p $(BUILD)/tests

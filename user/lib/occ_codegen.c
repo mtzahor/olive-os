@@ -282,6 +282,12 @@ OccTypeId occ_ty_promote(OccTypeId id) {
     return occ_ty_unqual(id);
 }
 
+static u32 occ_ty_int_bits(OccTypeId id) {
+    if (id >= g_occ.type_cnt) return 64;
+    if (g_occ.types[id].kind == TYK_BITINT) return g_occ.types[id].bitint_bits;
+    return occ_ty_size(id) * 8U;
+}
+
 OccTypeId occ_ty_usual_arith(OccTypeId a, OccTypeId b) {
     a = occ_ty_unqual(a);
     b = occ_ty_unqual(b);
@@ -292,8 +298,17 @@ OccTypeId occ_ty_usual_arith(OccTypeId a, OccTypeId b) {
     a = occ_ty_promote(a);
     b = occ_ty_promote(b);
     if (a == b) return a;
-    if (g_occ.types[a].kind == TYK_BITINT) return a;
-    if (g_occ.types[b].kind == TYK_BITINT) return b;
+    bool a_bi = (g_occ.types[a].kind == TYK_BITINT);
+    bool b_bi = (g_occ.types[b].kind == TYK_BITINT);
+    if (a_bi || b_bi) {
+        u32 ba = occ_ty_int_bits(a), bb = occ_ty_int_bits(b);
+        if (ba > bb) return a;
+        if (bb > ba) return b;
+        /* Equal width: standard integer type takes precedence over _BitInt */
+        if (a_bi && !b_bi) return b;
+        if (b_bi && !a_bi) return a;
+        return occ_ty_is_unsigned(a) ? a : b;
+    }
     u32 sa = occ_ty_size(a), sb = occ_ty_size(b);
     bool ua = occ_ty_is_unsigned(a), ub = occ_ty_is_unsigned(b);
     if (sa > sb) return a;
@@ -868,6 +883,7 @@ void occ_emit_convert(OccTypeId from_ty, OccTypeId to_ty) {
     if (from_ty >= g_occ.type_cnt || to_ty >= g_occ.type_cnt) return;
     bool from_fp = occ_ty_is_fp(from_ty);
     bool to_fp = occ_ty_is_fp(to_ty);
+    if (!g_occ.in_runtime_compile && (from_fp || to_fp)) g_occ.uses_fp = true;
     bool from_f32 = (g_occ.types[from_ty].kind == TYK_FLOAT);
     bool to_f32 = (g_occ.types[to_ty].kind == TYK_FLOAT);
 
@@ -881,7 +897,35 @@ void occ_emit_convert(OccTypeId from_ty, OccTypeId to_ty) {
     }
     if (!from_fp && to_fp) {
         occ_peep_barrier();
-        if (occ_ty_is_unsigned(from_ty) && occ_ty_size(from_ty) >= 8) {
+        const OccTypeDesc *fd = &g_occ.types[from_ty];
+        bool f_uns = occ_ty_is_unsigned(from_ty);
+        u32 f_sz = occ_ty_size(from_ty);
+        if (fd->kind == TYK_BITINT && fd->bitint_bits < 64) {
+            emit_mask_bitint(fd->bitint_bits, f_uns);
+            occ_emit_u8(to_f32 ? 0xF3 : 0xF2);
+            occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0x2A); occ_emit_u8(0xC0); /* cvtsi2ss/sd xmm0, rax */
+        } else if (fd->kind == TYK_BOOL || (fd->kind == TYK_CHAR && f_uns)) {
+            occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0xB6); occ_emit_u8(0xC0); /* movzx rax, al */
+            occ_emit_u8(to_f32 ? 0xF3 : 0xF2);
+            occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0x2A); occ_emit_u8(0xC0);
+        } else if (fd->kind == TYK_CHAR) {
+            occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0xBE); occ_emit_u8(0xC0); /* movsx rax, al */
+            occ_emit_u8(to_f32 ? 0xF3 : 0xF2);
+            occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0x2A); occ_emit_u8(0xC0);
+        } else if (fd->kind == TYK_SHORT && f_uns) {
+            occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0xB7); occ_emit_u8(0xC0); /* movzx rax, ax */
+            occ_emit_u8(to_f32 ? 0xF3 : 0xF2);
+            occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0x2A); occ_emit_u8(0xC0);
+        } else if (fd->kind == TYK_SHORT) {
+            occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0xBF); occ_emit_u8(0xC0); /* movsx rax, ax */
+            occ_emit_u8(to_f32 ? 0xF3 : 0xF2);
+            occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0x2A); occ_emit_u8(0xC0);
+        } else if (f_sz == 4) {
+            if (f_uns) { occ_emit_u8(0x89); occ_emit_u8(0xC0); } /* mov eax, eax (zero-extend u32 -> u64) */
+            else { occ_emit_u8(0x48); occ_emit_u8(0x63); occ_emit_u8(0xC0); } /* movsxd rax, eax */
+            occ_emit_u8(to_f32 ? 0xF3 : 0xF2);
+            occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0x2A); occ_emit_u8(0xC0);
+        } else if (f_uns && f_sz >= 8) {
             /* u64 -> double/float accurately (handles high bit) */
             occ_emit_u8(0x48); occ_emit_u8(0x85); occ_emit_u8(0xC0); /* test rax, rax */
             occ_emit_u8(0x0F); occ_emit_u8(0x88);
@@ -909,6 +953,31 @@ void occ_emit_convert(OccTypeId from_ty, OccTypeId to_ty) {
         occ_peep_barrier();
         if (g_occ.types[to_ty].kind == TYK_BOOL) {
             occ_emit_to_bool(from_ty);
+            return;
+        }
+        if (occ_ty_is_unsigned(to_ty) && occ_ty_size(to_ty) >= 8) {
+            /* float/double -> uint64_t accurately including [2^63, 2^64) */
+            u64 u63_va = occ_get_fp_u63_va(from_f32);
+            occ_emit_mov_rax_imm(u63_va);
+            occ_emit_u8(from_f32 ? 0xF3 : 0xF2);
+            occ_emit_u8(0x0F); occ_emit_u8(0x10); occ_emit_u8(0x08); /* movss/sd xmm1, [rax] */
+            if (!from_f32) occ_emit_u8(0x66);
+            occ_emit_u8(0x0F); occ_emit_u8(0x2E); occ_emit_u8(0xC1); /* ucomiss/sd xmm0, xmm1 */
+            occ_emit_u8(0x0F); occ_emit_u8(0x83);                   /* jae hi */
+            u32 jhi = g_occ.text_len; occ_emit_u32(0);
+            occ_emit_u8(from_f32 ? 0xF3 : 0xF2);
+            occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0x2C); occ_emit_u8(0xC0);
+            u32 jdone = occ_emit_jmp();
+            occ_patch_rel32(jhi, g_occ.text_len);
+            occ_peep_barrier();
+            occ_emit_u8(from_f32 ? 0xF3 : 0xF2);
+            occ_emit_u8(0x0F); occ_emit_u8(0x5C); occ_emit_u8(0xC1); /* subss/sd xmm0, xmm1 */
+            occ_emit_u8(from_f32 ? 0xF3 : 0xF2);
+            occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0x2C); occ_emit_u8(0xC0);
+            occ_emit_u8(0x48); occ_emit_u8(0xB9); occ_emit_u64(0x8000000000000000ULL);
+            occ_emit_u8(0x48); occ_emit_u8(0x09); occ_emit_u8(0xC8); /* or rax, rcx */
+            occ_patch_rel32(jdone, g_occ.text_len);
+            occ_peep_barrier();
             return;
         }
         occ_emit_u8(from_f32 ? 0xF3 : 0xF2);
@@ -986,15 +1055,20 @@ static bool fits_i32(i64 v) {
     return v >= -2147483648LL && v <= 2147483647LL;
 }
 
-bool occ_try_peep_binop_imm(u8 op, OccTypeId lty, OccTypeId rty, u32 push_off) {
+bool occ_try_peep_binop_imm(u8 op, OccTypeId cty, u32 push_off) {
     if (g_occ.opts.opt_level < 1) return false;
     if (g_occ.peep_kind != PEEP_MOV_RAX_IMM) return false;
     if (g_occ.peep_end != g_occ.text_len) return false;
     if (g_occ.peep_start != push_off + 1) return false;
 
+    bool is_ptr = occ_ty_is_ptr(cty);
+    bool is_bi = (cty < g_occ.type_cnt && g_occ.types[cty].kind == TYK_BITINT);
+    if (is_bi) return false;
+    bool uns = is_ptr || occ_ty_is_unsigned(cty);
+    bool is32 = !is_ptr && (occ_ty_size(cty) == 4);
+
     i64 imm = g_occ.peep_imm;
-    u64 uimm = (u64)imm;
-    bool uns = occ_ty_is_unsigned(lty) || occ_ty_is_unsigned(rty) || occ_ty_is_ptr(lty) || occ_ty_is_ptr(rty);
+    u64 uimm = is32 ? (u64)(u32)imm : (u64)imm;
     u8 sh = 0;
     u32 old_bytes = (g_occ.text_len - push_off) + 4U; /* vs mov rcx,rax + pop rax */
 
@@ -1002,6 +1076,10 @@ bool occ_try_peep_binop_imm(u8 op, OccTypeId lty, OccTypeId rty, u32 push_off) {
         if (imm == 0) {
             g_occ.text_len = push_off;
             g_occ.eval_sp_delta -= 8;
+            if (is32) {
+                if (uns) { occ_emit_u8(0x89); occ_emit_u8(0xC0); }
+                else { occ_emit_u8(0x48); occ_emit_u8(0x63); occ_emit_u8(0xC0); }
+            }
             g_occ.peep_kind = PEEP_NONE;
             g_occ.peep_saved += old_bytes;
             return true;
@@ -1009,15 +1087,16 @@ bool occ_try_peep_binop_imm(u8 op, OccTypeId lty, OccTypeId rty, u32 push_off) {
         if (!fits_i32(imm)) return false;
         g_occ.text_len = push_off;
         g_occ.eval_sp_delta -= 8;
+        if (!is32) occ_emit_u8(0x48);
         if (imm >= -128 && imm <= 127) {
-            occ_emit_u8(0x48); occ_emit_u8(0x83);
+            occ_emit_u8(0x83);
             occ_emit_u8(op == TK_PLUS ? 0xC0 : 0xE8);
             occ_emit_u8((u8)(i8)imm);
         } else {
-            occ_emit_u8(0x48);
             occ_emit_u8(op == TK_PLUS ? 0x05 : 0x2D);
             occ_emit_i32((i32)imm);
         }
+        if (is32 && !uns) { occ_emit_u8(0x48); occ_emit_u8(0x63); occ_emit_u8(0xC0); }
         g_occ.peep_kind = PEEP_NONE;
         if (old_bytes > 5) g_occ.peep_saved += old_bytes - 5;
         return true;
@@ -1026,14 +1105,20 @@ bool occ_try_peep_binop_imm(u8 op, OccTypeId lty, OccTypeId rty, u32 push_off) {
         if (imm == 1) {
             g_occ.text_len = push_off;
             g_occ.eval_sp_delta -= 8;
+            if (is32) {
+                if (uns) { occ_emit_u8(0x89); occ_emit_u8(0xC0); }
+                else { occ_emit_u8(0x48); occ_emit_u8(0x63); occ_emit_u8(0xC0); }
+            }
             g_occ.peep_kind = PEEP_NONE;
             g_occ.peep_saved += old_bytes;
             return true;
         }
-        if (uimm > 0 && is_pow2(uimm, &sh) && sh < 64) {
+        if (uimm > 0 && is_pow2(uimm, &sh) && sh < (is32 ? 32 : 64)) {
             g_occ.text_len = push_off;
             g_occ.eval_sp_delta -= 8;
-            occ_emit_u8(0x48); occ_emit_u8(0xC1); occ_emit_u8(0xE0); occ_emit_u8(sh);
+            if (!is32) occ_emit_u8(0x48);
+            occ_emit_u8(0xC1); occ_emit_u8(0xE0); occ_emit_u8(sh);
+            if (is32 && !uns) { occ_emit_u8(0x48); occ_emit_u8(0x63); occ_emit_u8(0xC0); }
             g_occ.peep_kind = PEEP_NONE;
             g_occ.peep_saved += old_bytes > 4 ? old_bytes - 4 : 0;
             return true;
@@ -1041,17 +1126,24 @@ bool occ_try_peep_binop_imm(u8 op, OccTypeId lty, OccTypeId rty, u32 push_off) {
         if (fits_i32(imm)) {
             g_occ.text_len = push_off;
             g_occ.eval_sp_delta -= 8;
-            occ_emit_u8(0x48); occ_emit_u8(0x69); occ_emit_u8(0xC0); occ_emit_i32((i32)imm);
+            if (!is32) occ_emit_u8(0x48);
+            occ_emit_u8(0x69); occ_emit_u8(0xC0); occ_emit_i32((i32)imm);
+            if (is32 && !uns) { occ_emit_u8(0x48); occ_emit_u8(0x63); occ_emit_u8(0xC0); }
             g_occ.peep_kind = PEEP_NONE;
             g_occ.peep_saved += old_bytes > 7 ? old_bytes - 7 : 0;
             return true;
         }
         return false;
     }
-    if (op == TK_SLASH && uns && uimm > 0 && is_pow2(uimm, &sh) && sh < 64) {
+    if (op == TK_SLASH && uns && uimm > 0 && is_pow2(uimm, &sh) && sh < (is32 ? 32 : 64)) {
         g_occ.text_len = push_off;
         g_occ.eval_sp_delta -= 8;
-        if (sh > 0) { occ_emit_u8(0x48); occ_emit_u8(0xC1); occ_emit_u8(0xE8); occ_emit_u8(sh); }
+        if (sh > 0) {
+            if (!is32) occ_emit_u8(0x48);
+            occ_emit_u8(0xC1); occ_emit_u8(0xE8); occ_emit_u8(sh);
+        } else if (is32) {
+            occ_emit_u8(0x89); occ_emit_u8(0xC0);
+        }
         g_occ.peep_kind = PEEP_NONE;
         g_occ.peep_saved += old_bytes > 4 ? old_bytes - 4 : 0;
         return true;
@@ -1059,19 +1151,25 @@ bool occ_try_peep_binop_imm(u8 op, OccTypeId lty, OccTypeId rty, u32 push_off) {
     if (op == TK_PERCENT && uns && uimm > 0 && is_pow2(uimm, &sh) && fits_i32((i64)(uimm - 1ULL))) {
         g_occ.text_len = push_off;
         g_occ.eval_sp_delta -= 8;
-        occ_emit_u8(0x48); occ_emit_u8(0x25); occ_emit_i32((i32)(uimm - 1ULL));
+        if (!is32) occ_emit_u8(0x48);
+        occ_emit_u8(0x25); occ_emit_i32((i32)(uimm - 1ULL));
         g_occ.peep_kind = PEEP_NONE;
         g_occ.peep_saved += old_bytes > 6 ? old_bytes - 6 : 0;
         return true;
     }
     if (op == TK_SHL || op == TK_SHR) {
-        u8 s = (u8)(uimm & 63U);
+        u8 s = (u8)(uimm & (is32 ? 31U : 63U));
         g_occ.text_len = push_off;
         g_occ.eval_sp_delta -= 8;
         if (s > 0) {
-            occ_emit_u8(0x48); occ_emit_u8(0xC1);
+            if (!is32) occ_emit_u8(0x48);
+            occ_emit_u8(0xC1);
             occ_emit_u8(op == TK_SHL ? 0xE0 : (uns ? 0xE8 : 0xF8));
             occ_emit_u8(s);
+        }
+        if (is32) {
+            if (uns) { occ_emit_u8(0x89); occ_emit_u8(0xC0); }
+            else { occ_emit_u8(0x48); occ_emit_u8(0x63); occ_emit_u8(0xC0); }
         }
         g_occ.peep_kind = PEEP_NONE;
         g_occ.peep_saved += old_bytes > 4 ? old_bytes - 4 : 0;
@@ -1080,9 +1178,10 @@ bool occ_try_peep_binop_imm(u8 op, OccTypeId lty, OccTypeId rty, u32 push_off) {
     if ((op == TK_AMP || op == TK_PIPE || op == TK_CARET) && fits_i32(imm)) {
         g_occ.text_len = push_off;
         g_occ.eval_sp_delta -= 8;
-        occ_emit_u8(0x48);
+        if (!is32) occ_emit_u8(0x48);
         occ_emit_u8(op == TK_AMP ? 0x25 : (op == TK_PIPE ? 0x0D : 0x35));
         occ_emit_i32((i32)imm);
+        if (is32 && !uns) { occ_emit_u8(0x48); occ_emit_u8(0x63); occ_emit_u8(0xC0); }
         g_occ.peep_kind = PEEP_NONE;
         g_occ.peep_saved += old_bytes > 6 ? old_bytes - 6 : 0;
         return true;
@@ -1090,34 +1189,62 @@ bool occ_try_peep_binop_imm(u8 op, OccTypeId lty, OccTypeId rty, u32 push_off) {
     return false;
 }
 
-/* Expects lhs in rax, rhs in rcx */
-void occ_emit_binop_int(u8 op, OccTypeId lty, OccTypeId rty) {
-    bool uns = occ_ty_is_unsigned(lty) || occ_ty_is_unsigned(rty) || occ_ty_is_ptr(lty) || occ_ty_is_ptr(rty);
+/* Expects lhs in rax, rhs in rcx; performs op using exact C common type cty */
+void occ_emit_binop_int(u8 op, OccTypeId cty) {
+    bool is_ptr = occ_ty_is_ptr(cty);
+    bool is_bi = (cty < g_occ.type_cnt && g_occ.types[cty].kind == TYK_BITINT);
+    bool uns = is_ptr || occ_ty_is_unsigned(cty);
+    bool is32 = !is_ptr && !is_bi && (occ_ty_size(cty) == 4);
+
+    if (is_bi && (op == TK_SLASH || op == TK_SLASHEQ || op == TK_PERCENT ||
+                  op == TK_MODEQ || op == TK_SHR || op == TK_SHREQ)) {
+        u16 bits = g_occ.types[cty].bitint_bits;
+        if (bits > 0 && bits < 64) {
+            u8 sh = (u8)(64 - bits);
+            occ_emit_u8(0x48); occ_emit_u8(0xC1); occ_emit_u8(0xE0); occ_emit_u8(sh);
+            occ_emit_u8(0x48); occ_emit_u8(0xC1); occ_emit_u8(uns ? 0xE8 : 0xF8); occ_emit_u8(sh);
+            if (op != TK_SHR && op != TK_SHREQ) {
+                occ_emit_u8(0x48); occ_emit_u8(0xC1); occ_emit_u8(0xE1); occ_emit_u8(sh);
+                occ_emit_u8(0x48); occ_emit_u8(0xC1); occ_emit_u8(uns ? 0xE9 : 0xF9); occ_emit_u8(sh);
+            }
+        }
+    }
+
     switch (op) {
-    case TK_PLUS:    case TK_PLUSEQ:  occ_emit_u8(0x48); occ_emit_u8(0x01); occ_emit_u8(0xC8); break;
-    case TK_MINUS:   case TK_MINUSEQ: occ_emit_u8(0x48); occ_emit_u8(0x29); occ_emit_u8(0xC8); break;
-    case TK_STAR:    case TK_STAREQ:  occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0xAF); occ_emit_u8(0xC1); break;
-    case TK_AMP:     case TK_ANDEQ:   occ_emit_u8(0x48); occ_emit_u8(0x21); occ_emit_u8(0xC8); break;
-    case TK_PIPE:    case TK_OREQ:    occ_emit_u8(0x48); occ_emit_u8(0x09); occ_emit_u8(0xC8); break;
-    case TK_CARET:   case TK_XOREQ:   occ_emit_u8(0x48); occ_emit_u8(0x31); occ_emit_u8(0xC8); break;
-    case TK_SHL:     case TK_SHLEQ:   occ_emit_u8(0x48); occ_emit_u8(0xD3); occ_emit_u8(0xE0); break;
-    case TK_SHR:     case TK_SHREQ:   occ_emit_u8(0x48); occ_emit_u8(0xD3); occ_emit_u8(uns ? 0xE8 : 0xF8); break;
+    case TK_PLUS:    case TK_PLUSEQ:  if (!is32) occ_emit_u8(0x48); occ_emit_u8(0x01); occ_emit_u8(0xC8); break;
+    case TK_MINUS:   case TK_MINUSEQ: if (!is32) occ_emit_u8(0x48); occ_emit_u8(0x29); occ_emit_u8(0xC8); break;
+    case TK_STAR:    case TK_STAREQ:  if (!is32) occ_emit_u8(0x48); occ_emit_u8(0x0F); occ_emit_u8(0xAF); occ_emit_u8(0xC1); break;
+    case TK_AMP:     case TK_ANDEQ:   if (!is32) occ_emit_u8(0x48); occ_emit_u8(0x21); occ_emit_u8(0xC8); break;
+    case TK_PIPE:    case TK_OREQ:    if (!is32) occ_emit_u8(0x48); occ_emit_u8(0x09); occ_emit_u8(0xC8); break;
+    case TK_CARET:   case TK_XOREQ:   if (!is32) occ_emit_u8(0x48); occ_emit_u8(0x31); occ_emit_u8(0xC8); break;
+    case TK_SHL:     case TK_SHLEQ:   if (!is32) occ_emit_u8(0x48); occ_emit_u8(0xD3); occ_emit_u8(0xE0); break;
+    case TK_SHR:     case TK_SHREQ:   if (!is32) occ_emit_u8(0x48); occ_emit_u8(0xD3); occ_emit_u8(uns ? 0xE8 : 0xF8); break;
     case TK_SLASH:   case TK_SLASHEQ:
     case TK_PERCENT: case TK_MODEQ:
         if (uns) {
-            occ_emit_u8(0x48); occ_emit_u8(0x31); occ_emit_u8(0xD2); /* xor rdx, rdx */
-            occ_emit_u8(0x48); occ_emit_u8(0xF7); occ_emit_u8(0xF1); /* div rcx */
+            if (!is32) occ_emit_u8(0x48);
+            occ_emit_u8(0x31); occ_emit_u8(0xD2); /* xor edx/rdx, edx/rdx */
+            if (!is32) occ_emit_u8(0x48);
+            occ_emit_u8(0xF7); occ_emit_u8(0xF1); /* div ecx/rcx */
         } else {
-            occ_emit_u8(0x48); occ_emit_u8(0x99);                    /* cqo */
-            occ_emit_u8(0x48); occ_emit_u8(0xF7); occ_emit_u8(0xF9); /* idiv rcx */
+            if (!is32) occ_emit_u8(0x48);
+            occ_emit_u8(0x99);                    /* cdq / cqo */
+            if (!is32) occ_emit_u8(0x48);
+            occ_emit_u8(0xF7); occ_emit_u8(0xF9); /* idiv ecx/rcx */
         }
         if (op == TK_PERCENT || op == TK_MODEQ) {
-            occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xD0); /* mov rax, rdx */
+            if (!is32) occ_emit_u8(0x48);
+            occ_emit_u8(0x89); occ_emit_u8(0xD0); /* mov eax/rax, edx/rdx */
         }
         break;
     default: break;
     }
-    /* Power-of-2 helper kept referenced for peephole callers */
+
+    if (is32 && !uns) {
+        occ_emit_u8(0x48); occ_emit_u8(0x63); occ_emit_u8(0xC0); /* movsxd rax, eax */
+    } else if (is_bi) {
+        emit_mask_bitint(g_occ.types[cty].bitint_bits, uns);
+    }
     (void)is_pow2;
 }
 
@@ -1215,6 +1342,21 @@ u64 occ_get_u64_bias_va(void) {
         g_occ.fp_u64_bias_va = occ_data_add_bytes(&b, 8, 8);
     }
     return g_occ.fp_u64_bias_va;
+}
+
+u64 occ_get_fp_u63_va(bool is_f32) {
+    if (is_f32) {
+        if (!g_occ.fp_u63_f32_va) {
+            u32 b = 0x5F000000U; /* 2^63f */
+            g_occ.fp_u63_f32_va = occ_data_add_bytes(&b, 4, 4);
+        }
+        return g_occ.fp_u63_f32_va;
+    }
+    if (!g_occ.fp_u63_f64_va) {
+        u64 b = 0x43E0000000000000ULL; /* 2^63 */
+        g_occ.fp_u63_f64_va = occ_data_add_bytes(&b, 8, 8);
+    }
+    return g_occ.fp_u63_f64_va;
 }
 
 /* ==================== On-Demand Native x86_64 Runtime ==================== */
@@ -1325,11 +1467,14 @@ static void rt_emit_reg_save_area(void) {
     occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0x4C); occ_emit_u8(0x24); occ_emit_u8(24);
     occ_emit_u8(0x4C); occ_emit_u8(0x89); occ_emit_u8(0x44); occ_emit_u8(0x24); occ_emit_u8(32);
     occ_emit_u8(0x4C); occ_emit_u8(0x89); occ_emit_u8(0x4C); occ_emit_u8(0x24); occ_emit_u8(40);
-    /* XMM save at [rsp+48..175] (16B slots) */
+    /* XMM save at [rsp+48..175] (16B slots; MUST use disp32 since 48+5*16=128 > +127!) */
     for (u8 x = 0; x < 8; x++) {
         occ_emit_u8(0xF2); occ_emit_u8(0x0F); occ_emit_u8(0x11);
-        occ_emit_u8((u8)(0x44 | (x << 3))); occ_emit_u8(0x24); occ_emit_u8((u8)(48 + x * 16));
+        occ_emit_u8((u8)(0x84 | (x << 3))); occ_emit_u8(0x24); occ_emit_i32(48 + (i32)x * 16);
     }
+    /* Save pointer to caller stack-overflow args (rbp+16) at [rsp+176] (gp[22]) */
+    occ_emit_u8(0x48); occ_emit_u8(0x8D); occ_emit_u8(0x45); occ_emit_u8(0x10);
+    occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0x84); occ_emit_u8(0x24); occ_emit_i32(176);
 }
 
 /* Built-in C runtime snippets compiled on demand */
@@ -1358,14 +1503,24 @@ static const char g_rt_strdup[] =
     "char *strdup(const char *s){unsigned long n=strlen(s)+1;char *p=malloc(n);if(p)memcpy(p,s,n);return p;}\n"
     "char *strndup(const char *s,unsigned long m){unsigned long n=strnlen(s,m);char *p=malloc(n+1);if(p){memcpy(p,s,n);p[n]=0;}return p;}\n";
 
-static const char g_rt_printf[] =
+static const char g_rt_puts[] =
     "int putchar(int c){char b[2];b[0]=(char)c;write_stdout(b,1);return c;}\n"
-    "int puts(const char *s){write_stdout(s,strlen(s));putchar(10);return 0;}\n"
-    "static void __p_out(char *dst,unsigned long cap,unsigned long *pos,char c){if(dst){if(*pos+1<cap)dst[*pos]=c;}else{putchar(c);}(*pos)++;}\n"
+    "int puts(const char *s){write_stdout(s,strlen(s));putchar(10);return 0;}\n";
+
+static const char g_rt_printf_base[] =
+    "static void __p_out(char *dst,unsigned long cap,unsigned long *pos,char c){if(dst){if(*pos+1<cap)dst[*pos]=c;}else putchar(c);(*pos)++;}\n"
     "static void __p_str(char *dst,unsigned long cap,unsigned long *pos,const char *s){if(!s)s=\"(null)\";while(*s)__p_out(dst,cap,pos,*s++);}\n"
-    "static void __p_uint(char *dst,unsigned long cap,unsigned long *pos,unsigned long u,unsigned int base,int upper,int w,char pad){char b[68];const char *d=upper?\"0123456789ABCDEF\":\"0123456789abcdef\";int i=0;if(u==0)b[i++]='0';while(u>0){b[i++]=d[u%base];u/=base;}while(i<w)b[i++]=pad;while(i>0)__p_out(dst,cap,pos,b[--i]);}\n"
-    "static void __p_fp(char *dst,unsigned long cap,unsigned long *pos,double x,int prec){if(x<0.0){__p_out(dst,cap,pos,'-');x=-x;}if(prec<0)prec=6;unsigned long ip=(unsigned long)x;__p_uint(dst,cap,pos,ip,10,0,0,' ');if(prec==0)return;__p_out(dst,cap,pos,'.');double frac=x-(double)ip;for(int i=0;i<prec;i++){frac*=10.0;int dig=(int)frac;if(dig>9)dig=9;if(dig<0)dig=0;__p_out(dst,cap,pos,(char)('0'+dig));frac-=(double)dig;}}\n"
-    "int __occ_vfmt(char *dst,unsigned long cap,const char *f,unsigned long *gp,double *fp,int gstart,int fstart){unsigned long pos=0;int gi=gstart;int fi=fstart;while(*f){if(*f=='%'&&f[1]){f++;int pad=' ';int w=0;int prec=-1;int is_l=0;if(*f=='0'){pad='0';f++;}while(*f>='0'&&*f<='9'){w=w*10+(*f-'0');f++;}if(*f=='.'){f++;prec=0;while(*f>='0'&&*f<='9'){prec=prec*10+(*f-'0');f++;}}while(*f=='l'||*f=='z'||*f=='h'){if(*f=='l')is_l++;f++;}char c=*f++;if(c=='d'||c=='i'){long v=is_l?(long)gp[gi++]:(long)(int)gp[gi++];unsigned long u=(unsigned long)v;if(v<0){__p_out(dst,cap,&pos,'-');u=(unsigned long)(-(v+1))+1UL;w--;}__p_uint(dst,cap,&pos,u,10,0,w,(char)pad);}else if(c=='u'){unsigned long u=is_l?gp[gi++]:(unsigned long)(unsigned int)gp[gi++];__p_uint(dst,cap,&pos,u,10,0,w,(char)pad);}else if(c=='x'||c=='X'){unsigned long u=is_l?gp[gi++]:(unsigned long)(unsigned int)gp[gi++];__p_uint(dst,cap,&pos,u,16,c=='X',w,(char)pad);}else if(c=='o'){unsigned long u=is_l?gp[gi++]:(unsigned long)(unsigned int)gp[gi++];__p_uint(dst,cap,&pos,u,8,0,w,(char)pad);}else if(c=='b'||c=='B'){unsigned long u=is_l?gp[gi++]:(unsigned long)(unsigned int)gp[gi++];__p_uint(dst,cap,&pos,u,2,c=='B',w,(char)pad);}else if(c=='p'){__p_str(dst,cap,&pos,\"0x\");__p_uint(dst,cap,&pos,gp[gi++],16,0,0,'0');}else if(c=='s'){__p_str(dst,cap,&pos,(const char*)gp[gi++]);}else if(c=='c'){__p_out(dst,cap,&pos,(char)gp[gi++]);}else if(c=='f'||c=='e'||c=='g'){double dv=fp[fi];fi+=2;__p_fp(dst,cap,&pos,dv,prec);}else{__p_out(dst,cap,&pos,c);}}else{__p_out(dst,cap,&pos,*f++);}}if(dst&&cap>0){if(pos<cap)dst[pos]=0;else dst[cap-1]=0;}return (int)pos;}\n";
+    "static void __p_uint(char *dst,unsigned long cap,unsigned long *pos,unsigned long u,unsigned int base,int upper,int w,char pad){char b[68];const char *d=upper?\"0123456789ABCDEF\":\"0123456789abcdef\";unsigned int i=0;if(u==0)b[i++]='0';while(u>0){b[i++]=d[u%base];u/=base;}while((int)i<w)b[i++]=pad;while(i>0)__p_out(dst,cap,pos,b[--i]);}\n"
+    "static unsigned long __p_gp(unsigned long *gp,int *gi){int k=(*gi)++;return k<6?gp[k]:((unsigned long*)gp[22])[k-6];}\n";
+
+static const char g_rt_printf_fp[] =
+    "static void __p_fp(char *dst,unsigned long cap,unsigned long *pos,double x,int prec){if(x!=x){__p_str(dst,cap,pos,\"nan\");return;}if(x<0.0){__p_out(dst,cap,pos,'-');x=-x;}if(x>1.7976931348623157e+308){__p_str(dst,cap,pos,\"inf\");return;}if(prec<0)prec=6;if(x>=18446744073709551616.0){unsigned long h=(unsigned long)(x*0.5);__p_uint(dst,cap,pos,h/500000000UL,10,0,0,' ');__p_uint(dst,cap,pos,(h%500000000UL)*2UL,10,0,9,'0');x=0.0;}else{if(x<9007199254740992.0){double r=0.5;for(unsigned int i=0;i<(unsigned int)prec;i++)r*=0.1;x+=r;}unsigned long ip=(unsigned long)x;__p_uint(dst,cap,pos,ip,10,0,0,' ');x-=(double)ip;}if(prec==0)return;__p_out(dst,cap,pos,'.');for(unsigned int i=0;i<(unsigned int)prec;i++){x*=10.0;int d=(int)x;if(d>9)d=9;if(d<0)d=0;__p_out(dst,cap,pos,(char)('0'+d));x-=(double)d;}}\n";
+
+static const char g_rt_printf_nofp[] =
+    "static void __p_fp(char *dst,unsigned long cap,unsigned long *pos,double x,int prec){(void)dst;(void)cap;(void)pos;(void)x;(void)prec;}\n";
+
+static const char g_rt_printf_vfmt[] =
+    "int __occ_vfmt(char *dst,unsigned long cap,const char *f,unsigned long *gp,double *fp,int gstart,int fstart){unsigned long pos=0;int gi=gstart,fi=fstart;while(*f){if(*f=='%'&&f[1]){f++;int pad=' ',w=0,prec=-1,is_l=0;if(*f=='0'){pad='0';f++;}while(*f>='0'&&*f<='9')w=w*10+(*f++-'0');if(*f=='.'){f++;prec=0;while(*f>='0'&&*f<='9')prec=prec*10+(*f++-'0');}while(*f=='l'||*f=='z'||*f=='h'){if(*f=='l')is_l++;f++;}char c=*f++;if(c=='d'||c=='i'){long rv=(long)__p_gp(gp,&gi);long v=is_l?rv:(long)(int)rv;unsigned long u=(unsigned long)v;if(v<0){__p_out(dst,cap,&pos,'-');u=(unsigned long)(-(v+1))+1UL;w--;}__p_uint(dst,cap,&pos,u,10,0,w,(char)pad);}else if(c=='u'||c=='x'||c=='X'||c=='o'||c=='b'||c=='B'){unsigned long rv=__p_gp(gp,&gi);unsigned long u=is_l?rv:(unsigned long)(unsigned int)rv;unsigned int bs=c=='u'?10U:(c=='o'?8U:(c=='b'||c=='B'?2U:16U));__p_uint(dst,cap,&pos,u,bs,c=='X'||c=='B',w,(char)pad);}else if(c=='p'){__p_str(dst,cap,&pos,\"0x\");__p_uint(dst,cap,&pos,__p_gp(gp,&gi),16,0,0,'0');}else if(c=='s'){__p_str(dst,cap,&pos,(const char*)__p_gp(gp,&gi));}else if(c=='c'){__p_out(dst,cap,&pos,(char)__p_gp(gp,&gi));}else if(c=='f'||c=='e'||c=='g'){__p_fp(dst,cap,&pos,fp[fi],prec);fi+=2;}else{__p_out(dst,cap,&pos,c);}}else{__p_out(dst,cap,&pos,*f++);}}if(dst&&cap>0)dst[pos<cap?pos:cap-1]=0;return (int)pos;}\n";
 
 static const char g_rt_malloc[] =
     "typedef struct _OccBlk{unsigned long sz;unsigned long used;struct _OccBlk *next;}OccBlk;\n"
@@ -1549,8 +1704,16 @@ void occ_emit_needed_runtime(void) {
             occ_emit_u8(0x48); occ_emit_u8(0x89); occ_emit_u8(0xEC);
             occ_emit_u8(0x5D); occ_emit_u8(0xC3);
         }
-        if (rt_is_needed("__occ_vfmt") || rt_is_needed("puts") || rt_is_needed("putchar")) {
-            any = true; rt_compile_c(g_rt_printf);
+        if (rt_is_needed("__occ_vfmt")) {
+            any = true;
+            i32 pid = occ_find_func("putchar");
+            if (pid < 0 || !g_occ.funcs[pid].defined) rt_compile_c(g_rt_puts);
+            rt_compile_c(g_rt_printf_base);
+            rt_compile_c(g_occ.uses_fp ? g_rt_printf_fp : g_rt_printf_nofp);
+            rt_compile_c(g_rt_printf_vfmt);
+        } else if (rt_is_needed("puts") || rt_is_needed("putchar")) {
+            any = true;
+            rt_compile_c(g_rt_puts);
         }
         if (rt_is_needed("__occ_assert_fail")) { any = true; rt_compile_c(g_rt_assert); }
         if (rt_is_needed("strdup") || rt_is_needed("strndup")) { any = true; rt_compile_c(g_rt_strdup); }

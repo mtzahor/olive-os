@@ -7,11 +7,15 @@ import argparse
 import os
 import re
 import select
+import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
+import zlib
 from pathlib import Path
 
 REQUIRED_MARKERS = [
@@ -165,6 +169,8 @@ REQUIRED_MARKERS = [
     "Generated Ed25519 key: /home/.ssh/id_ed25519",
     "ssh-ed25519 ",
     "[FILES] Selftest PASS",
+    "fat32-24k",
+    "UNSUPPORTED / LIMITATIONS",
     "[OCC-C11] PASS",
     "[OCC-C23-C2Y] PASS",
     "[OCC-BENCH]",
@@ -182,6 +188,58 @@ def main() -> int:
     dbg_fd, dbg_path = tempfile.mkstemp(prefix="olive_qemu_dbg_", suffix=".log")
     os.close(dbg_fd)
 
+    tmp_files_dir = tempfile.mkdtemp(prefix="olive_files_test_")
+    files_tag = Path(tmp_files_dir) / "FILES.TAG"
+    files_tag.write_bytes(b"OLIVE_FILES_TEST_DISPOSABLE\n")
+    big_bin = Path(tmp_files_dir) / "BIGTEST.BIN"
+    big_data = bytes(((i * 131 + (i >> 8) * 17) & 0xFF) for i in range(24576))
+    big_bin.write_bytes(big_data)
+    files_img = Path(tmp_files_dir) / "files-test.img"
+    mk_rc = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve().parent / "mkimage.py"),
+            "-o", str(files_img),
+            f"FILES.TAG={files_tag}",
+            f"BIGTEST.BIN={big_bin}",
+        ],
+        capture_output=True, text=True,
+    )
+    if mk_rc.returncode != 0:
+        shutil.rmtree(tmp_files_dir, ignore_errors=True)
+        print(f"[TEST FAILED] mkimage for files test failed: {mk_rc.stderr}", file=sys.stderr)
+        return 1
+    # Mark partition 1 as Microsoft Basic Data "Olive OS Data" so Files treats it as writable (non-ESP).
+    with open(files_img, "r+b") as ff:
+        data = bytearray(ff.read())
+        sec_sz = 512
+        hdr_off = sec_sz
+        ent_lba = struct.unpack_from("<Q", data, hdr_off + 72)[0]
+        ent_cnt = struct.unpack_from("<I", data, hdr_off + 80)[0]
+        ent_sz = struct.unpack_from("<I", data, hdr_off + 84)[0]
+        ent_off = ent_lba * sec_sz
+        data[ent_off:ent_off + 16] = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7").bytes_le
+        name_u16 = "Olive OS Data".encode("utf-16le").ljust(72, b"\x00")
+        data[ent_off + 56:ent_off + 128] = name_u16
+        arr_bytes = bytes(data[ent_off:ent_off + ent_cnt * ent_sz])
+        arr_crc = zlib.crc32(arr_bytes) & 0xFFFFFFFF
+        struct.pack_into("<I", data, hdr_off + 88, arr_crc)
+        struct.pack_into("<I", data, hdr_off + 16, 0)
+        hdr_sz = struct.unpack_from("<I", data, hdr_off + 12)[0]
+        hdr_crc = zlib.crc32(bytes(data[hdr_off:hdr_off + hdr_sz])) & 0xFFFFFFFF
+        struct.pack_into("<I", data, hdr_off + 16, hdr_crc)
+        bk_lba = struct.unpack_from("<Q", data, hdr_off + 32)[0]
+        bk_hdr_off = bk_lba * sec_sz
+        bk_ent_lba = struct.unpack_from("<Q", data, bk_hdr_off + 72)[0]
+        bk_ent_off = bk_ent_lba * sec_sz
+        data[bk_ent_off:bk_ent_off + len(arr_bytes)] = arr_bytes
+        struct.pack_into("<I", data, bk_hdr_off + 88, arr_crc)
+        struct.pack_into("<I", data, bk_hdr_off + 16, 0)
+        bk_crc = zlib.crc32(bytes(data[bk_hdr_off:bk_hdr_off + hdr_sz])) & 0xFFFFFFFF
+        struct.pack_into("<I", data, bk_hdr_off + 16, bk_crc)
+        ff.seek(0)
+        ff.write(data)
+
     cmd = [
         "qemu-system-x86_64",
         "-machine", "q35",
@@ -198,7 +256,7 @@ def main() -> int:
         "-drive", f"id=ufs0,if=none,format=raw,readonly=on,file.locking=off,file={args.image}",
         "-device", "ufs,id=ufsc0",
         "-device", "ufs-lu,bus=ufsc0,drive=ufs0,lun=0",
-        "-drive", f"id=nvme0,if=none,format=raw,readonly=on,file.locking=off,file={args.image}",
+        "-drive", f"id=nvme0,if=none,format=raw,file.locking=off,file={files_img}",
         "-device", "nvme,drive=nvme0,serial=OLIVENVME01",
         "-drive", f"id=usb0,if=none,format=raw,readonly=on,file.locking=off,file={args.image}",
         "-device", "usb-storage,bus=xhci.0,drive=usb0",
@@ -260,6 +318,7 @@ def main() -> int:
         "rm -f /tmp/vitest.txt",
         "vi -c \"wq\" /mnt/vol0/README.TXT",
         "man cc | head -n 6",
+        "man cc | grep UNSUPPORTED",
         "cc /home/hello.c -o /tmp/hello",
         "/tmp/hello",
         "/tmp/hello | grep fib | tr a-z A-Z",
@@ -446,6 +505,7 @@ def main() -> int:
             os.unlink(dbg_path)
         except OSError:
             pass
+        shutil.rmtree(tmp_files_dir, ignore_errors=True)
 
     missing = [m for m in REQUIRED_MARKERS if m not in full]
     if not re.search(r"\[PWR\] Flushed \d+ writable volume\(s\) \(\d+ dirty\) and \d+ drive cache\(s\) before poweroff", full):

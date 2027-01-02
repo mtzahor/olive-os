@@ -50,6 +50,7 @@
 #define TKF_F32       (1U << 3)
 #define TKF_BITINT    (1U << 4)
 #define TKF_CHAR_LIT  (1U << 5)
+#define TKF_NONDEC    (1U << 6)
 
 /* Token kinds */
 typedef enum {
@@ -352,6 +353,8 @@ typedef struct {
     u32          ret_patches[OCC_MAX_LOOP_JMP];
     u32          ret_patch_cnt;
     i32          ret_val_rbp;   /* temp slot if defers run on return */
+    i32          sret_rbp;      /* hidden return buffer pointer slot for aggregate return */
+    bool         has_sret;
     i32          va_save_rbp;   /* 176-byte register save area for variadic funcs */
     u32          va_init_gp_off;
     u32          va_init_fp_off;
@@ -402,11 +405,14 @@ typedef struct {
     /* Runtime tracking */
     u32  off_start;
     bool has_main;
+    bool uses_fp;
     u64  fp_neg_f64_va;
     u64  fp_neg_f32_va;
     u64  fp_abs_f64_va;
     u64  fp_abs_f32_va;
     u64  fp_u64_bias_va;
+    u64  fp_u63_f64_va;
+    u64  fp_u63_f32_va;
     u64  stdout_lock_va;
     u64  alloc_lock_va;
     u64  alloc_head_va;
@@ -503,8 +509,8 @@ void occ_emit_store_bf(OccTypeId ty, u8 bit_off, u8 bit_width);
 void occ_emit_memcpy_rax_from_rcx(u32 bytes);
 void occ_emit_convert(OccTypeId from_ty, OccTypeId to_ty);
 void occ_emit_to_bool(OccTypeId ty);
-void occ_emit_binop_int(u8 op, OccTypeId lty, OccTypeId rty);
-bool occ_try_peep_binop_imm(u8 op, OccTypeId lty, OccTypeId rty, u32 push_off);
+void occ_emit_binop_int(u8 op, OccTypeId cty);
+bool occ_try_peep_binop_imm(u8 op, OccTypeId cty, u32 push_off);
 void occ_emit_binop_fp(u8 op, OccTypeId ty);
 void occ_emit_cmp_fp(u8 op, OccTypeId ty);
 void occ_emit_neg_fp(OccTypeId ty);
@@ -518,6 +524,7 @@ u64  occ_bss_alloc(u32 size, u32 align);
 u64  occ_get_fp_neg_mask_va(bool is_f32);
 u64  occ_get_fp_abs_mask_va(bool is_f32);
 u64  occ_get_u64_bias_va(void);
+u64  occ_get_fp_u63_va(bool is_f32);
 
 void occ_emit_start_stub(void);
 void occ_emit_needed_runtime(void);
