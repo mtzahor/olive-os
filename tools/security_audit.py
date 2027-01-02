@@ -46,6 +46,9 @@ ANALYZER_TARGETS = [
     ("user/lib/web_html.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/web_css.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/web_layout.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/lib/web_sec.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/lib/web_js.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/lib/web_js_dom.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/ramfs.c", ["-Iinclude", "-Iuser"]),
 ]
 

@@ -223,6 +223,9 @@ APPS_OBJS := \
 	$(BUILD)/user/lib/web_html.o \
 	$(BUILD)/user/lib/web_css.o \
 	$(BUILD)/user/lib/web_layout.o \
+	$(BUILD)/user/lib/web_sec.o \
+	$(BUILD)/user/lib/web_js.o \
+	$(BUILD)/user/lib/web_js_dom.o \
 	$(patsubst user/apps/%.c,$(BUILD)/user/apps/%.o,$(APPS_SRCS))
 
 NETD_SRCS := \
@@ -315,7 +318,7 @@ $(BUILD)/user/shell.o: user/shell.c user/olive.h user/lib/acpi_user.h user/lib/p
 	@mkdir -p $(dir $@)
 	$(CC) $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -c $< -o $@
 
-$(BUILD)/user/lib/%.o: user/lib/%.c user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h user/lib/web_engine.h user/olive.h include/olive/ramfs.h include/olive/acpi.h include/olive/syscall.h include/olive/time_tz.h include/olive/types.h
+$(BUILD)/user/lib/%.o: user/lib/%.c user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h user/lib/web_engine.h user/lib/web_sec.h user/lib/web_js.h user/olive.h include/olive/ramfs.h include/olive/acpi.h include/olive/syscall.h include/olive/time_tz.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
@@ -455,6 +458,7 @@ web-test:
 	@mkdir -p $(BUILD)/tests
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
 		-Iinclude -Iuser/lib tests/test_web_engine.c user/lib/web_html.c user/lib/web_css.c user/lib/web_layout.c \
+		user/lib/web_sec.c user/lib/web_js.c user/lib/web_js_dom.c \
 		-o $(BUILD)/tests/test_web_engine
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
 		$(BUILD)/tests/test_web_engine

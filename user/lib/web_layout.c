@@ -857,20 +857,87 @@ static i32 layout_replaced(LayoutCtx *ctx, i32 node_idx, i32 x, i32 y, i32 avail
     }
 
     if (nd->tag == WEB_TAG_IMG) {
-        usize al = 0;
+        usize sl = 0, al = 0;
+        const char *src = web_node_attr(eng, node_idx, "src", &sl);
         const char *alt = web_node_attr(eng, node_idx, "alt", &al);
-        i32 w = parse_attr_i32(eng, node_idx, "width", 180);
-        i32 h = parse_attr_i32(eng, node_idx, "height", 56);
-        if (w > avail_w) w = avail_w;
-        if (w < 48) w = 48;
-        if (h < 28) h = 28;
+        i32 slot = -1;
+        if (src && sl > 0 && eng->image_pixels) {
+            char url_buf[192];
+            usize cl = sl < sizeof(url_buf) - 1 ? sl : sizeof(url_buf) - 1;
+            web_memcpy(url_buf, src, cl); url_buf[cl] = 0;
+            slot = web_img_find(eng, url_buf);
+        }
+        i32 def_w = (slot >= 0) ? (i32)eng->images[slot].w : 180;
+        i32 def_h = (slot >= 0) ? (i32)eng->images[slot].h : 56;
+        i32 w = parse_attr_i32(eng, node_idx, "width", def_w);
+        i32 h = parse_attr_i32(eng, node_idx, "height", def_h);
+        if (w > avail_w) {
+            if (def_w > 0 && slot >= 0) h = (h * avail_w) / def_w;
+            w = avail_w;
+        }
+        if (slot < 0) { if (w < 48) w = 48; if (h < 28) h = 28; }
+        else { if (w < 1) w = 1; if (h < 1) h = 1; }
         if (!dry_run) {
             alloc_box(ctx, node_idx, x, y, w, h);
-            dl_rect(ctx, x, y, w, h, eng->dark_mode ? WEB_RGB(30, 41, 59) : WEB_RGB(226, 232, 240), 6, st->opacity);
-            dl_border(ctx, x, y, w, h, 6, 1, WEB_RGB(148, 163, 184), 0, st->opacity);
-            const char *lbl = (alt && al > 0) ? alt : "[image]";
-            usize ll = (alt && al > 0) ? al : 7;
-            dl_text(ctx, x + 10, y + (h - 14) / 2, w - 20, 14, st, lbl, ll, WEB_RGB(100, 116, 139));
+            if (slot >= 0) {
+                WebDisplayCmd c;
+                web_zero(&c, sizeof(c));
+                c.kind = WEB_DL_IMAGE;
+                c.x = x; c.y = y; c.w = w; c.h = h;
+                c.r = slot;
+                c.opacity = st->opacity;
+                dl_push(ctx, &c);
+            } else {
+                dl_rect(ctx, x, y, w, h, eng->dark_mode ? WEB_RGB(30, 41, 59) : WEB_RGB(226, 232, 240), 6, st->opacity);
+                dl_border(ctx, x, y, w, h, 6, 1, WEB_RGB(148, 163, 184), 0, st->opacity);
+                const char *lbl = (alt && al > 0) ? alt : "[image]";
+                usize ll = (alt && al > 0) ? al : 7;
+                dl_text(ctx, x + 10, y + (h - 14) / 2, w - 20, 14, st, lbl, ll, WEB_RGB(100, 116, 139));
+            }
+        }
+        return h + 6;
+    }
+
+    if (nd->tag == WEB_TAG_CANVAS) {
+        i32 w = parse_attr_i32(eng, node_idx, "width", 260);
+        i32 h = parse_attr_i32(eng, node_idx, "height", 120);
+        if (w > avail_w) w = avail_w;
+        if (w < 16) w = 16;
+        if (h < 16) h = 16;
+        if (!dry_run) {
+            alloc_box(ctx, node_idx, x, y, w, h);
+            draw_box_decor(ctx, st, x, y, w, h);
+            dl_clip_push(ctx, x, y, w, h);
+            for (u32 i = 0; i < eng->canvas_cmd_cnt; i++) {
+                const WebCanvasCmd *cc = &eng->canvas_cmds[i];
+                if (cc->node_idx != node_idx) continue;
+                switch (cc->kind) {
+                case WEB_CANVAS_FILL_RECT:
+                    dl_rect(ctx, x + cc->x, y + cc->y, cc->w, cc->h, cc->color, 0, st->opacity);
+                    break;
+                case WEB_CANVAS_STROKE_RECT:
+                    dl_border(ctx, x + cc->x, y + cc->y, cc->w, cc->h, 0, 1, cc->color, 0, st->opacity);
+                    break;
+                case WEB_CANVAS_CLEAR_RECT:
+                    dl_rect(ctx, x + cc->x, y + cc->y, cc->w, cc->h,
+                            (st->bg_color >> 24) > 0 ? st->bg_color : (eng->dark_mode ? WEB_RGB(15, 23, 42) : WEB_RGB(255, 255, 255)), 0, 255);
+                    break;
+                case WEB_CANVAS_LINE:
+                    dl_line(ctx, x + cc->x, y + cc->y, x + cc->w, y + cc->h, cc->r > 0 ? cc->r : 2, cc->color, st->opacity);
+                    break;
+                case WEB_CANVAS_CIRCLE:
+                    dl_circle(ctx, x + cc->x, y + cc->y, cc->r, cc->color, cc->filled != 0, st->opacity);
+                    break;
+                case WEB_CANVAS_TEXT:
+                    if (cc->text_off && cc->text_len > 0) {
+                        dl_text(ctx, x + cc->x, y + cc->y, w - cc->x, 18, st,
+                                eng->text_pool + cc->text_off, cc->text_len, cc->color);
+                    }
+                    break;
+                default: break;
+                }
+            }
+            dl_clip_pop(ctx);
         }
         return h + 6;
     }
@@ -950,14 +1017,24 @@ static i32 layout_replaced(LayoutCtx *ctx, i32 node_idx, i32 x, i32 y, i32 avail
         i32 bw = 180;
         if (avail_w < bw) bw = avail_w;
         i32 bh = 28;
+        bool is_pw = (tp && web_slice_eq_ci(tp, tl, "password"));
+        char masked[96];
         const char *show = (vl_s && vl > 0) ? vl_s : ((ph && pl > 0) ? ph : "");
         usize sl = (vl_s && vl > 0) ? vl : ((ph && pl > 0) ? pl : 0);
+        if (is_pw && vl_s && vl > 0) {
+            usize ml = vl < sizeof(masked) - 1 ? vl : sizeof(masked) - 1;
+            for (usize k = 0; k < ml; k++) masked[k] = '*';
+            masked[ml] = 0;
+            show = masked;
+            sl = ml;
+        }
         u32 tcol = (vl_s && vl > 0) ? st->color : WEB_RGB(148, 163, 184);
         if (!dry_run) {
             alloc_box(ctx, node_idx, x, y, bw, bh);
             draw_box_decor(ctx, st, x, y, bw, bh);
+            if (nd->focused) dl_border(ctx, x, y, bw, bh, 4, 2, WEB_RGB(99, 102, 241), 0, 255);
             if (sl > 0) dl_text(ctx, x + 8, y + 6, bw - 16, 16, st, show, sl, tcol);
-            add_control(ctx, (tp && web_slice_eq_ci(tp, tl, "password")) ? WEB_CTRL_PASSWORD : WEB_CTRL_TEXT,
+            add_control(ctx, is_pw ? WEB_CTRL_PASSWORD : WEB_CTRL_TEXT,
                         node_idx, x, y, bw, bh, nm, nl, vl_s, vl);
         }
         return bh + 4;
@@ -1073,8 +1150,8 @@ static i32 layout_node(LayoutCtx *ctx, i32 node_idx, i32 x, i32 y, i32 avail_w, 
     if (st->display == WEB_DISP_NONE) return 0;
 
     if (nd->tag == WEB_TAG_HR || nd->tag == WEB_TAG_PROGRESS || nd->tag == WEB_TAG_METER ||
-        nd->tag == WEB_TAG_IMG || nd->tag == WEB_TAG_SVG || nd->tag == WEB_TAG_INPUT ||
-        nd->tag == WEB_TAG_BUTTON || nd->tag == WEB_TAG_SELECT) {
+        nd->tag == WEB_TAG_IMG || nd->tag == WEB_TAG_SVG || nd->tag == WEB_TAG_CANVAS ||
+        nd->tag == WEB_TAG_INPUT || nd->tag == WEB_TAG_BUTTON || nd->tag == WEB_TAG_SELECT) {
         return layout_replaced(ctx, node_idx, x + st->margin[WEB_LEFT], y,
                                avail_w - st->margin[WEB_LEFT] - st->margin[WEB_RIGHT], dry_run);
     }

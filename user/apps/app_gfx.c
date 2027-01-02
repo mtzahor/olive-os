@@ -416,6 +416,29 @@ void agfx_blit_rgb565_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, const u16 *src, i
     }
 }
 
+void agfx_blit_argb(i32 x, i32 y, i32 w, i32 h, const u32 *src, i32 sw, i32 sh) {
+    if (!src || sw <= 0 || sh <= 0 || w <= 0 || h <= 0) return;
+    ARect c = rect_isect((ARect){ x, y, w, h }, g_clip);
+    if (c.w <= 0 || c.h <= 0) return;
+    for (i32 py = c.y; py < c.y + c.h; py++) {
+        i32 sy = ((py - y) * sh) / h;
+        if (sy < 0) sy = 0;
+        if (sy >= sh) sy = sh - 1;
+        const u32 *srow = src + (usize)sy * (usize)sw;
+        u32 *drow = g_px + (usize)py * (usize)g_stride;
+        for (i32 px = c.x; px < c.x + c.w; px++) {
+            i32 sx = ((px - x) * sw) / w;
+            if (sx < 0) sx = 0;
+            if (sx >= sw) sx = sw - 1;
+            u32 sp = srow[sx];
+            u32 sa = sp >> 24;
+            if (sa == 0) continue;
+            if (sa >= 255U) drow[px] = sp;
+            else drow[px] = premul_over(drow[px], sp & 0x00FFFFFFU, sa);
+        }
+    }
+}
+
 i32 agfx_text_wn(const AaFont *f, const char *s, usize len) {
     i32 w = 0;
     for (usize i = 0; i < len && s[i]; i++) {

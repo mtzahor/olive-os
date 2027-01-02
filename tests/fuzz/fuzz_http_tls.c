@@ -42,6 +42,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     (void)http_dechunk(data, size, dst, sizeof(dst));
     (void)http_dechunk(data, size, dst, 0);
 
+    /* 3b. RFC 1951 Inflate & RFC 1952 Gzip decompression */
+    (void)http_inflate(data, size, dst, sizeof(dst));
+    (void)http_gunzip(data, size, dst, sizeof(dst));
+    (void)http_gunzip(data, size, dst, 0);
+
     /* 4. TLS X.509 CN extractor (including tiny/zero cap edge cases) */
     char cn[64];
     tls_extract_cert_cn(data, size, cn, sizeof(cn));

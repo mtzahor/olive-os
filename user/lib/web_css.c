@@ -1191,6 +1191,21 @@ static bool match_compound(const WebEngine *eng, i32 node_idx, const char *sel, 
                     }
                 }
                 if (!any) return false;
+            } else if (web_slice_eq_ci(sel + ns, nlen, "has") && arg) {
+                /* Basic :has(descendant) matcher bounded by WEB_MAX_NODES */
+                bool matched = false;
+                i16 cur = nd->first_child;
+                u32 visited = 0;
+                while (cur >= 0 && (u32)cur < eng->node_cnt && visited++ < 128U) {
+                    if (match_selector_full(eng, cur, arg, argl, depth + 1)) { matched = true; break; }
+                    if (eng->nodes[cur].first_child >= 0) cur = eng->nodes[cur].first_child;
+                    else {
+                        while (cur >= 0 && cur != node_idx && eng->nodes[cur].next_sib < 0) cur = eng->nodes[cur].parent;
+                        if (cur == node_idx || cur < 0) break;
+                        cur = eng->nodes[cur].next_sib;
+                    }
+                }
+                if (!matched) return false;
             } else {
                 return false;
             }
@@ -1995,4 +2010,23 @@ void web_compute_styles(WebEngine *eng, i32 hover_node) {
         }
     }
     eng->text_style_end = eng->text_used;
+}
+
+bool web_css_match_selector(const WebEngine *eng, i32 node_idx, const char *sel, usize len) {
+    if (!eng || node_idx < 0 || (u32)node_idx >= eng->node_cnt || !sel || len == 0) return false;
+    usize st = 0;
+    i32 pd = 0, bd = 0;
+    for (usize i = 0; i <= len; i++) {
+        if (i < len) {
+            if (sel[i] == '(') pd++;
+            else if (sel[i] == ')' && pd > 0) pd--;
+            else if (sel[i] == '[') bd++;
+            else if (sel[i] == ']' && bd > 0) bd--;
+        }
+        if (i == len || (sel[i] == ',' && pd == 0 && bd == 0)) {
+            if (i > st && match_selector_full(eng, node_idx, sel + st, i - st, 0)) return true;
+            st = i + 1;
+        }
+    }
+    return false;
 }

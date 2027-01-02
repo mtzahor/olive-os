@@ -707,7 +707,7 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
         CapSlot s;
         i64 rc = cap_table_lookup_ref(&proc->caps, (u32)a0, CAP_PROCESS, RIGHT_WRITE, &s);
         if (rc != OLIVE_OK) return rc;
-        if (a2 == 0 || a2 > (4 * 1024 * 1024)) {
+        if (a2 == 0 || a2 > (12 * 1024 * 1024)) {
             cap_obj_unref(s.obj);
             return OLIVE_ERR_INVAL;
         }

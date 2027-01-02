@@ -307,8 +307,11 @@ void tls_extract_cert_cn(const u8 *cert_der, usize len, char *cn_out, usize cn_c
 bool  http_parse_url(const char *url, bool *is_https, char *host, usize hcap,
                      u16 *port, char *path, usize pcap);
 bool  http_find_header_val(const char *hdrs, usize hlen, const char *name, char *out, usize cap);
+usize http_collect_headers(const char *hdrs, usize hlen, const char *name, char *out, usize cap);
 bool  http_chunked_is_complete(const u8 *src, usize len);
 usize http_dechunk(const u8 *src, usize len, u8 *dst, usize cap);
+i64   http_inflate(const u8 *src, usize src_len, u8 *dst, usize dst_cap);
+i64   http_gunzip(const u8 *src, usize src_len, u8 *dst, usize dst_cap);
 void  http_resolve_redirect_url(bool is_https, const char *host, u16 port, const char *cur_path,
                                 const char *loc, char *out_url, usize out_cap);
 void  http_fetch_url(const char *url, OliveHttpResp *resp);

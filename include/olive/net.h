@@ -173,7 +173,14 @@ typedef struct {
     u64 bytes_tx;
 } OliveNetStatus;
 
-/* Shared VMO header for NET_OP_FETCH (client writes final_url, netd writes full response + body[]) */
+/* HTTP response flag bits */
+#define OLIVE_HTTP_FLAG_GZIP       (1U << 0)
+#define OLIVE_HTTP_FLAG_DEFLATE    (1U << 1)
+#define OLIVE_HTTP_FLAG_CHUNKED    (1U << 2)
+#define OLIVE_HTTP_FLAG_NOSNIFF    (1U << 3)
+#define OLIVE_HTTP_FLAG_REDIRECTED (1U << 4)
+
+/* Shared VMO header for NET_OP_FETCH (client writes final_url + optional req_*, netd writes full response + body[]) */
 typedef struct {
     i32  status_code;
     u32  body_len;
@@ -185,7 +192,25 @@ typedef struct {
     char content_type[64];
     char tls_cert_cn[64];
     char error_msg[96];
-    /* Followed immediately by u8 body[body_len] */
+
+    /* Optional request parameters (zeroed by default for simple GET callers) */
+    char req_method[8];
+    char req_cookie[512];
+    char req_referer[256];
+    char req_content_type[64];
+    char req_origin[128];
+    u32  req_body_len;
+
+    /* Response telemetry & security headers */
+    u32  raw_bytes;
+    u32  resp_flags;
+    char resp_csp[512];
+    char resp_hsts[128];
+    char resp_xfo[64];
+    char resp_referrer_policy[64];
+    char resp_cors_origin[128];
+    char resp_set_cookie[512];
+    /* Followed immediately by u8 body[body_len] (or POST req_body[req_body_len] on input) */
 } OliveHttpResp;
 
 #define OLIVE_HTTP_BODY_OFF   sizeof(OliveHttpResp)

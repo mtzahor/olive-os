@@ -795,6 +795,49 @@ int main(void) {
                "x509_verify_hostname rejects absent host with >32 SAN entries");
     }
 
+    /* ---- 7. RFC 1951 Inflate / RFC 1952 Gzip & security header extraction ---- */
+    {
+        /* Stored deflate block ("hello") */
+        static const u8 stored_def[] = { 0x01, 0x05, 0x00, 0xFA, 0xFF, 'h', 'e', 'l', 'l', 'o' };
+        u8 out[64];
+        i64 olen = http_inflate(stored_def, sizeof(stored_def), out, sizeof(out));
+        expect(olen == 5 && memcmp(out, "hello", 5) == 0,
+               "http_inflate decodes stored RFC 1951 block");
+
+        /* Truncated / corrupt deflate must fail cleanly */
+        static const u8 bad_def[] = { 0x01, 0x05, 0x00, 0x00, 0x00, 'h' };
+        expect(http_inflate(bad_def, sizeof(bad_def), out, sizeof(out)) < 0,
+               "http_inflate rejects bad stored block complement");
+
+        /* Valid gzip wrapping "hello" (CRC32=0x3610a686, ISIZE=5) */
+        static const u8 gz_hello[] = {
+            0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+            0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00,
+            0x86, 0xA6, 0x10, 0x36, 0x05, 0x00, 0x00, 0x00
+        };
+        olen = http_gunzip(gz_hello, sizeof(gz_hello), out, sizeof(out));
+        expect(olen == 5 && memcmp(out, "hello", 5) == 0,
+               "http_gunzip decodes fixed-Huffman RFC 1952 stream with CRC32");
+
+        /* Corrupt CRC must be rejected */
+        u8 gz_bad[sizeof(gz_hello)];
+        memcpy(gz_bad, gz_hello, sizeof(gz_hello));
+        gz_bad[17] ^= 0xFF;
+        expect(http_gunzip(gz_bad, sizeof(gz_bad), out, sizeof(out)) < 0,
+               "http_gunzip rejects corrupted CRC-32");
+
+        /* Multi-header collection (Set-Cookie) */
+        static const char multi_hdr[] =
+            "HTTP/1.1 200 OK\r\n"
+            "Set-Cookie: a=1; Path=/\r\n"
+            "Content-Security-Policy: default-src 'self'\r\n"
+            "Set-Cookie: b=2; HttpOnly\r\n\r\n";
+        char collected[256];
+        usize clen = http_collect_headers(multi_hdr, strlen(multi_hdr), "Set-Cookie", collected, sizeof(collected));
+        expect(clen > 0 && strstr(collected, "a=1") && strstr(collected, "b=2"),
+               "http_collect_headers collects multiple Set-Cookie headers");
+    }
+
     printf("=== TLS/X.509 Summary: %d passed, %d failed ===\n", g_passes, g_fails);
     return g_fails == 0 ? 0 : 1;
 }

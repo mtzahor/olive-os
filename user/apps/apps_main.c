@@ -324,6 +324,13 @@ bool rpc_net_fetch_vmo(const char *url, u32 vmo_cap, OliveHttpResp *resp_va) {
     return rep.status == OLIVE_OK;
 }
 
+bool rpc_net_fetch_ex_vmo(u32 vmo_cap, OliveHttpResp *resp_va) {
+    if (!vmo_cap || !resp_va) return false;
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_NET_FETCH, NULL, 0, vmo_cap, &rep)) return false;
+    return rep.status == OLIVE_OK;
+}
+
 bool rpc_ssh_open_vmo(u32 vmo_cap) {
     if (!vmo_cap) return false;
     WmRpcRepPayload rep;

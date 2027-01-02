@@ -72,6 +72,7 @@ void agfx_draw_line_aa(i32 x0, i32 y0, i32 x1, i32 y1, u32 argb);
 void agfx_hline(i32 x, i32 y, i32 w, u32 argb);
 void agfx_vline(i32 x, i32 y, i32 h, u32 argb);
 void agfx_blit_rgb565_rrect(i32 x, i32 y, i32 w, i32 h, i32 r, const u16 *src, i32 sw, i32 sh);
+void agfx_blit_argb(i32 x, i32 y, i32 w, i32 h, const u32 *src, i32 sw, i32 sh);
 
 /* Typography */
 i32  agfx_text_w(const AaFont *f, const char *s);
@@ -111,6 +112,7 @@ bool rpc_net_ping(const char *host, u32 *out_ip, u32 *out_rtt_ms, char *err, usi
 bool rpc_net_dns(const char *host, u32 *out_ip);
 bool rpc_net_dhcp(OliveNetStatus *out, char *err, usize err_cap);
 bool rpc_net_fetch_vmo(const char *url, u32 vmo_cap, OliveHttpResp *resp_va);
+bool rpc_net_fetch_ex_vmo(u32 vmo_cap, OliveHttpResp *resp_va);
 bool rpc_ssh_open_vmo(u32 vmo_cap);
 bool rpc_ssh_io_vmo(u32 vmo_cap);
 bool rpc_ssh_close(u32 sid);

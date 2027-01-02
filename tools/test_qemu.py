@@ -126,7 +126,7 @@ REQUIRED_MARKERS = [
     "[ECSECTEST] PASS: shell refused another port, PCI device BAR, PCIe MCFG, and second registration",
     "SSE2 worker stack align PASS",
     "[BENCH3D] SDF multi-thread frame OK",
-    "[BROWSER] HTML5/CSS3 engine selftest PASS",
+    "[BROWSER] HTML5/CSS3/JS/Security engine selftest PASS",
     "[WIFI] Selftest saved /etc/wifi.conf (mode 0600, owner readback OK)",
     "-rw-------",
     "Permission denied",

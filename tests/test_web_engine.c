@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "web_engine.h"
+#include "web_sec.h"
+#include "web_js.h"
 
 static WebEngine *alloc_eng(i32 vw, i32 vh, bool dark) {
     WebEngine *e = (WebEngine *)calloc(1, sizeof(WebEngine));
@@ -255,12 +257,224 @@ static void test_bugfix_regressions(void) {
     printf("  [PASS] Bugfix regressions (calc/minmax/:is/@layer/:nth/margin/hover/pool/wide-DOM/URL)\n");
 }
 
+static void test_js_engine_language(void) {
+    WebEngine *e = (WebEngine *)calloc(1, sizeof(WebEngine));
+    WebSecurity *sec = (WebSecurity *)calloc(1, sizeof(WebSecurity));
+    JsVm *vm = (JsVm *)calloc(1, sizeof(JsVm));
+    assert(e && sec && vm);
+    web_engine_reset(e, 800, 600, false);
+    web_sec_init(sec);
+    js_vm_init(vm, e, sec, NULL);
+
+    char out[256];
+    /* Pure-integer IEEE-754 math & expressions */
+    const char *mexpr = "Math.sqrt(16) + Math.floor(3.9) + Math.ceil(1.1)";
+    JsVal v = js_vm_eval(vm, mexpr, strlen(mexpr), "t");
+    js_val_to_cstr(vm, v, out, sizeof(out));
+    assert(strcmp(out, "9") == 0);
+
+    /* Closures, arrow functions, array map/filter/reduce, destructuring, spread */
+    static const char k_lang[] =
+        "function makeAdder(x){ return (y) => x + y; }"
+        "const add10 = makeAdder(10);"
+        "const nums = [1, 2, 3, 4];"
+        "const doubled = [...nums].map(n => n * 2).filter(n => n > 2);"
+        "const sum = doubled.reduce((a, b) => a + b, 0);"
+        "const obj = { a: 5, b: null };"
+        "const { a } = obj;"
+        "const fb = obj.b ?? 7;"
+        "const opt = obj?.missing?.x ?? 3;"
+        "add10(sum) + a + fb + opt;";
+    v = js_vm_eval(vm, k_lang, sizeof(k_lang) - 1, "lang");
+    js_val_to_cstr(vm, v, out, sizeof(out));
+    assert(strcmp(out, "43") == 0); /* 10 + (4+6+8) + 5 + 7 + 3 = 43 */
+
+    /* Classes, template literals, try/catch, JSON */
+    static const char k_cls[] =
+        "class Box { constructor(v){ this.v = v; } get(){ return this.v * 3; } }"
+        "const bx = new Box(4);"
+        "let caught = '';"
+        "try { throw new Error('boom'); } catch (e) { caught = e.message; }"
+        "const parsed = JSON.parse('{\"k\":42}');"
+        "`${bx.get()}-${caught}-${parsed.k}`;";
+    v = js_vm_eval(vm, k_cls, sizeof(k_cls) - 1, "cls");
+    js_val_to_cstr(vm, v, out, sizeof(out));
+    assert(strcmp(out, "12-boom-42") == 0);
+
+    /* Map, Set, Promise */
+    static const char k_col[] =
+        "const m = new Map(); m.set('x', 9);"
+        "const s = new Set(); s.add(1); s.add(1); s.add(2);"
+        "let pv = 0; Promise.resolve(5).then(x => { pv = x; });"
+        "m.get('x') + s.size + pv;";
+    v = js_vm_eval(vm, k_col, sizeof(k_col) - 1, "col");
+    js_val_to_cstr(vm, v, out, sizeof(out));
+    assert(strcmp(out, "16") == 0); /* 9 + 2 + 5 */
+
+    /* Step-budget terminates infinite loops safely */
+    vm->step_budget = 5000U;
+    (void)js_vm_eval(vm, "while(true){}", 13, "dos");
+    assert(vm->throwing || vm->timed_out);
+
+    free(vm); free(sec); free(e);
+    printf("  [PASS] JS engine language (soft-f64, closures, arrows, classes, JSON, Map/Set, Promise, DoS budget)\n");
+}
+
+static void test_js_dom_events_canvas_timers(void) {
+    WebEngine *e = (WebEngine *)calloc(1, sizeof(WebEngine));
+    WebSecurity *sec = (WebSecurity *)calloc(1, sizeof(WebSecurity));
+    JsVm *vm = (JsVm *)calloc(1, sizeof(JsVm));
+    assert(e && sec && vm);
+    web_engine_reset(e, 800, 600, false);
+    web_strcpy(e->base_href, "https://app.olive.test/", sizeof(e->base_href));
+    web_sec_init(sec);
+    web_sec_reset_page(sec, "https://app.olive.test/");
+    web_css_load_ua(e);
+
+    static const char k_html[] =
+        "<!DOCTYPE html><html><body>"
+        "<div id='box' class='init'>old</div>"
+        "<button id='btn'>Go</button>"
+        "<canvas id='cv' width='200' height='80'></canvas>"
+        "<script>"
+        "const b = document.getElementById('box');"
+        "b.textContent = 'updated';"
+        "b.classList.add('active');"
+        "b.style.backgroundColor = '#10b981';"
+        "const li = document.createElement('span');"
+        "li.textContent = 'child';"
+        "b.appendChild(li);"
+        "const btn = document.getElementById('btn');"
+        "btn.addEventListener('click', (ev) => { b.setAttribute('data-clicked', 'yes'); ev.preventDefault(); });"
+        "const ctx = document.getElementById('cv').getContext('2d');"
+        "ctx.fillStyle = '#4f46e5'; ctx.fillRect(10, 10, 50, 30);"
+        "ctx.beginPath(); ctx.arc(80, 40, 12, 0, 6); ctx.fill();"
+        "setTimeout(() => { b.setAttribute('data-timer', 'fired'); }, 50);"
+        "</script></body></html>";
+
+    web_parse_html(e, k_html, sizeof(k_html) - 1);
+    web_compute_styles(e, WEB_NODE_NONE);
+    js_vm_init(vm, e, sec, NULL);
+    js_vm_run_page_scripts(vm, NULL, NULL);
+
+    i32 box = web_dom_get_node_by_id(e, "box");
+    i32 btn = web_dom_get_node_by_id(e, "btn");
+    assert(box >= 0 && btn >= 0);
+
+    char txt[128];
+    web_dom_get_text(e, box, txt, sizeof(txt));
+    assert(strstr(txt, "updated") && strstr(txt, "child"));
+
+    usize al = 0;
+    const char *cls = web_node_attr(e, box, "class", &al);
+    assert(cls && strstr(cls, "active"));
+    const char *sty = web_node_attr(e, box, "style", &al);
+    assert(sty && strstr(sty, "background-color"));
+
+    bool prevented = js_vm_dispatch_event(vm, btn, "click", 0);
+    assert(prevented);
+    assert(web_node_attr(e, box, "data-clicked", &al) != NULL);
+
+    assert(e->canvas_cmd_cnt == 2);
+    assert(js_vm_has_timers(vm));
+    assert(js_vm_tick_timers(vm, 100) == 1);
+    assert(web_node_attr(e, box, "data-timer", &al) != NULL);
+
+    web_compute_styles(e, WEB_NODE_NONE);
+    web_layout_and_paint(e, NULL, NULL);
+    assert(e->dl_cnt > 10);
+
+    free(vm); free(sec); free(e);
+    printf("  [PASS] JS DOM/Events/Canvas2D/Timers + live relayout\n");
+}
+
+static void test_browser_security_and_image_decode(void) {
+    WebSecurity *sec = (WebSecurity *)calloc(1, sizeof(WebSecurity));
+    WebEngine *e = (WebEngine *)calloc(1, sizeof(WebEngine));
+    u32 *px = (u32 *)calloc(WEB_IMG_PX_POOL_CAP / sizeof(u32), sizeof(u32));
+    assert(sec && e && px);
+
+    web_sec_init(sec);
+    web_sec_reset_page(sec, "https://example.com/page");
+
+    /* Navigation safety */
+    assert(!web_sec_url_safe_nav("javascript:alert(1)"));
+    assert(!web_sec_url_safe_nav("vbscript:msgbox(1)"));
+    assert(!web_sec_url_safe_nav("data:text/html,<script>alert(1)</script>"));
+    assert(web_sec_url_safe_nav("https://example.com/ok"));
+
+    /* Origin & SOP */
+    WebOrigin oa, ob, oc;
+    assert(web_sec_parse_origin("https://example.com:443/a", &oa));
+    assert(web_sec_parse_origin("https://example.com/b", &ob));
+    assert(web_sec_parse_origin("http://example.com/b", &oc));
+    assert(web_sec_same_origin(&oa, &ob));
+    assert(!web_sec_same_origin(&oa, &oc));
+
+    /* HSTS & HTTPS-Only upgrade */
+    char upg[256];
+    assert(web_sec_upgrade_url(sec, "http://github.com/repo", upg, sizeof(upg)));
+    assert(strncmp(upg, "https://github.com/", 19) == 0);
+
+    /* Mixed content */
+    assert(!web_sec_check_mixed_content(sec, "http://insecure.test/a.js", true));
+
+    /* Tracker shield */
+    assert(web_sec_is_tracker(sec, "https://www.google-analytics.com/analytics.js"));
+    assert(!web_sec_is_tracker(sec, "https://example.com/app.js"));
+
+    /* CSP Level 2/3 */
+    web_csp_parse(&sec->active_csp, "default-src 'self'; script-src 'self' https://cdn.example.com");
+    assert(web_csp_allow(sec, WEB_CSP_SCRIPT, "https://example.com/app.js", false, false));
+    assert(web_csp_allow(sec, WEB_CSP_SCRIPT, "https://cdn.example.com/lib.js", false, false));
+    assert(!web_csp_allow(sec, WEB_CSP_SCRIPT, "https://evil.test/x.js", false, false));
+    assert(!web_csp_allow(sec, WEB_CSP_SCRIPT, "https://example.com/", true, false));
+    assert(!web_csp_allow(sec, WEB_CSP_SCRIPT, "https://example.com/", false, true));
+
+    /* CORS */
+    assert(web_sec_check_cors(sec, "https://api.other.test/data", "*"));
+    assert(web_sec_check_cors(sec, "https://api.other.test/data", "https://example.com"));
+    assert(!web_sec_check_cors(sec, "https://api.other.test/data", "https://other.test"));
+
+    /* Cookie HttpOnly / Secure / SameSite */
+    assert(web_sec_cookie_set(sec, "https://example.com/", "sid=secret; HttpOnly; Secure; SameSite=Strict", false));
+    assert(web_sec_cookie_set(sec, "https://example.com/", "theme=dark; Path=/", true));
+    char chdr[256];
+    web_sec_cookie_js_get(sec, "https://example.com/", chdr, sizeof(chdr));
+    assert(strstr(chdr, "theme=dark") && !strstr(chdr, "sid="));
+    web_sec_cookie_header(sec, "https://example.com/", true, chdr, sizeof(chdr));
+    assert(strstr(chdr, "sid=secret") && strstr(chdr, "theme=dark"));
+    web_sec_cookie_header(sec, "http://example.com/", true, chdr, sizeof(chdr));
+    assert(!strstr(chdr, "sid=secret"));
+
+    /* Origin-partitioned Web Storage */
+    web_sec_storage_set(sec, "https://a.test", false, "k", "valA");
+    web_sec_storage_set(sec, "https://b.test", false, "k", "valB");
+    assert(strcmp(web_sec_storage_get(sec, "https://a.test", false, "k"), "valA") == 0);
+    assert(strcmp(web_sec_storage_get(sec, "https://b.test", false, "k"), "valB") == 0);
+
+    /* Data-URI BMP image decode */
+    e->image_pixels = px;
+    e->image_px_cap = (u32)(WEB_IMG_PX_POOL_CAP / sizeof(u32));
+    web_engine_reset(e, 800, 600, false);
+    static const char k_bmp_uri[] =
+        "data:image/bmp;base64,Qk1GAAAAAAAAADYAAAAoAAAAAgAAAAIAAAABABgAAAAAABAAAAATCwAAEwsAAAAAAAAAAAAAaUblgbkQAAALnvUqFw8AAA==";
+    i32 slot = web_img_decode(e, k_bmp_uri, (const u8 *)k_bmp_uri, sizeof(k_bmp_uri) - 1);
+    assert(slot >= 0 && e->images[slot].valid && e->images[slot].w == 2 && e->images[slot].h == 2);
+
+    free(px); free(e); free(sec);
+    printf("  [PASS] Security engine (SOP/CSP/HSTS/Mixed/Tracker/CORS/Cookies/Storage) + BMP decode\n");
+}
+
 int main(void) {
-    printf("[WEB-TEST] Running HTML5 + CSS3/CSS4 engine unit tests...\n");
+    printf("[WEB-TEST] Running HTML5 + CSS3/CSS4 + JS + Security engine unit tests...\n");
     test_html5_parser_and_entities();
     test_css_cascade_vars_color_media();
     test_layout_flex_grid_table_details();
     test_bugfix_regressions();
+    test_js_engine_language();
+    test_js_dom_events_canvas_timers();
+    test_browser_security_and_image_decode();
     printf("[WEB-TEST] ALL CHECKS PASSED\n");
     return 0;
 }

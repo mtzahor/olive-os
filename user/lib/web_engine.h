@@ -5,18 +5,22 @@
 /* Freestanding, pure-integer HTML5 + CSS3/CSS4 browser engine for Olive OS.
  * Zero libc, zero floating-point, bounded recursion, single caller-allocated arena. */
 
-#define WEB_MAX_NODES       1536U
-#define WEB_MAX_ATTRS       2048U
-#define WEB_TEXT_POOL       262144U /* 256 KiB */
-#define WEB_MAX_CSS_RULES   512U
-#define WEB_MAX_CSS_SELS    1024U
-#define WEB_MAX_CSS_DECLS   4096U
+#define WEB_MAX_NODES       3072U
+#define WEB_MAX_ATTRS       4096U
+#define WEB_TEXT_POOL       393216U /* 384 KiB */
+#define WEB_MAX_CSS_RULES   1024U
+#define WEB_MAX_CSS_SELS    2048U
+#define WEB_MAX_CSS_DECLS   8192U
 #define WEB_MAX_CSS_VARS    128U
 #define WEB_MAX_CSS_LAYERS  16U
-#define WEB_MAX_STYLESHEETS 8U
-#define WEB_MAX_EXT_SHEETS  4U
-#define WEB_MAX_BOXES       2048U
-#define WEB_MAX_DL_CMDS     4096U
+#define WEB_MAX_STYLESHEETS 16U
+#define WEB_MAX_EXT_SHEETS  8U
+#define WEB_MAX_SCRIPTS     16U
+#define WEB_MAX_IMAGES      16U
+#define WEB_MAX_CANVAS_CMDS 256U
+#define WEB_IMG_PX_POOL_CAP (512U * 1024U) /* bytes (131072 ARGB pixels) */
+#define WEB_MAX_BOXES       3072U
+#define WEB_MAX_DL_CMDS     6144U
 #define WEB_MAX_LINKS       256U
 #define WEB_MAX_CONTROLS    64U
 #define WEB_MAX_DEPTH       48U
@@ -366,6 +370,8 @@ typedef struct {
     u16 name_len;
     u32 val_off;
     u16 val_len;
+    i16 next_attr;
+    u16 pad;
 } WebAttr;
 
 typedef struct {
@@ -378,8 +384,8 @@ typedef struct {
     i16 last_child;
     i16 next_sib;
     i16 prev_sib;
-    u16 attr_start;
-    u16 attr_count;
+    i16 first_attr;
+    u16 pad_a;
     u32 text_off;    /* for WEB_TAG_TEXT */
     u32 text_len;
     u16 var_start;   /* index into computed var table (optional) */
@@ -388,6 +394,46 @@ typedef struct {
     u8  hovered;
     u8  focused;
 } WebNode;
+
+typedef struct {
+    u32 off;
+    u32 len;
+    i16 node_idx;
+    u8  is_ext;
+    u8  is_defer;
+    u8  is_module;
+    u8  pad[3];
+    char src[192];
+} WebScriptRef;
+
+typedef struct {
+    u16 w;
+    u16 h;
+    u32 px_off;  /* pixel offset inside image_pixels[] */
+    u8  valid;
+    u8  pad[3];
+    char url[192];
+} WebImageSlot;
+
+enum {
+    WEB_CANVAS_FILL_RECT = 0,
+    WEB_CANVAS_STROKE_RECT,
+    WEB_CANVAS_CLEAR_RECT,
+    WEB_CANVAS_LINE,
+    WEB_CANVAS_CIRCLE,
+    WEB_CANVAS_TEXT
+};
+
+typedef struct {
+    i16 node_idx;
+    u8  kind;
+    u8  filled;
+    i16 x, y, w, h, r;
+    u16 pad;
+    u32 color;
+    u32 text_off;
+    u32 text_len;
+} WebCanvasCmd;
 
 /* CSS OM */
 typedef struct {
@@ -461,6 +507,7 @@ typedef enum {
     WEB_DL_TEXT,
     WEB_DL_LINE,
     WEB_DL_CIRCLE,
+    WEB_DL_IMAGE,
     WEB_DL_CLIP_PUSH,
     WEB_DL_CLIP_POP
 } WebDlKind;
@@ -526,6 +573,8 @@ typedef struct {
 
     char title[128];
     char base_href[256];
+    char meta_csp[512];
+    char meta_refresh[256];
 
     /* External stylesheet URLs discovered in HTML <link rel="stylesheet"> */
     char ext_sheets[WEB_MAX_EXT_SHEETS][192];
@@ -534,6 +583,23 @@ typedef struct {
     /* Inline <style> slices discovered in HTML */
     WebStylesheetRef inline_sheets[WEB_MAX_STYLESHEETS];
     u32  inline_sheet_cnt;
+
+    /* Scripts discovered in HTML <script> */
+    WebScriptRef scripts[WEB_MAX_SCRIPTS];
+    u32          script_cnt;
+
+    /* Decoded images (pixels stored in caller-allocated VMO pool) */
+    WebImageSlot images[WEB_MAX_IMAGES];
+    u32          image_cnt;
+    u32         *image_pixels;
+    u32          image_px_cap;  /* in u32 pixels */
+    u32          image_px_used;
+
+    /* Canvas 2D command buffer */
+    WebCanvasCmd canvas_cmds[WEB_MAX_CANVAS_CMDS];
+    u32          canvas_cmd_cnt;
+
+    bool ignore_scripts;
 
     /* Text pool (all strings: DOM text, attrs, CSS tokens, generated text) */
     char text_pool[WEB_TEXT_POOL];
@@ -705,13 +771,15 @@ static inline u32 web_pool_add(WebEngine *eng, const char *s, usize len) {
 
 static inline const char *web_node_attr(const WebEngine *eng, i32 node_idx, const char *name, usize *out_len) {
     if (!eng || node_idx < 0 || (u32)node_idx >= eng->node_cnt || !name) return NULL;
-    const WebNode *nd = &eng->nodes[node_idx];
-    for (u16 i = 0; i < nd->attr_count; i++) {
-        const WebAttr *a = &eng->attrs[nd->attr_start + i];
+    i16 ai = eng->nodes[node_idx].first_attr;
+    u32 guard = 0;
+    while (ai >= 0 && (u32)ai < eng->attr_cnt && guard++ < WEB_MAX_ATTRS) {
+        const WebAttr *a = &eng->attrs[ai];
         if (web_slice_eq_ci(eng->text_pool + a->name_off, a->name_len, name)) {
             if (out_len) *out_len = a->val_len;
             return eng->text_pool + a->val_off;
         }
+        ai = a->next_attr;
     }
     return NULL;
 }
@@ -724,8 +792,10 @@ static inline bool web_node_has_attr(const WebEngine *eng, i32 node_idx, const c
 
 void web_engine_reset(WebEngine *eng, i32 vp_w, i32 vp_h, bool dark_mode);
 void web_parse_html(WebEngine *eng, const char *html, usize len);
+void web_parse_html_fragment(WebEngine *eng, i32 parent_node, const char *html, usize len);
 void web_parse_css(WebEngine *eng, const char *css, usize len, u8 origin);
 void web_css_load_ua(WebEngine *eng);
+bool web_css_match_selector(const WebEngine *eng, i32 node_idx, const char *sel, usize len);
 void web_compute_styles(WebEngine *eng, i32 hover_node);
 void web_layout_and_paint(WebEngine *eng, WebTextMeasureFn measure, void *mctx);
 void web_resolve_url(const char *base_url, const char *rel, char *out, usize cap);
@@ -733,6 +803,26 @@ i32  web_hit_test_node(const WebEngine *eng, i32 doc_x, i32 doc_y);
 i32  web_hit_test_link(const WebEngine *eng, i32 doc_x, i32 doc_y);
 bool web_toggle_details(WebEngine *eng, i32 node_idx);
 i32  web_find_anchor_y(const WebEngine *eng, const char *id);
+
+/* Live DOM mutation API (used by JS engine & interactive browser forms) */
+i32  web_dom_create_node(WebEngine *eng, u8 tag);
+i32  web_dom_create_text(WebEngine *eng, const char *s, usize len);
+bool web_dom_append_child(WebEngine *eng, i32 parent_idx, i32 child_idx);
+bool web_dom_remove_child(WebEngine *eng, i32 parent_idx, i32 child_idx);
+bool web_dom_insert_before(WebEngine *eng, i32 parent_idx, i32 new_idx, i32 ref_idx);
+void web_dom_clear_children(WebEngine *eng, i32 parent_idx);
+bool web_dom_set_attr(WebEngine *eng, i32 node_idx, const char *name, const char *val);
+bool web_dom_remove_attr(WebEngine *eng, i32 node_idx, const char *name);
+bool web_dom_set_text(WebEngine *eng, i32 node_idx, const char *s, usize len);
+usize web_dom_get_text(const WebEngine *eng, i32 node_idx, char *out, usize cap);
+void web_dom_set_inner_html(WebEngine *eng, i32 node_idx, const char *html, usize len);
+usize web_dom_get_inner_html(const WebEngine *eng, i32 node_idx, char *out, usize cap);
+i32  web_dom_get_node_by_id(const WebEngine *eng, const char *id);
+
+/* Image decoding (PNG, 24/32-bit BMP, data:image/...;base64,...) */
+i32  web_img_decode(WebEngine *eng, const char *url, const u8 *data, usize len);
+i32  web_img_find(const WebEngine *eng, const char *url);
+
 const char *web_tag_name(u8 tag);
 u8   web_tag_from_slice(const char *s, usize len);
 bool web_tag_is_void(u8 tag);

@@ -78,7 +78,14 @@ TARGETS = {
     },
     "web": {
         "harness": "tests/fuzz/fuzz_web.c",
-        "sources": ["user/lib/web_html.c", "user/lib/web_css.c", "user/lib/web_layout.c"],
+        "sources": [
+            "user/lib/web_html.c",
+            "user/lib/web_css.c",
+            "user/lib/web_layout.c",
+            "user/lib/web_sec.c",
+            "user/lib/web_js.c",
+            "user/lib/web_js_dom.c",
+        ],
         "includes": ["include", "user/lib", "tests/fuzz/mocks"],
     },
 }
@@ -257,6 +264,12 @@ def ensure_seeds(name: str) -> Path:
             b"  printf(\"fib=%d g=%d\\n\", fib(N), g + a[3]);\n"
             b"  return 0;\n"
             b"}\n"
+        )
+    elif name == "web":
+        (sdir / "sample.html").write_bytes(
+            b"\x07<html><body><div id='x'>hi</div><script>"
+            b"let a=[1,2,3];document.getElementById('x').textContent=String(a.length);"
+            b"</script></body></html>"
         )
     return sdir
 
