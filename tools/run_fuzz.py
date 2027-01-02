@@ -41,6 +41,11 @@ TARGETS = {
         "sources": ["user/netd/crypto.c"],
         "includes": ["include", "user/netd", "tests/fuzz/mocks"],
     },
+    "ssh": {
+        "harness": "tests/fuzz/fuzz_ssh.c",
+        "sources": ["user/netd/ssh.c", "user/netd/crypto.c"],
+        "includes": ["include", "user/netd", "tests/fuzz/mocks"],
+    },
     "http_tls": {
         "harness": "tests/fuzz/fuzz_http_tls.c",
         "sources": ["user/netd/http.c", "user/netd/tls13.c", "user/netd/x509.c", "user/netd/crypto.c"],

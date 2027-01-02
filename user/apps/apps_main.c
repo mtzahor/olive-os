@@ -324,6 +324,33 @@ bool rpc_net_fetch_vmo(const char *url, u32 vmo_cap, OliveHttpResp *resp_va) {
     return rep.status == OLIVE_OK;
 }
 
+bool rpc_ssh_open_vmo(u32 vmo_cap) {
+    if (!vmo_cap) return false;
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_SSH_OPEN, NULL, 0, vmo_cap, &rep)) return false;
+    return rep.status == OLIVE_OK;
+}
+
+bool rpc_ssh_io_vmo(u32 vmo_cap) {
+    if (!vmo_cap) return false;
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_SSH_IO, NULL, 0, vmo_cap, &rep)) return false;
+    return rep.status == OLIVE_OK;
+}
+
+bool rpc_ssh_close(u32 sid) {
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_SSH_CLOSE, NULL, sid, 0, &rep)) return false;
+    return rep.status == OLIVE_OK;
+}
+
+bool rpc_ssh_keygen_vmo(u32 vmo_cap) {
+    if (!vmo_cap) return false;
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_SSH_KEYGEN, NULL, 0, vmo_cap, &rep)) return false;
+    return rep.status == OLIVE_OK;
+}
+
 i64 rpc_wifi_ctl(OliveWifiCtl *ctl) {
     a_memcpy(g_shm->rpc_buf, ctl, sizeof(OliveWifiCtl));
     g_shm->rpc_len = sizeof(OliveWifiCtl);

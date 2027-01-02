@@ -522,6 +522,28 @@ void psh_init(PosixShell *sh, const PosixShOps *ops) {
     psh_alias_set(sh, "l", "ls -1");
 }
 
+void psh_state_save(const PosixShell *sh, PshSessionState *dst) {
+    if (!sh || !dst) return;
+    psh_memcpy(dst->vars, sh->vars, sizeof(dst->vars));
+    psh_memcpy(dst->aliases, sh->aliases, sizeof(dst->aliases));
+    psh_memcpy(dst->funcs, sh->funcs, sizeof(dst->funcs));
+    psh_copy_lim(dst->cwd, sh->cwd, sizeof(dst->cwd));
+    psh_copy_lim(dst->oldpwd, sh->oldpwd, sizeof(dst->oldpwd));
+    dst->last_status = sh->last_status;
+    dst->opts = sh->opts;
+}
+
+void psh_state_load(PosixShell *sh, const PshSessionState *src) {
+    if (!sh || !src) return;
+    psh_memcpy(sh->vars, src->vars, sizeof(sh->vars));
+    psh_memcpy(sh->aliases, src->aliases, sizeof(sh->aliases));
+    psh_memcpy(sh->funcs, src->funcs, sizeof(sh->funcs));
+    psh_copy_lim(sh->cwd, src->cwd, sizeof(sh->cwd));
+    psh_copy_lim(sh->oldpwd, src->oldpwd, sizeof(sh->oldpwd));
+    sh->last_status = src->last_status;
+    sh->opts = src->opts;
+}
+
 /* ==================== Path & Unified VFS ==================== */
 
 void psh_resolve_path(const PosixShell *sh, const char *in, char *out, usize cap) {

@@ -542,6 +542,7 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
 
     if (u_strcmp(c, "help") == 0) {
         sout("  Olive: help sysinfo mem cpus lspci usb acpi caps ps klog bootlog savelog write ipcbench fputest reboot shutdown\n");
+        sout("  Net:   ssh ssh-keygen   (when netd channel is available)\n");
         sout("  Docs:  man [sec] <topic>  apropos <kw>  whatis <topic>  vi/view/ex [file]  cc/occ <file.c>\n");
         sout("  POSIX: sh ls cd pwd mkdir rmdir touch cp mv rm cat grep sed awk cut tr sort uniq wc head tail\n");
         sout("         find tree df du stat chmod echo printf test [ expr env export alias unalias history base64\n");
@@ -847,6 +848,35 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
         ok = ok && (sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_LOCK, 0, 0) == OLIVE_ERR_ACCESS);
         sout(ok ? "[ECSECTEST] PASS: shell refused another port, PCI device BAR, PCIe MCFG, and second registration\n"
                 : "[ECSECTEST] FAIL: shell EC boundary check failed\n");
+    } else if (u_strcmp(c, "ssh-keygen") == 0) {
+        i64 vmo = sys_vmo_create(OLIVE_SSH_VMO_SIZE);
+        u64 va = 0;
+        if (vmo > 0 && sys_vmo_map((u32)vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) == OLIVE_OK) {
+            OliveMsg tx, rx;
+            sh_zero(&tx, sizeof(tx));
+            tx.tag = NET_OP_SSH_KEYGEN; tx.cap_count = 1; tx.caps[0] = (u32)vmo;
+            if (sys_chan_send(INIT_CAP_NETD, &tx) == OLIVE_OK &&
+                sys_chan_recv(INIT_CAP_NETD, &rx) == OLIVE_OK && rx.tag == NET_TAG_OK) {
+                OliveSshKeygenResp *kr = &((OliveSshVmo *)va)->keygen;
+                sout("  Generated Ed25519 key: "); sout(kr->fingerprint); sout("\n");
+                sout("  "); sout(kr->openssh_pub); sout("\n");
+                volatile u8 *vp = (volatile u8 *)kr->seed;
+                for (usize zi = 0; zi < 32; zi++) vp[zi] = 0;
+            } else {
+                sout("ssh-keygen: netd unavailable\n");
+            }
+            sys_vmo_unmap(va, OLIVE_SSH_VMO_SIZE);
+            sys_cap_close((u32)vmo);
+        } else {
+            if (vmo > 0) sys_cap_close((u32)vmo);
+            sout("ssh-keygen: VMO alloc failed\n");
+        }
+    } else if (u_strcmp(c, "ssh") == 0) {
+        if (argc < 2) {
+            sout("  usage: ssh [-p port] [-l user] [user@]host [command...]\n");
+        } else {
+            sout("  ssh: use Olive Desktop Terminal for interactive SSH sessions\n");
+        }
     }
     else handled = false;
 
@@ -858,6 +888,7 @@ static const char *const k_shell_native_cmds[] = {
     "help", "acpi", "sysinfo", "mem", "cpus", "lspci", "usb", "caps", "ps",
     "klog", "ramprobe", "bootlog", "lsblk", "sync", "partls", "stortest",
     "storguardtest", "savelog", "write", "ipcbench", "fputest", "ecsectest",
+    "ssh", "ssh-keygen",
     NULL
 };
 

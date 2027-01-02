@@ -227,6 +227,7 @@ NETD_SRCS := \
 	user/netd/x509.c \
 	user/netd/tls13.c \
 	user/netd/http.c \
+	user/netd/ssh.c \
 	user/netd/netd_main.c
 
 NETD_OBJS := \
@@ -263,7 +264,7 @@ QEMU_FLAGS := \
 	-drive format=raw,file=$(IMAGE_OUT) \
 	-no-reboot
 
-.PHONY: all clean clean-symbols run run-headless test bootlog-test installer-test shots info fetch-fw fuzz fault-test security-audit tls-test acpi-test time-test web-test shell-test commit-stamp
+.PHONY: all clean clean-symbols run run-headless test bootlog-test installer-test shots info fetch-fw fuzz fault-test security-audit tls-test ssh-test acpi-test time-test web-test shell-test commit-stamp
 
 all: $(IMAGE_OUT)
 
@@ -463,6 +464,16 @@ shell-test:
 		-o $(BUILD)/tests/test_posix_complete
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
 		$(BUILD)/tests/test_posix_complete
+
+ssh-test:
+	@mkdir -p $(BUILD)/tests
+	sed 's|#include "../olive.h"|#include "olive.h"|' user/netd/ssh.c > $(BUILD)/tests/ssh_host.c
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-Iinclude -Iuser/netd -Itests/fuzz/mocks \
+		tests/test_ssh.c $(BUILD)/tests/ssh_host.c user/netd/crypto.c \
+		-o $(BUILD)/tests/test_ssh
+	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
+		$(BUILD)/tests/test_ssh
 
 security-audit: $(IMAGE_OUT)
 	python3 tools/security_audit.py --sarif $(BUILD)/security-audit.sarif

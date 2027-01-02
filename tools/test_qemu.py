@@ -45,6 +45,7 @@ REQUIRED_MARKERS = [
     "[NET]  Intel e1000e (82574L) online",
     "[INIT] Spawned isolated Ring 3 netd",
     "[NETD] Crypto self-tests PASS (SHA-256, X25519, AES-128-GCM, ChaCha20-Poly1305)",
+    "[NETD] SSH-2.0 self-tests PASS (Curve25519, Ed25519, ChaCha20-Poly1305, AES-GCM, AES-CTR)",
     "[NETD] Ring 3 netd online (ip=10.0.2.15",
     "[INIT] Spawned isolated Ring 3 desktop",
     "[DESKTOP] Olive GUI online",
@@ -137,6 +138,15 @@ REQUIRED_MARKERS = [
     "tab-var-complete=/home",
     "tab-fat32=/mnt/vol0/efi/olive/KERNEL.ELF",
     "gpubench",
+    "[tmux] session=dev",
+    "[tmux] split pane created",
+    "[tmux] new window: work",
+    "tmux-clip-ok",
+    "TMUX(1)",
+    "SSH(1)",
+    "Generated Ed25519 key: /home/.ssh/id_ed25519",
+    "ssh-ed25519 ",
+    "[FILES] Selftest PASS",
     "Shutting down...",
 ]
 
@@ -257,6 +267,21 @@ def main() -> int:
         "ac\tbatt\t",
         "gp\t\t",
         "rm -rf /tmp/compdir",
+        "tmux new -s dev",
+        "tmux split-window -h",
+        "tmux send-keys -t 1 cd /home Enter",
+        "tmux send-keys -t 1 pwd Enter",
+        "tmux new-window -n work",
+        "tmux list-windows",
+        "tmux list-panes",
+        "tmux set-buffer tmux-clip-ok && tmux show-buffer",
+        "tmux kill-window",
+        "tmux kill-pane",
+        "man tmux | head -n 4",
+        "man ssh | head -n 4",
+        "ssh-keygen -f /home/.ssh/id_ed25519",
+        "ls -la /home/.ssh",
+        "open files selftest; sleep 4; kill files",
         "open calc; open monitor; open wifi selftest; sleep 1; ls -la /etc; cat /etc/wifi.conf; cat /etc//wifi.conf; chmod 0644 /etc/wifi.conf; rm /etc/wifi.conf; echo hacked > /etc/wifi.conf; kill wifi",
         "open browser selftest; sleep 1; kill browser; open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown",
     ]
@@ -303,6 +328,9 @@ def main() -> int:
             if sent_cmds and cmd_idx < len(commands) and (time.monotonic() - last_send) > 0.38:
                 cmd_str = commands[cmd_idx]
                 waited = time.monotonic() - last_send
+                if cmd_str.startswith("open calc; open monitor; open wifi selftest"):
+                    if not (("[FILES] Selftest PASS" in full and waited > 4.5) or waited > 20.0):
+                        continue
                 if cmd_str == "open browser selftest; sleep 1; kill browser; open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown":
                     if not (("[WIFI] Selftest saved /etc/wifi.conf" in full and waited > 1.8) or waited > 15.0):
                         continue

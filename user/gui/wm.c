@@ -19,9 +19,9 @@ static inline i32 wm_dock_icon_sz(void){ return (g_fb_w >= 1600U) ? 50 : 44; }
 #define MAX_DOCK_SLOTS (APP_COUNT + 2) /* launcher + up to 15 apps + power */
 
 static const OliveAppMeta g_app_meta[APP_COUNT] = {
-    [APP_TERMINAL]   = { "terminal",   "Terminal",          "olive-sh",     "System",   690, 468, 420, 280, 1, 1, 1, 1 },
+    [APP_TERMINAL]   = { "terminal",   "Terminal",          "olive-sh",     "System",   760, 500, 480, 320, 1, 1, 1, 1 },
     [APP_MONITOR]    = { "monitor",    "System Monitor",    "isolated",     "System",   560, 488, 380, 320, 1, 0, 1, 1 },
-    [APP_FILES]      = { "files",      "Files",             "ramfs & ro",   "System",   700, 456, 460, 300, 1, 1, 0, 1 },
+    [APP_FILES]      = { "files",      "Files",             "files & disks","System",   860, 540, 560, 360, 1, 1, 0, 1 },
     [APP_NOTES]      = { "notes",      "Notes",             "NOTES.TXT",    "Work",     580, 444, 380, 280, 0, 1, 0, 1 },
     [APP_CALC]       = { "calc",       "Calculator",        "sci",          "Work",     304, 480, 290, 440, 0, 0, 0, 1 },
     [APP_BROWSER]    = { "browser",    "Olive Browser",     "TLS 1.3",      "Internet", 880, 572, 560, 380, 1, 0, 1, 1 },

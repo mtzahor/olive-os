@@ -183,6 +183,10 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define RPC_FS_WRITE_MODE    26U
 #define RPC_TIME_SET_TZ      27U
 #define RPC_TIME_SET_WALL    28U
+#define RPC_SSH_OPEN         29U  /* caps[0] = OLIVE_SSH_VMO_SIZE VMO */
+#define RPC_SSH_IO           30U  /* caps[0] = OLIVE_SSH_VMO_SIZE VMO */
+#define RPC_SSH_CLOSE        31U  /* len = session_id */
+#define RPC_SSH_KEYGEN       32U  /* caps[0] = OLIVE_SSH_VMO_SIZE VMO */
 
 typedef struct {
     u32 vol_id;

@@ -111,6 +111,10 @@ bool rpc_net_ping(const char *host, u32 *out_ip, u32 *out_rtt_ms, char *err, usi
 bool rpc_net_dns(const char *host, u32 *out_ip);
 bool rpc_net_dhcp(OliveNetStatus *out, char *err, usize err_cap);
 bool rpc_net_fetch_vmo(const char *url, u32 vmo_cap, OliveHttpResp *resp_va);
+bool rpc_ssh_open_vmo(u32 vmo_cap);
+bool rpc_ssh_io_vmo(u32 vmo_cap);
+bool rpc_ssh_close(u32 sid);
+bool rpc_ssh_keygen_vmo(u32 vmo_cap);
 i64  rpc_wifi_ctl(OliveWifiCtl *ctl);
 i64  rpc_audio_ctl(u32 op, u64 arg1, u64 arg2);
 i64  rpc_stor_write(u32 vol_id, const char *path, u32 offset, const void *data, u32 len, u32 flags);

@@ -615,6 +615,47 @@ static void net_rpc_worker_entry(u64 arg) {
                 break;
             }
 
+            case RPC_SSH_OPEN:
+            case RPC_SSH_IO:
+            case RPC_SSH_KEYGEN: {
+                u32 vmo_cap = req.cap0;
+                OliveMsg tx, rx;
+                g_memset(&tx, 0, sizeof(tx));
+                tx.tag = (req.op == RPC_SSH_OPEN) ? NET_OP_SSH_OPEN
+                       : (req.op == RPC_SSH_IO)   ? NET_OP_SSH_IO
+                                                  : NET_OP_SSH_KEYGEN;
+                tx.cap_count = 1;
+                tx.caps[0] = vmo_cap;
+                if (g_has_netd &&
+                    sys_chan_send(INIT_CAP_NETD, &tx) == OLIVE_OK &&
+                    sys_chan_recv(INIT_CAP_NETD, &rx) == OLIVE_OK &&
+                    rx.tag == NET_TAG_OK) {
+                    res.rep.status = OLIVE_OK;
+                } else {
+                    res.rep.status = OLIVE_ERR_AGAIN;
+                    g_strcpy_lim(res.rep.err, "ssh netd error", sizeof(res.rep.err));
+                }
+                if (vmo_cap) sys_cap_close(vmo_cap);
+                break;
+            }
+
+            case RPC_SSH_CLOSE: {
+                OliveMsg tx, rx;
+                g_memset(&tx, 0, sizeof(tx));
+                tx.tag = NET_OP_SSH_CLOSE;
+                tx.data_len = 4;
+                g_memcpy(tx.data, &req.len, 4);
+                if (g_has_netd &&
+                    sys_chan_send(INIT_CAP_NETD, &tx) == OLIVE_OK &&
+                    sys_chan_recv(INIT_CAP_NETD, &rx) == OLIVE_OK &&
+                    rx.tag == NET_TAG_OK) {
+                    res.rep.status = OLIVE_OK;
+                } else {
+                    res.rep.status = OLIVE_ERR_AGAIN;
+                }
+                break;
+            }
+
             default:
                 res.rep.status = OLIVE_ERR_INVAL;
                 break;
@@ -1612,6 +1653,9 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
         break;
 
     case RPC_NET_FETCH:
+    case RPC_SSH_OPEN:
+    case RPC_SSH_IO:
+    case RPC_SSH_KEYGEN:
         if (!meta->needs_net || !g_has_netd || msg->cap_count < 1 || msg->caps[0] == 0) {
             if (msg->cap_count >= 1 && msg->caps[0]) sys_cap_close(msg->caps[0]);
             rep.status = OLIVE_ERR_INVAL;
@@ -1619,11 +1663,23 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
         }
         if (g_net_worker_ok &&
             host_enqueue_async(&g_net_req_q, g_net_notify, false,
-                               id, a->gen, RPC_NET_FETCH, req.len, msg->caps[0],
+                               id, a->gen, req.op, req.len, msg->caps[0],
                                NULL, NULL, 0, false)) {
             return;
         }
         sys_cap_close(msg->caps[0]);
+        rep.status = OLIVE_ERR_BUSY;
+        g_strcpy_lim(rep.err, "net worker busy", sizeof(rep.err));
+        break;
+
+    case RPC_SSH_CLOSE:
+        if (!meta->needs_net || !g_has_netd) break;
+        if (g_net_worker_ok &&
+            host_enqueue_async(&g_net_req_q, g_net_notify, false,
+                               id, a->gen, RPC_SSH_CLOSE, req.len, 0,
+                               NULL, NULL, 0, false)) {
+            return;
+        }
         rep.status = OLIVE_ERR_BUSY;
         g_strcpy_lim(rep.err, "net worker busy", sizeof(rep.err));
         break;
@@ -3238,7 +3294,9 @@ void host_poll_all(u64 now_ns) {
                 if (msg.data_len >= sizeof(AppRpcReqPayload)) {
                     AppRpcReqPayload rq;
                     g_memcpy(&rq, msg.data, sizeof(rq));
-                    if (rq.op == RPC_NET_FETCH && msg.cap_count >= 1 && msg.caps[0]) {
+                    if ((rq.op == RPC_NET_FETCH || rq.op == RPC_SSH_OPEN ||
+                         rq.op == RPC_SSH_IO || rq.op == RPC_SSH_KEYGEN) &&
+                        msg.cap_count >= 1 && msg.caps[0]) {
                         consumed_caps = 1;
                     }
                 }

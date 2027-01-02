@@ -107,6 +107,20 @@ bool ecdsa_p384_verify(const u8 pub_xy[96], const u8 digest[48],
                        const u8 *der_sig, usize sig_len);
 bool ed25519_verify(const u8 pub[32], const u8 *msg, usize msg_len,
                     const u8 sig[64]);
+void ed25519_pubkey(const u8 seed[32], u8 pub[32]);
+void ed25519_sign(const u8 seed[32], const u8 pub[32],
+                  const u8 *msg, usize msg_len, u8 sig[64]);
+void aes128_ctr_xor(const u8 key[16], u8 iv[16],
+                    const u8 *in, usize len, u8 *out);
+bool ssh_chacha20_poly1305_encrypt(const u8 k_main[32], const u8 k_hdr[32], u32 seqno,
+                                   const u8 *plain_body, usize body_len,
+                                   u8 *out_wire, usize *out_len);
+bool ssh_chacha20_poly1305_decrypt_len(const u8 k_hdr[32], u32 seqno,
+                                       const u8 enc_len[4], u32 *out_pkt_len);
+bool ssh_chacha20_poly1305_decrypt_body(const u8 k_main[32], u32 seqno,
+                                        const u8 enc_len[4], const u8 *enc_body,
+                                        usize body_len, const u8 tag[16],
+                                        u8 *plain_out);
 
 bool crypto_selftest(void);
 

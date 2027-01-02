@@ -1,414 +1,1821 @@
 #include "app_sdk.h"
 
-/* ================= FILES APP (RAMFS + Read-Only FAT32 Disk Browser) ================= */
+/* ================= FILES APP (Tree + Multi-Tab + List/Grid/Miller + Clipboard) ================= */
 
-static RamfsEntry g_fents[RAMFS_MAX_FILES];
-static i32  g_fcount = 0;
-static i32  g_fsel = 0;
-static char g_fprev[RAMFS_MAX_FILE_SZ + 1];
-static i32  g_new_idx = 1;
+#define FILES_MAX_TABS      6
+#define FILES_MAX_ENTRIES   64
+#define FILES_MAX_TREE      48
+#define FILES_HIST_MAX      16
+#define FILES_PATH_MAX      128
+#define FILES_NAME_MAX      48
+#define FILES_PREV_MAX      4096
 
-/* Read-only disk volume state */
-static OliveStorageInfo g_stor;
-static i32  g_src_vol = -1; /* -1 = RAMFS, >=0 = mounted FAT32 vol_id */
-static char g_disk_path[128] = "/";
-static OliveDirEntry g_dents[48];
-static i32  g_dcount = 0;
-static i32  g_dsel = 0;
-static u8   g_dprev[2048];
-static i32  g_dprev_len = 0;
-static bool g_dprev_bin = false;
+#define FILES_VIEW_LIST     0
+#define FILES_VIEW_GRID     1
+#define FILES_VIEW_COLUMNS  2
 
-static void disk_load_preview(void) {
-    g_dprev_len = 0;
-    g_dprev_bin = false;
-    g_dprev[0] = 0;
-    if (g_src_vol < 0 || g_dsel < 0 || g_dsel >= g_dcount || g_dents[g_dsel].is_dir) return;
-    OliveStorReadReq req;
-    a_memset(&req, 0, sizeof(req));
-    req.vol_id = (u32)g_src_vol;
-    req.offset = 0;
-    req.max_len = sizeof(g_dprev) - 1;
-    req.buf_ptr = (u64)g_dprev;
-    usize pp = 0;
-    a_append(req.path, &pp, sizeof(req.path), g_disk_path);
-    if (pp > 1 && req.path[pp - 1] != '/') a_append(req.path, &pp, sizeof(req.path), "/");
-    a_append(req.path, &pp, sizeof(req.path), g_dents[g_dsel].name);
-    i64 got = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&req);
-    if (got > 0) {
-        g_dprev_len = (i32)got;
-        g_dprev[got] = 0;
-        i32 non_txt = 0;
-        for (i32 i = 0; i < g_dprev_len && i < 256; i++) {
-            u8 c = g_dprev[i];
-            if (c == 0 || (c < 0x20 && c != '\n' && c != '\r' && c != '\t')) non_txt++;
+#define FILES_SORT_NAME     0
+#define FILES_SORT_SIZE     1
+#define FILES_SORT_TYPE     2
+
+#define FILES_PROMPT_NONE   0
+#define FILES_PROMPT_SEARCH 1
+#define FILES_PROMPT_MKDIR  2
+#define FILES_PROMPT_NEWF   3
+#define FILES_PROMPT_RENAME 4
+
+typedef struct {
+    char name[FILES_NAME_MAX];
+    char full_path[FILES_PATH_MAX];
+    u32  size;
+    u16  mode;
+    bool is_dir;
+    bool readonly;
+    u32  child_count;
+} FilesItem;
+
+typedef struct {
+    char path[FILES_PATH_MAX];
+    char name[FILES_NAME_MAX];
+    u8   depth;
+    bool expanded;
+    bool has_children;
+} FilesTreeNode;
+
+typedef struct {
+    i32  src_vol; /* -1 = RAMFS, >=0 = FAT32 vol_id */
+    char path[FILES_PATH_MAX];
+    u8   view_mode;
+    u8   sort_by;
+    bool sort_desc;
+    bool show_hidden;
+    i32  sel;
+    i32  scroll;
+    i32  col_parent_sel;
+    i32  col_parent_scroll;
+    char filter[48];
+    usize filter_len;
+    i32  hist_vol[FILES_HIST_MAX];
+    char hist_path[FILES_HIST_MAX][FILES_PATH_MAX];
+    i32  hist_cnt;
+    i32  hist_pos;
+} FilesTab;
+
+typedef struct {
+    bool valid;
+    bool is_cut;
+    bool is_dir;
+    i32  src_vol;
+    char full_path[FILES_PATH_MAX];
+    char name[FILES_NAME_MAX];
+} FilesClip;
+
+typedef struct {
+    OliveStorageInfo stor;
+    RamfsEntry       ramfs_raw[RAMFS_MAX_FILES];
+    i32              ramfs_raw_cnt;
+    OliveDirEntry    stor_raw[FILES_MAX_ENTRIES];
+
+    FilesTab         tabs[FILES_MAX_TABS];
+    i32              tab_cnt;
+    i32              cur_tab;
+
+    /* Active directory listing + Miller parent/child listings */
+    FilesItem        items[FILES_MAX_ENTRIES];
+    i32              item_cnt;
+    FilesItem        parent_items[FILES_MAX_ENTRIES];
+    i32              parent_cnt;
+    FilesItem        child_items[FILES_MAX_ENTRIES];
+    i32              child_cnt;
+    char             child_dir_path[FILES_PATH_MAX];
+
+    /* Expandable nested folder tree for RAMFS */
+    FilesTreeNode    tree[FILES_MAX_TREE];
+    i32              tree_cnt;
+    char             expanded_paths[FILES_MAX_TREE][FILES_PATH_MAX];
+    i32              expanded_cnt;
+    i32              tree_scroll;
+
+    /* Preview / Inspector */
+    bool             show_preview;
+    u8               prev_buf[FILES_PREV_MAX + 1];
+    i32              prev_len;
+    bool             prev_bin;
+    bool             prev_restricted;
+    i32              prev_scroll;
+    u32              prev_lines;
+    u32              prev_words;
+    u32              dir_sub_files;
+    u32              dir_sub_dirs;
+    u64              dir_sub_bytes;
+
+    /* Clipboard */
+    FilesClip        clip;
+
+    /* Inline prompt bar (search, mkdir, new file, rename) */
+    u8               prompt_mode;
+    char             prompt_buf[64];
+    usize            prompt_len;
+
+    /* Double-click tracking & misc */
+    u64              last_click_ns;
+    i32              last_click_idx;
+    i32              new_idx;
+    i32              crumb_x0[10];
+    i32              crumb_x1[10];
+    char             crumb_path[10][FILES_PATH_MAX];
+    i32              crumb_cnt;
+    bool             initialized;
+} FilesState;
+
+static u32         g_fstate_vmo = 0;
+static u64         g_fstate_va = 0;
+static FilesState *g_fs = NULL;
+
+/* ---------- Small string helpers ---------- */
+
+static char f_lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+
+static i32 f_strcasecmp(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = f_lower(*a), cb = f_lower(*b);
+        if (ca != cb) return (i32)(u8)ca - (i32)(u8)cb;
+        a++; b++;
+    }
+    return (i32)(u8)f_lower(*a) - (i32)(u8)f_lower(*b);
+}
+
+static bool f_contains_ci(const char *hay, const char *needle) {
+    if (!needle || !needle[0]) return true;
+    usize nl = u_strlen(needle);
+    usize hl = u_strlen(hay);
+    if (nl > hl) return false;
+    for (usize i = 0; i + nl <= hl; i++) {
+        bool ok = true;
+        for (usize j = 0; j < nl; j++) {
+            if (f_lower(hay[i + j]) != f_lower(needle[j])) { ok = false; break; }
         }
-        g_dprev_bin = (non_txt > 4);
+        if (ok) return true;
+    }
+    return false;
+}
+
+static const char *f_basename_ptr(const char *path) {
+    if (!path || !path[0]) return "/";
+    usize n = u_strlen(path);
+    if (n == 1 && path[0] == '/') return "/";
+    while (n > 1 && path[n - 1] == '/') n--;
+    const char *last = path;
+    for (usize i = 0; i < n; i++) {
+        if (path[i] == '/') last = path + i + 1;
+    }
+    return last;
+}
+
+static void f_parent_dir(const char *path, char *out, usize cap) {
+    if (!out || cap < 2) return;
+    if (!path || !path[0] || u_strcmp(path, "/") == 0) {
+        out[0] = '/'; out[1] = 0; return;
+    }
+    a_strcpy(out, path, cap);
+    usize n = u_strlen(out);
+    while (n > 1 && out[n - 1] == '/') out[--n] = 0;
+    while (n > 1 && out[n - 1] != '/') out[--n] = 0;
+    if (n > 1) out[--n] = 0;
+    if (out[0] == 0) { out[0] = '/'; out[1] = 0; }
+}
+
+static void f_join_path(const char *dir, const char *name, char *out, usize cap) {
+    usize p = 0;
+    out[0] = 0;
+    if (!dir || !dir[0] || u_strcmp(dir, "/") == 0) {
+        a_append(out, &p, cap, "/");
+        a_append(out, &p, cap, name);
+    } else {
+        a_append(out, &p, cap, dir);
+        if (p > 0 && out[p - 1] != '/') a_append(out, &p, cap, "/");
+        a_append(out, &p, cap, name);
     }
 }
 
-static void disk_refresh(void) {
-    if (!g_shm->has_sysinfo) { g_stor.vol_count = 0; g_dcount = 0; return; }
-    sys_storage_info(APP_CAP_SYSINFO, &g_stor);
-    if (g_src_vol < 0) return;
-    if ((u32)g_src_vol >= g_stor.vol_count) { g_src_vol = -1; return; }
+static const char *f_ramfs_rel(const char *abs_path) {
+    if (!abs_path) return "";
+    return (abs_path[0] == '/') ? abs_path + 1 : abs_path;
+}
+
+static const char *f_ext_tag(const FilesItem *it) {
+    if (it->is_dir) return "DIR";
+    const char *dot = NULL;
+    for (const char *p = it->name; *p; p++) {
+        if (*p == '.') dot = p + 1;
+    }
+    if (!dot || !*dot) return "FILE";
+    if (f_strcasecmp(dot, "sh") == 0) return "SH";
+    if (f_strcasecmp(dot, "c") == 0 || f_strcasecmp(dot, "h") == 0) return "C";
+    if (f_strcasecmp(dot, "txt") == 0 || f_strcasecmp(dot, "md") == 0 || f_strcasecmp(dot, "conf") == 0) return "TXT";
+    if (f_strcasecmp(dot, "elf") == 0 || f_strcasecmp(dot, "efi") == 0 || f_strcasecmp(dot, "bin") == 0) return "BIN";
+    if (f_strcasecmp(dot, "pak") == 0) return "PAK";
+    return "FILE";
+}
+
+static void f_fmt_size(u64 bytes, char *out, usize cap) {
+    usize p = 0;
+    out[0] = 0;
+    if (bytes < 1024ULL) {
+        p += a_fmt_u64(out + p, cap - p, bytes);
+        a_append(out, &p, cap, " B");
+    } else if (bytes < 1024ULL * 1024ULL) {
+        p += a_fmt_u64(out + p, cap - p, bytes / 1024ULL);
+        a_append(out, &p, cap, " KiB");
+    } else {
+        p += a_fmt_u64(out + p, cap - p, bytes / (1024ULL * 1024ULL));
+        a_append(out, &p, cap, " MiB");
+    }
+}
+
+static void f_fmt_mode(u16 mode, bool is_dir, char out[11]) {
+    if (mode == 0) mode = is_dir ? 0755 : 0644;
+    out[0] = is_dir ? 'd' : '-';
+    out[1] = (mode & 0400) ? 'r' : '-';
+    out[2] = (mode & 0200) ? 'w' : '-';
+    out[3] = (mode & 0100) ? 'x' : '-';
+    out[4] = (mode & 0040) ? 'r' : '-';
+    out[5] = (mode & 0020) ? 'w' : '-';
+    out[6] = (mode & 0010) ? 'x' : '-';
+    out[7] = (mode & 0004) ? 'r' : '-';
+    out[8] = (mode & 0002) ? 'w' : '-';
+    out[9] = (mode & 0001) ? 'x' : '-';
+    out[10] = 0;
+}
+
+static bool f_vol_writable(i32 vol) {
+    if (vol < 0) return g_shm->has_ramfs != 0;
+    if (!g_fs || (u32)vol >= g_fs->stor.vol_count) return false;
+    return !g_fs->stor.vols[vol].read_only && !g_fs->stor.vols[vol].is_esp;
+}
+
+static FilesTab *f_tab(void) {
+    return &g_fs->tabs[g_fs->cur_tab];
+}
+
+/* ---------- RAMFS nested folder expansion helpers ---------- */
+
+static bool f_is_expanded(const char *path) {
+    if (u_strcmp(path, "/") == 0) return true;
+    for (i32 i = 0; i < g_fs->expanded_cnt; i++) {
+        if (u_strcmp(g_fs->expanded_paths[i], path) == 0) return true;
+    }
+    return false;
+}
+
+static void f_set_expanded(const char *path, bool exp) {
+    if (u_strcmp(path, "/") == 0) return;
+    for (i32 i = 0; i < g_fs->expanded_cnt; i++) {
+        if (u_strcmp(g_fs->expanded_paths[i], path) == 0) {
+            if (!exp) {
+                for (i32 j = i + 1; j < g_fs->expanded_cnt; j++) {
+                    a_strcpy(g_fs->expanded_paths[j - 1], g_fs->expanded_paths[j], FILES_PATH_MAX);
+                }
+                g_fs->expanded_cnt--;
+            }
+            return;
+        }
+    }
+    if (exp && g_fs->expanded_cnt < FILES_MAX_TREE) {
+        a_strcpy(g_fs->expanded_paths[g_fs->expanded_cnt++], path, FILES_PATH_MAX);
+    }
+}
+
+static bool f_tree_has_dir(char all_dirs[][FILES_PATH_MAX], i32 cnt, const char *path) {
+    for (i32 i = 0; i < cnt; i++) {
+        if (u_strcmp(all_dirs[i], path) == 0) return true;
+    }
+    return false;
+}
+
+static void f_rebuild_tree(void) {
+    static char all_dirs[FILES_MAX_TREE][FILES_PATH_MAX];
+    i32 dcnt = 0;
+    a_strcpy(all_dirs[dcnt++], "/", FILES_PATH_MAX);
+
+    for (i32 i = 0; i < g_fs->ramfs_raw_cnt; i++) {
+        const RamfsEntry *re = &g_fs->ramfs_raw[i];
+        char cur[FILES_PATH_MAX];
+        a_strcpy(cur, re->name, sizeof(cur));
+        bool is_dir = (re->flags & RAMFS_FLAG_DIR) != 0;
+
+        /* Add every ancestor directory of this entry */
+        usize len = u_strlen(cur);
+        for (usize k = 0; k < len; k++) {
+            if (cur[k] == '/') {
+                char anc[FILES_PATH_MAX];
+                anc[0] = '/';
+                usize al = k < FILES_PATH_MAX - 2 ? k : FILES_PATH_MAX - 2;
+                if (al > 0) a_memcpy(anc + 1, cur, al);
+                anc[1 + al] = 0;
+                if (dcnt < FILES_MAX_TREE && !f_tree_has_dir(all_dirs, dcnt, anc)) {
+                    a_strcpy(all_dirs[dcnt++], anc, FILES_PATH_MAX);
+                }
+            }
+        }
+        if (is_dir && len > 0) {
+            char selfp[FILES_PATH_MAX];
+            f_join_path("/", cur, selfp, sizeof(selfp));
+            if (dcnt < FILES_MAX_TREE && !f_tree_has_dir(all_dirs, dcnt, selfp)) {
+                a_strcpy(all_dirs[dcnt++], selfp, FILES_PATH_MAX);
+            }
+        }
+    }
+
+    /* Sort all_dirs lexicographically so children immediately follow parents */
+    for (i32 i = 1; i < dcnt; i++) {
+        char key[FILES_PATH_MAX];
+        a_strcpy(key, all_dirs[i], sizeof(key));
+        i32 j = i - 1;
+        while (j >= 0 && u_strcmp(all_dirs[j], key) > 0) {
+            a_strcpy(all_dirs[j + 1], all_dirs[j], FILES_PATH_MAX);
+            j--;
+        }
+        a_strcpy(all_dirs[j + 1], key, FILES_PATH_MAX);
+    }
+
+    g_fs->tree_cnt = 0;
+    for (i32 i = 0; i < dcnt && g_fs->tree_cnt < FILES_MAX_TREE; i++) {
+        const char *dp = all_dirs[i];
+        u8 depth = 0;
+        if (u_strcmp(dp, "/") != 0) {
+            for (const char *p = dp; *p; p++) if (*p == '/') depth++;
+        }
+        /* Check if all ancestor directories are expanded */
+        bool visible = true;
+        if (depth > 1) {
+            char anc[FILES_PATH_MAX];
+            f_parent_dir(dp, anc, sizeof(anc));
+            while (u_strcmp(anc, "/") != 0) {
+                if (!f_is_expanded(anc)) { visible = false; break; }
+                char next[FILES_PATH_MAX];
+                f_parent_dir(anc, next, sizeof(next));
+                if (u_strcmp(next, anc) == 0) break;
+                a_strcpy(anc, next, sizeof(anc));
+            }
+        }
+        if (!visible) continue;
+
+        bool has_ch = false;
+        usize dplen = u_strlen(dp);
+        for (i32 k = i + 1; k < dcnt; k++) {
+            const char *other = all_dirs[k];
+            if (u_strcmp(dp, "/") == 0) {
+                if (other[0] == '/' && other[1] != 0) { has_ch = true; break; }
+            } else if (u_strlen(other) > dplen && other[dplen] == '/') {
+                bool pref = true;
+                for (usize q = 0; q < dplen; q++) {
+                    if (other[q] != dp[q]) { pref = false; break; }
+                }
+                if (pref) { has_ch = true; break; }
+            }
+        }
+
+        FilesTreeNode *tn = &g_fs->tree[g_fs->tree_cnt++];
+        a_strcpy(tn->path, dp, sizeof(tn->path));
+        a_strcpy(tn->name, u_strcmp(dp, "/") == 0 ? "/" : f_basename_ptr(dp), sizeof(tn->name));
+        tn->depth = depth;
+        tn->expanded = f_is_expanded(dp);
+        tn->has_children = has_ch;
+    }
+}
+
+/* ---------- Unified directory listing & sorting ---------- */
+
+static i32 f_cmp_items(const FilesItem *a, const FilesItem *b, u8 sort_by, bool desc) {
+    if (a->is_dir != b->is_dir) return a->is_dir ? -1 : 1;
+    i32 r = 0;
+    if (sort_by == FILES_SORT_SIZE) {
+        if (a->size < b->size) r = -1;
+        else if (a->size > b->size) r = 1;
+        else r = f_strcasecmp(a->name, b->name);
+    } else if (sort_by == FILES_SORT_TYPE) {
+        r = f_strcasecmp(f_ext_tag(a), f_ext_tag(b));
+        if (r == 0) r = f_strcasecmp(a->name, b->name);
+    } else {
+        r = f_strcasecmp(a->name, b->name);
+    }
+    return desc ? -r : r;
+}
+
+static void f_sort_items(FilesItem *arr, i32 cnt, u8 sort_by, bool desc) {
+    for (i32 i = 1; i < cnt; i++) {
+        FilesItem tmp;
+        a_memcpy(&tmp, &arr[i], sizeof(tmp));
+        i32 j = i - 1;
+        while (j >= 0 && f_cmp_items(&arr[j], &tmp, sort_by, desc) > 0) {
+            a_memcpy(&arr[j + 1], &arr[j], sizeof(arr[j]));
+            j--;
+        }
+        a_memcpy(&arr[j + 1], &tmp, sizeof(tmp));
+    }
+}
+
+static i32 f_find_item_named(const FilesItem *arr, i32 cnt, const char *name) {
+    for (i32 i = 0; i < cnt; i++) {
+        if (u_strcmp(arr[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static i32 f_list_ramfs_dir(const char *abs_dir, const char *filter, bool show_hidden,
+                            FilesItem *out, i32 max_out) {
+    i32 cnt = 0;
+    const char *dir_key = f_ramfs_rel(abs_dir);
+    usize dk_len = u_strlen(dir_key);
+    bool recursive = (filter && filter[0] == '*' && filter[1] != 0);
+    const char *rflt = recursive ? filter + 1 : filter;
+
+    for (i32 i = 0; i < g_fs->ramfs_raw_cnt && cnt < max_out; i++) {
+        const RamfsEntry *re = &g_fs->ramfs_raw[i];
+        const char *en = re->name;
+        const char *child = NULL;
+        if (dk_len == 0) {
+            child = en;
+        } else {
+            if (u_strlen(en) <= dk_len || en[dk_len] != '/') continue;
+            bool pref = true;
+            for (usize k = 0; k < dk_len; k++) if (en[k] != dir_key[k]) { pref = false; break; }
+            if (!pref) continue;
+            child = en + dk_len + 1;
+        }
+        if (!child || !child[0]) continue;
+
+        if (recursive) {
+            bool is_dir = (re->flags & RAMFS_FLAG_DIR) != 0;
+            const char *base = f_basename_ptr(child);
+            if (!show_hidden && base[0] == '.') continue;
+            if (!f_contains_ci(child, rflt)) continue;
+            FilesItem *it = &out[cnt++];
+            a_memset(it, 0, sizeof(*it));
+            a_strcpy(it->name, child, sizeof(it->name));
+            f_join_path("/", en, it->full_path, sizeof(it->full_path));
+            it->size = re->size;
+            it->mode = re->mode ? re->mode : (is_dir ? 0755 : 0644);
+            it->is_dir = is_dir;
+            it->readonly = false;
+            continue;
+        }
+
+        char seg[FILES_NAME_MAX];
+        usize sp = 0;
+        bool has_slash = false;
+        while (child[sp] && sp + 1 < sizeof(seg)) {
+            if (child[sp] == '/') { has_slash = true; break; }
+            seg[sp] = child[sp];
+            sp++;
+        }
+        seg[sp] = 0;
+        if (!seg[0]) continue;
+        if (!show_hidden && seg[0] == '.') continue;
+        if (rflt && rflt[0] && !f_contains_ci(seg, rflt)) continue;
+        i32 ex = f_find_item_named(out, cnt, seg);
+        if (ex >= 0) {
+            if (has_slash) out[ex].is_dir = true;
+            continue;
+        }
+        FilesItem *it = &out[cnt++];
+        a_memset(it, 0, sizeof(*it));
+        a_strcpy(it->name, seg, sizeof(it->name));
+        f_join_path(abs_dir, seg, it->full_path, sizeof(it->full_path));
+        if (has_slash) {
+            it->is_dir = true;
+            it->mode = 0755;
+        } else {
+            it->size = re->size;
+            it->is_dir = (re->flags & RAMFS_FLAG_DIR) != 0;
+            it->mode = re->mode ? re->mode : (it->is_dir ? 0755 : 0644);
+        }
+        it->readonly = false;
+    }
+
+    /* Count direct children for directory items */
+    for (i32 i = 0; i < cnt; i++) {
+        if (!out[i].is_dir) continue;
+        const char *pk = f_ramfs_rel(out[i].full_path);
+        usize pkl = u_strlen(pk);
+        u32 cc = 0;
+        for (i32 k = 0; k < g_fs->ramfs_raw_cnt; k++) {
+            const char *en = g_fs->ramfs_raw[k].name;
+            if (u_strlen(en) <= pkl || en[pkl] != '/') continue;
+            bool pref = true;
+            for (usize q = 0; q < pkl; q++) if (en[q] != pk[q]) { pref = false; break; }
+            if (pref) cc++;
+        }
+        out[i].child_count = cc;
+    }
+    return cnt;
+}
+
+static i32 f_list_stor_dir(u32 vol_id, const char *abs_dir, const char *filter, bool show_hidden,
+                           FilesItem *out, i32 max_out) {
+    if (!g_shm->has_sysinfo || vol_id >= g_fs->stor.vol_count) return 0;
     OliveStorListReq req;
     a_memset(&req, 0, sizeof(req));
-    req.vol_id = (u32)g_src_vol;
-    req.max_entries = 48;
-    req.entries_ptr = (u64)g_dents;
-    a_strcpy(req.path, g_disk_path, sizeof(req.path));
-    i64 cnt = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_LIST, (u64)&req);
-    g_dcount = cnt > 0 ? (i32)cnt : 0;
-    if (g_dsel >= g_dcount) g_dsel = g_dcount > 0 ? g_dcount - 1 : 0;
-    disk_load_preview();
+    req.vol_id = vol_id;
+    req.max_entries = FILES_MAX_ENTRIES;
+    req.entries_ptr = (u64)g_fs->stor_raw;
+    a_strcpy(req.path, abs_dir, sizeof(req.path));
+    i64 got = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_LIST, (u64)&req);
+    if (got <= 0) return 0;
+    bool ro = (g_fs->stor.vols[vol_id].read_only != 0 || g_fs->stor.vols[vol_id].is_esp != 0);
+    i32 cnt = 0;
+    const char *flt = (filter && filter[0] == '*') ? filter + 1 : filter;
+    for (i32 i = 0; i < (i32)got && cnt < max_out; i++) {
+        const OliveDirEntry *de = &g_fs->stor_raw[i];
+        if (u_strcmp(de->name, ".") == 0 || u_strcmp(de->name, "..") == 0) continue;
+        if (!show_hidden && de->name[0] == '.') continue;
+        if (flt && flt[0] && !f_contains_ci(de->name, flt)) continue;
+        FilesItem *it = &out[cnt++];
+        a_memset(it, 0, sizeof(*it));
+        a_strcpy(it->name, de->name, sizeof(it->name));
+        f_join_path(abs_dir, de->name, it->full_path, sizeof(it->full_path));
+        it->size = de->size;
+        it->is_dir = de->is_dir != 0;
+        it->mode = it->is_dir ? (ro ? 0555 : 0755) : (ro ? 0444 : 0644);
+        it->readonly = ro;
+    }
+    return cnt;
 }
 
-static void files_read_selected(void) {
-    if (g_fcount <= 0) { g_fprev[0] = 0; return; }
-    if (g_fents[g_fsel].flags & RAMFS_FLAG_DIR) {
-        a_strcpy(g_fprev, "[Directory]\n", sizeof(g_fprev));
+static i32 f_list_dir(i32 src_vol, const char *abs_dir, const char *filter, bool show_hidden,
+                      u8 sort_by, bool sort_desc, FilesItem *out, i32 max_out) {
+    i32 cnt = (src_vol < 0)
+                  ? f_list_ramfs_dir(abs_dir, filter, show_hidden, out, max_out)
+                  : f_list_stor_dir((u32)src_vol, abs_dir, filter, show_hidden, out, max_out);
+    f_sort_items(out, cnt, sort_by, sort_desc);
+    return cnt;
+}
+
+/* ---------- Preview / Inspector Loader ---------- */
+
+static void f_load_preview(void) {
+    g_fs->prev_len = 0;
+    g_fs->prev_bin = false;
+    g_fs->prev_restricted = false;
+    g_fs->prev_scroll = 0;
+    g_fs->prev_lines = 0;
+    g_fs->prev_words = 0;
+    g_fs->dir_sub_files = 0;
+    g_fs->dir_sub_dirs = 0;
+    g_fs->dir_sub_bytes = 0;
+    g_fs->prev_buf[0] = 0;
+    g_fs->child_cnt = 0;
+    g_fs->child_dir_path[0] = 0;
+
+    FilesTab *t = f_tab();
+    if (g_fs->item_cnt <= 0 || t->sel < 0 || t->sel >= g_fs->item_cnt) return;
+    const FilesItem *it = &g_fs->items[t->sel];
+
+    if (it->is_dir) {
+        a_strcpy(g_fs->child_dir_path, it->full_path, sizeof(g_fs->child_dir_path));
+        g_fs->child_cnt = f_list_dir(t->src_vol, it->full_path, NULL, t->show_hidden,
+                                     t->sort_by, t->sort_desc, g_fs->child_items, FILES_MAX_ENTRIES);
+        for (i32 i = 0; i < g_fs->child_cnt; i++) {
+            if (g_fs->child_items[i].is_dir) g_fs->dir_sub_dirs++;
+            else { g_fs->dir_sub_files++; g_fs->dir_sub_bytes += g_fs->child_items[i].size; }
+        }
         return;
     }
-    i64 n = rpc_fs_read(g_fents[g_fsel].name, g_fprev, sizeof(g_fprev));
-    if (n < 0) {
-        if ((g_fents[g_fsel].mode & 0077U) == 0 && g_fents[g_fsel].mode != 0) {
-            a_strcpy(g_fprev, "[Restricted (mode 0600)]\n", sizeof(g_fprev));
-        } else {
-            g_fprev[0] = 0;
+
+    if (t->src_vol < 0) {
+        i64 n = rpc_fs_read(f_ramfs_rel(it->full_path), (char *)g_fs->prev_buf, sizeof(g_fs->prev_buf));
+        if (n < 0) {
+            if ((it->mode & 0077U) == 0 && it->mode != 0) g_fs->prev_restricted = true;
+            return;
+        }
+        g_fs->prev_len = (i32)n;
+    } else if (g_shm->has_sysinfo) {
+        OliveStorReadReq req;
+        a_memset(&req, 0, sizeof(req));
+        req.vol_id = (u32)t->src_vol;
+        req.offset = 0;
+        req.max_len = FILES_PREV_MAX;
+        req.buf_ptr = (u64)g_fs->prev_buf;
+        a_strcpy(req.path, it->full_path, sizeof(req.path));
+        i64 got = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&req);
+        if (got > 0) g_fs->prev_len = (i32)got;
+    }
+    g_fs->prev_buf[g_fs->prev_len] = 0;
+
+    i32 non_txt = 0;
+    bool in_w = false;
+    u32 lines = (g_fs->prev_len > 0) ? 1U : 0U;
+    u32 words = 0;
+    for (i32 i = 0; i < g_fs->prev_len; i++) {
+        u8 c = g_fs->prev_buf[i];
+        if (i < 256 && (c == 0 || (c < 0x20 && c != '\n' && c != '\r' && c != '\t'))) non_txt++;
+        if (c == '\n') lines++;
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') in_w = false;
+        else if (!in_w) { in_w = true; words++; }
+    }
+    g_fs->prev_bin = (non_txt > 4);
+    g_fs->prev_lines = lines;
+    g_fs->prev_words = words;
+}
+
+static void f_refresh(void) {
+    if (!g_fs) return;
+    if (g_shm->has_sysinfo) sys_storage_info(APP_CAP_SYSINFO, &g_fs->stor);
+    if (g_shm->has_ramfs) {
+        i32 cnt = rpc_fs_list_ex(g_fs->ramfs_raw, RAMFS_MAX_FILES);
+        g_fs->ramfs_raw_cnt = cnt >= 0 ? cnt : 0;
+        f_rebuild_tree();
+    } else {
+        g_fs->ramfs_raw_cnt = 0;
+        g_fs->tree_cnt = 0;
+    }
+
+    FilesTab *t = f_tab();
+    if (t->src_vol >= 0 && (u32)t->src_vol >= g_fs->stor.vol_count) {
+        t->src_vol = -1;
+        a_strcpy(t->path, "/", sizeof(t->path));
+    }
+
+    g_fs->item_cnt = f_list_dir(t->src_vol, t->path, t->filter, t->show_hidden,
+                                t->sort_by, t->sort_desc, g_fs->items, FILES_MAX_ENTRIES);
+    if (t->sel >= g_fs->item_cnt) t->sel = g_fs->item_cnt > 0 ? g_fs->item_cnt - 1 : 0;
+    if (t->sel < 0) t->sel = 0;
+
+    char parent[FILES_PATH_MAX];
+    f_parent_dir(t->path, parent, sizeof(parent));
+    if (u_strcmp(t->path, "/") == 0) {
+        g_fs->parent_cnt = g_fs->item_cnt;
+        a_memcpy(g_fs->parent_items, g_fs->items, (usize)g_fs->item_cnt * sizeof(FilesItem));
+        t->col_parent_sel = t->sel;
+    } else {
+        g_fs->parent_cnt = f_list_dir(t->src_vol, parent, NULL, t->show_hidden,
+                                      t->sort_by, t->sort_desc, g_fs->parent_items, FILES_MAX_ENTRIES);
+        const char *bn = f_basename_ptr(t->path);
+        t->col_parent_sel = f_find_item_named(g_fs->parent_items, g_fs->parent_cnt, bn);
+    }
+
+    f_load_preview();
+}
+
+static void f_hist_push(FilesTab *t, i32 vol, const char *path) {
+    if (t->hist_pos >= 0 && t->hist_pos < t->hist_cnt &&
+        t->hist_vol[t->hist_pos] == vol && u_strcmp(t->hist_path[t->hist_pos], path) == 0) {
+        return;
+    }
+    if (t->hist_pos + 1 < t->hist_cnt) t->hist_cnt = t->hist_pos + 1;
+    if (t->hist_cnt >= FILES_HIST_MAX) {
+        for (i32 i = 1; i < FILES_HIST_MAX; i++) {
+            t->hist_vol[i - 1] = t->hist_vol[i];
+            a_strcpy(t->hist_path[i - 1], t->hist_path[i], FILES_PATH_MAX);
+        }
+        t->hist_cnt = FILES_HIST_MAX - 1;
+    }
+    t->hist_vol[t->hist_cnt] = vol;
+    a_strcpy(t->hist_path[t->hist_cnt], path, FILES_PATH_MAX);
+    t->hist_pos = t->hist_cnt;
+    t->hist_cnt++;
+}
+
+static void f_navigate(i32 vol, const char *path, bool record_hist) {
+    FilesTab *t = f_tab();
+    t->src_vol = vol;
+    a_strcpy(t->path, (path && path[0]) ? path : "/", sizeof(t->path));
+    t->sel = 0;
+    t->scroll = 0;
+    t->filter[0] = 0;
+    t->filter_len = 0;
+    if (vol < 0) f_set_expanded(t->path, true);
+    if (record_hist) f_hist_push(t, t->src_vol, t->path);
+    f_refresh();
+}
+
+static void f_init_tab(FilesTab *t, i32 vol, const char *path, u8 view) {
+    a_memset(t, 0, sizeof(*t));
+    t->src_vol = vol;
+    a_strcpy(t->path, path, sizeof(t->path));
+    t->view_mode = view;
+    t->sort_by = FILES_SORT_NAME;
+    t->hist_cnt = 0;
+    t->hist_pos = -1;
+    f_hist_push(t, vol, path);
+}
+
+static void f_new_tab(void) {
+    if (g_fs->tab_cnt >= FILES_MAX_TABS) { app_toast("Max 6 tabs open"); return; }
+    FilesTab *cur = f_tab();
+    i32 idx = g_fs->tab_cnt++;
+    f_init_tab(&g_fs->tabs[idx], cur->src_vol, cur->path, cur->view_mode);
+    g_fs->cur_tab = idx;
+    f_refresh();
+}
+
+static void f_close_tab(i32 idx) {
+    if (g_fs->tab_cnt <= 1 || idx < 0 || idx >= g_fs->tab_cnt) return;
+    for (i32 i = idx + 1; i < g_fs->tab_cnt; i++) {
+        a_memcpy(&g_fs->tabs[i - 1], &g_fs->tabs[i], sizeof(FilesTab));
+    }
+    g_fs->tab_cnt--;
+    if (g_fs->cur_tab >= g_fs->tab_cnt) g_fs->cur_tab = g_fs->tab_cnt - 1;
+    f_refresh();
+}
+
+/* ---------- File & Folder Operations ---------- */
+
+static void f_open_in_notes(const FilesItem *it) {
+    FilesTab *t = f_tab();
+    if (!it || it->is_dir) return;
+    if (t->src_vol < 0) {
+        app_open_app(APP_NOTES, f_ramfs_rel(it->full_path));
+        return;
+    }
+    if (f_vol_writable(t->src_vol)) {
+        char fp[64]; usize pp = 0;
+        a_append(fp, &pp, sizeof(fp), "v");
+        pp += a_fmt_u64(fp + pp, sizeof(fp) - pp, (u64)t->src_vol);
+        a_append(fp, &pp, sizeof(fp), ":");
+        a_append(fp, &pp, sizeof(fp), it->full_path);
+        app_open_app(APP_NOTES, fp);
+        return;
+    }
+    if (!g_fs->prev_bin && !g_fs->prev_restricted && g_fs->prev_len > 0) {
+        if (rpc_fs_write(it->name, (const char *)g_fs->prev_buf, (usize)g_fs->prev_len) == OLIVE_OK) {
+            (void)rpc_fs_chmod(it->name, 0666);
+            app_open_app(APP_NOTES, it->name);
+            app_toast("Opened copy in RAMFS");
         }
     }
 }
 
-static void files_refresh(void) {
-    if (g_shm->has_sysinfo) sys_storage_info(APP_CAP_SYSINFO, &g_stor);
-    if (g_src_vol >= 0) { disk_refresh(); return; }
-    if (!g_shm->has_ramfs) { g_fcount = 0; return; }
-    i32 cnt = rpc_fs_list_ex(g_fents, RAMFS_MAX_FILES);
-    g_fcount = cnt >= 0 ? cnt : 0;
-    if (g_fsel >= g_fcount) g_fsel = g_fcount > 0 ? g_fcount - 1 : 0;
-    files_read_selected();
+static bool f_create_dir(const char *name) {
+    if (!name || !name[0]) return false;
+    FilesTab *t = f_tab();
+    if (!f_vol_writable(t->src_vol)) { app_toast("Volume is read-only"); return false; }
+    char fp[FILES_PATH_MAX];
+    f_join_path(t->path, name, fp, sizeof(fp));
+    if (t->src_vol < 0) {
+        if (rpc_fs_mkdir(f_ramfs_rel(fp)) == OLIVE_OK) {
+            f_set_expanded(t->path, true);
+            f_refresh();
+            app_toast("Folder created");
+            return true;
+        }
+    } else {
+        if (rpc_stor_mkdir((u32)t->src_vol, fp) == OLIVE_OK) {
+            (void)rpc_stor_sync((u32)t->src_vol, 0);
+            f_refresh();
+            app_toast("Folder created on FAT32");
+            return true;
+        }
+    }
+    app_toast("Create folder failed");
+    return false;
 }
 
+static bool f_create_file(const char *name) {
+    if (!name || !name[0]) return false;
+    FilesTab *t = f_tab();
+    if (!f_vol_writable(t->src_vol)) { app_toast("Volume is read-only"); return false; }
+    char fp[FILES_PATH_MAX];
+    f_join_path(t->path, name, fp, sizeof(fp));
+    const char *body = "New Olive OS document.\n";
+    if (t->src_vol < 0) {
+        if (rpc_fs_write(f_ramfs_rel(fp), body, u_strlen(body)) == OLIVE_OK) {
+            (void)rpc_fs_chmod(f_ramfs_rel(fp), 0666);
+            f_refresh();
+            app_toast("Created file");
+            return true;
+        }
+    } else {
+        if (rpc_stor_write((u32)t->src_vol, fp, 0, body, (u32)u_strlen(body),
+                           OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) >= 0) {
+            (void)rpc_stor_sync((u32)t->src_vol, 0);
+            f_refresh();
+            app_toast("Created file on FAT32");
+            return true;
+        }
+    }
+    app_toast("Create file failed");
+    return false;
+}
+
+static bool f_rename_selected(const char *new_name) {
+    if (!new_name || !new_name[0] || g_fs->item_cnt <= 0) return false;
+    FilesTab *t = f_tab();
+    if (!f_vol_writable(t->src_vol)) { app_toast("Volume is read-only"); return false; }
+    FilesItem it;
+    a_memcpy(&it, &g_fs->items[t->sel], sizeof(it));
+    char dst[FILES_PATH_MAX];
+    f_join_path(t->path, new_name, dst, sizeof(dst));
+    if (u_strcmp(dst, it.full_path) == 0) return true;
+
+    if (t->src_vol >= 0) {
+        if (rpc_stor_rename((u32)t->src_vol, it.full_path, dst) == OLIVE_OK) {
+            (void)rpc_stor_sync((u32)t->src_vol, 0);
+            f_refresh();
+            app_toast("Renamed on FAT32");
+            return true;
+        }
+        app_toast("Rename failed");
+        return false;
+    }
+
+    if (it.is_dir) {
+        app_toast("Rename directory: move files manually");
+        return false;
+    }
+    static char tmp[RAMFS_MAX_FILE_SZ + 1];
+    i64 got = rpc_fs_read(f_ramfs_rel(it.full_path), tmp, sizeof(tmp));
+    if (got < 0) { app_toast("Permission denied"); return false; }
+    if (rpc_fs_write_mode(f_ramfs_rel(dst), tmp, (usize)got, it.mode ? it.mode : 0644) != OLIVE_OK) {
+        app_toast("Rename failed");
+        return false;
+    }
+    (void)rpc_fs_remove(f_ramfs_rel(it.full_path));
+    f_refresh();
+    app_toast("Renamed file");
+    return true;
+}
+
+static void f_copy_clip(bool is_cut) {
+    FilesTab *t = f_tab();
+    if (g_fs->item_cnt <= 0 || t->sel < 0 || t->sel >= g_fs->item_cnt) return;
+    const FilesItem *it = &g_fs->items[t->sel];
+    if (it->is_dir) { app_toast("Select a file to copy/cut"); return; }
+    g_fs->clip.valid = true;
+    g_fs->clip.is_cut = is_cut;
+    g_fs->clip.is_dir = it->is_dir;
+    g_fs->clip.src_vol = t->src_vol;
+    a_strcpy(g_fs->clip.full_path, it->full_path, sizeof(g_fs->clip.full_path));
+    a_strcpy(g_fs->clip.name, it->name, sizeof(g_fs->clip.name));
+    app_toast(is_cut ? "Cut to clipboard" : "Copied to clipboard");
+}
+
+static bool f_paste_clip(void) {
+    if (!g_fs->clip.valid || g_fs->clip.is_dir) return false;
+    FilesTab *t = f_tab();
+    if (!f_vol_writable(t->src_vol)) { app_toast("Destination is read-only"); return false; }
+
+    static u8 buf[RAMFS_MAX_FILE_SZ + 1];
+    i64 got = -1;
+    if (g_fs->clip.src_vol < 0) {
+        got = rpc_fs_read(f_ramfs_rel(g_fs->clip.full_path), (char *)buf, sizeof(buf));
+        if (got < 0) { app_toast("Permission denied"); return false; }
+    } else if (g_shm->has_sysinfo) {
+        OliveStorReadReq req;
+        a_memset(&req, 0, sizeof(req));
+        req.vol_id = (u32)g_fs->clip.src_vol;
+        req.offset = 0;
+        req.max_len = RAMFS_MAX_FILE_SZ;
+        req.buf_ptr = (u64)buf;
+        a_strcpy(req.path, g_fs->clip.full_path, sizeof(req.path));
+        got = sys_storage_ctl(APP_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)&req);
+        if (got < 0) { app_toast("Read failed"); return false; }
+    }
+
+    char dst[FILES_PATH_MAX];
+    f_join_path(t->path, g_fs->clip.name, dst, sizeof(dst));
+    if (u_strcmp(dst, g_fs->clip.full_path) == 0 && t->src_vol == g_fs->clip.src_vol) {
+        char alt[FILES_NAME_MAX]; usize ap = 0;
+        a_append(alt, &ap, sizeof(alt), "copy_");
+        a_append(alt, &ap, sizeof(alt), g_fs->clip.name);
+        f_join_path(t->path, alt, dst, sizeof(dst));
+    }
+
+    bool wok = false;
+    if (t->src_vol < 0) {
+        wok = (rpc_fs_write(f_ramfs_rel(dst), (const char *)buf, (usize)got) == OLIVE_OK);
+    } else {
+        wok = (rpc_stor_write((u32)t->src_vol, dst, 0, buf, (u32)got,
+                              OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) >= 0);
+        if (wok) (void)rpc_stor_sync((u32)t->src_vol, 0);
+    }
+    if (!wok) { app_toast("Paste failed"); return false; }
+
+    if (g_fs->clip.is_cut) {
+        if (g_fs->clip.src_vol < 0) (void)rpc_fs_remove(f_ramfs_rel(g_fs->clip.full_path));
+        else {
+            (void)rpc_stor_unlink((u32)g_fs->clip.src_vol, g_fs->clip.full_path);
+            (void)rpc_stor_sync((u32)g_fs->clip.src_vol, 0);
+        }
+        g_fs->clip.valid = false;
+    }
+    f_refresh();
+    app_toast(g_fs->clip.is_cut ? "Moved file" : "Pasted file");
+    return true;
+}
+
+static void f_delete_selected(void) {
+    FilesTab *t = f_tab();
+    if (!f_vol_writable(t->src_vol)) { app_toast("Volume is read-only"); return; }
+    if (g_fs->item_cnt <= 0 || t->sel < 0 || t->sel >= g_fs->item_cnt) return;
+    const FilesItem *it = &g_fs->items[t->sel];
+    if (t->src_vol < 0) {
+        if (rpc_fs_remove(f_ramfs_rel(it->full_path)) == OLIVE_OK) {
+            f_refresh();
+            app_toast("Deleted");
+        } else {
+            app_toast(it->is_dir ? "Directory not empty" : "Delete failed");
+        }
+    } else {
+        if (rpc_stor_unlink((u32)t->src_vol, it->full_path) == OLIVE_OK) {
+            (void)rpc_stor_sync((u32)t->src_vol, 0);
+            f_refresh();
+            app_toast("Deleted from FAT32");
+        } else {
+            app_toast("Delete failed");
+        }
+    }
+}
+
+/* ---------- Non-destructive Selftest (`open files selftest`) ---------- */
+
+static void f_run_selftest(void) {
+    u32 fail_mask = 0;
+    /* 1. Multi-tab create/switch/close */
+    i32 orig_tabs = g_fs->tab_cnt;
+    f_new_tab();
+    if (g_fs->tab_cnt != orig_tabs + 1) fail_mask |= (1U << 0);
+    f_navigate(-1, "/home", true);
+    if (u_strcmp(f_tab()->path, "/home") != 0) fail_mask |= (1U << 1);
+    f_tab()->view_mode = FILES_VIEW_COLUMNS;
+    f_refresh();
+    if (!(g_fs->parent_cnt > 0 && g_fs->tree_cnt >= 2)) fail_mask |= (1U << 2);
+    /* 2. Mkdir, create, copy, rename, delete inside /tmp/filestest */
+    f_navigate(-1, "/tmp", true);
+    if (!f_create_dir("filestest")) fail_mask |= (1U << 3);
+    f_navigate(-1, "/tmp/filestest", true);
+    if (!f_create_file("alpha.txt")) fail_mask |= (1U << 4);
+    f_tab()->sel = f_find_item_named(g_fs->items, g_fs->item_cnt, "alpha.txt");
+    if (f_tab()->sel < 0) fail_mask |= (1U << 5);
+    f_copy_clip(false);
+    if (!f_paste_clip()) fail_mask |= (1U << 6);
+    f_tab()->sel = f_find_item_named(g_fs->items, g_fs->item_cnt, "alpha.txt");
+    if (!f_rename_selected("beta.txt")) fail_mask |= (1U << 7);
+    /* 3. Cross-process mode 0600 check for SSH private key if present */
+    for (i32 i = 0; i < g_fs->ramfs_raw_cnt; i++) {
+        if (u_strcmp(g_fs->ramfs_raw[i].name, "home/.ssh/id_ed25519") == 0) {
+            char kbuf[64];
+            if (rpc_fs_read("home/.ssh/id_ed25519", kbuf, sizeof(kbuf)) >= 0) {
+                fail_mask |= (1U << 8);
+            }
+            for (volatile usize zi = 0; zi < sizeof(kbuf); zi++) ((volatile char *)kbuf)[zi] = 0;
+            break;
+        }
+    }
+    /* 4. Cleanup */
+    (void)rpc_fs_remove("tmp/filestest/beta.txt");
+    (void)rpc_fs_remove("tmp/filestest/copy_alpha.txt");
+    (void)rpc_fs_remove("tmp/filestest");
+    g_fs->clip.valid = false;
+    f_close_tab(g_fs->cur_tab);
+    f_navigate(-1, "/", false);
+    if (fail_mask == 0) {
+        const char *msg = "[FILES] Selftest PASS (tree, tabs, miller, mkdir/copy/rename)\n";
+        sys_debug_write(APP_CAP_CONSOLE, msg, u_strlen(msg));
+        app_toast("Files selftest PASS");
+    } else {
+        char msg[80]; usize mp = 0;
+        a_append(msg, &mp, sizeof(msg), "[FILES] Selftest FAIL (mask=0x");
+        mp += a_fmt_hex(msg + mp, sizeof(msg) - mp, fail_mask, 3);
+        a_append(msg, &mp, sizeof(msg), ")\n");
+        sys_debug_write(APP_CAP_CONSOLE, msg, mp);
+        app_toast("Files selftest FAIL");
+    }
+}
+
+/* ---------- Lifecycle Callbacks ---------- */
+
 static void files_init(void) {
-    a_memset(&g_stor, 0, sizeof(g_stor));
-    g_src_vol = -1;
-    a_strcpy(g_disk_path, "/", sizeof(g_disk_path));
-    files_refresh();
+    if (!g_fs) {
+        i64 v = sys_vmo_create((sizeof(FilesState) + 4095U) & ~4095ULL);
+        if (v > 0) {
+            u64 va = 0;
+            if (sys_vmo_map((u32)v, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) == OLIVE_OK && va != 0) {
+                g_fstate_vmo = (u32)v;
+                g_fstate_va = va;
+                g_fs = (FilesState *)va;
+            } else {
+                sys_cap_close((u32)v);
+            }
+        }
+    }
+    if (!g_fs) return;
+    a_memset(g_fs, 0, sizeof(*g_fs));
+    g_fs->tab_cnt = 1;
+    g_fs->cur_tab = 0;
+    g_fs->show_preview = true;
+    g_fs->new_idx = 1;
+    g_fs->last_click_idx = -1;
+    f_init_tab(&g_fs->tabs[0], -1, "/", FILES_VIEW_LIST);
+    f_set_expanded("/", true);
+    f_set_expanded("/home", true);
+    g_fs->initialized = true;
+    f_refresh();
     app_set_tick(0);
+}
+
+static void files_on_close(void) {
+    if (g_fstate_va && g_fs) {
+        sys_vmo_unmap(g_fstate_va, (sizeof(FilesState) + 4095U) & ~4095ULL);
+        g_fstate_va = 0;
+        g_fs = NULL;
+    }
+    if (g_fstate_vmo) {
+        sys_cap_close(g_fstate_vmo);
+        g_fstate_vmo = 0;
+    }
+}
+
+static void files_on_open(const char *name, const char *content, u32 len) {
+    (void)content; (void)len;
+    if (!name || !name[0]) return;
+    if (!g_fs) {
+        if (u_strcmp(name, "selftest") == 0) {
+            const char *msg = "[FILES] Selftest FAIL (no state)\n";
+            sys_debug_write(APP_CAP_CONSOLE, msg, u_strlen(msg));
+        }
+        return;
+    }
+    if (u_strcmp(name, "selftest") == 0) {
+        f_run_selftest();
+        return;
+    }
+    if (name[0] == '/') f_navigate(-1, name, true);
+}
+
+/* ---------- Drawing ---------- */
+
+static u32 f_badge_col(const FilesItem *it) {
+    if (it->is_dir) return g_th->info;
+    const char *ext = f_ext_tag(it);
+    if (u_strcmp(ext, "SH") == 0) return g_th->ok;
+    if (u_strcmp(ext, "C") == 0) return g_th->accent;
+    if (u_strcmp(ext, "BIN") == 0) return g_th->warn;
+    return g_th->text_muted;
 }
 
 static void draw_hex_preview(i32 x, i32 y, i32 w, i32 h) {
     agfx_set_clip((ARect){ x, y, w, h });
-    i32 max_rows = h / 16;
-    if (max_rows > 24) max_rows = 24;
+    i32 max_rows = h / 15;
+    if (max_rows > 28) max_rows = 28;
     for (i32 r = 0; r < max_rows; r++) {
-        i32 off = r * 12;
-        if (off >= g_dprev_len) break;
-        char line[96]; usize p = 0;
+        i32 off = (g_fs->prev_scroll + r) * 8;
+        if (off >= g_fs->prev_len) break;
+        char line[72]; usize p = 0;
         p += a_fmt_hex(line + p, sizeof(line) - p, (u64)off, 4);
-        a_append(line, &p, sizeof(line), "  ");
-        for (i32 c = 0; c < 12; c++) {
-            if (off + c < g_dprev_len) {
-                p += a_fmt_hex(line + p, sizeof(line) - p, g_dprev[off + c], 2);
+        a_append(line, &p, sizeof(line), " ");
+        for (i32 c = 0; c < 8; c++) {
+            if (off + c < g_fs->prev_len) {
+                p += a_fmt_hex(line + p, sizeof(line) - p, g_fs->prev_buf[off + c], 2);
                 a_append(line, &p, sizeof(line), " ");
             } else {
                 a_append(line, &p, sizeof(line), "   ");
             }
         }
-        a_append(line, &p, sizeof(line), " ");
-        for (i32 c = 0; c < 12 && off + c < g_dprev_len; c++) {
-            u8 ch = g_dprev[off + c];
+        for (i32 c = 0; c < 8 && off + c < g_fs->prev_len; c++) {
+            u8 ch = g_fs->prev_buf[off + c];
             if (p + 1 < sizeof(line)) line[p++] = (ch >= 0x20 && ch < 0x7F) ? (char)ch : '.';
         }
         line[p] = 0;
-        agfx_draw_text(&g_font_mono13, x, y + r * 16, line, g_th->text_secondary);
+        agfx_draw_text(&g_font_mono13, x, y + r * 15, line, g_th->text_secondary);
     }
     agfx_reset_clip();
 }
 
-static void files_draw(i32 w, i32 h) {
-    i32 sw = 216;
-    agfx_fill_rect(0, 0, sw, h, g_th->sidebar_tint);
-    agfx_vline(sw, 0, h, g_th->border_subtle);
+static void draw_vector_item_icon(i32 x, i32 y, i32 sz, const FilesItem *it) {
+    u32 col = f_badge_col(it);
+    if (it->is_dir) {
+        agfx_fill_rrect(x, y + 6, sz, sz - 8, 5, col);
+        agfx_fill_rrect(x, y + 2, sz * 45 / 100, 8, 3, col);
+        agfx_fill_rrect(x + 2, y + 9, sz - 4, sz - 13, 3, ARGB(42, 255, 255, 255));
+    } else {
+        agfx_fill_rrect(x + 4, y + 2, sz - 8, sz - 4, 4, g_th->card_bg_alt);
+        agfx_stroke_rrect(x + 4, y + 2, sz - 8, sz - 4, 4, col);
+        agfx_fill_rect(x + 9, y + 10, sz - 18, 2, col);
+        agfx_fill_rect(x + 9, y + 15, sz - 22, 2, g_th->text_muted);
+        agfx_fill_rect(x + 9, y + 20, sz - 20, 2, g_th->text_muted);
+    }
+}
 
-    /* Volume switcher chips */
-    i32 sy = 10;
-    agfx_draw_text(&g_font_ui12, 14, sy, "LOCATIONS", g_th->text_muted);
-    sy += 20;
-    ARect rr = { 10, sy, sw - 20, 26 };
-    agfx_fill_rrect(rr.x, rr.y, rr.w, rr.h, 7, g_src_vol < 0 ? g_th->sel_bg : g_th->card_bg);
-    agfx_draw_text(&g_font_ui12, rr.x + 10, rr.y + 6, "RAMFS (rw)",
-                   g_src_vol < 0 ? g_th->accent_text : g_th->text_primary);
-    sy += 30;
-    u32 max_v = g_stor.vol_count > 3U ? 3U : g_stor.vol_count;
-    for (u32 v = 0; v < max_v; v++) {
-        ARect vr = { 10, sy, sw - 20, 26 };
-        bool act = (g_src_vol == (i32)v);
-        agfx_fill_rrect(vr.x, vr.y, vr.w, vr.h, 7, act ? g_th->sel_bg : g_th->card_bg);
-        char lbl[32]; usize lp = 0;
-        a_append(lbl, &lp, sizeof(lbl), g_stor.vols[v].label);
-        a_append(lbl, &lp, sizeof(lbl), " (");
-        a_append(lbl, &lp, sizeof(lbl), g_stor.vols[v].dev_name);
-        a_append(lbl, &lp, sizeof(lbl), g_stor.vols[v].read_only ? " RO)" : (g_stor.vols[v].is_esp ? " ESP)" : " RW)"));
-        agfx_draw_text_trunc(&g_font_ui12, vr.x + 10, vr.y + 6, vr.w - 16, lbl,
-                             act ? g_th->accent_text : g_th->text_primary);
-        sy += 30;
+static void draw_inspector(i32 px, i32 py, i32 pw, i32 ph) {
+    FilesTab *t = f_tab();
+    agfx_fill_rect(px, py, pw, ph, g_th->sidebar_tint);
+    agfx_vline(px, py, ph, g_th->border_subtle);
+    if (g_fs->item_cnt == 0 || t->sel < 0 || t->sel >= g_fs->item_cnt) {
+        agfx_draw_text_center(&g_font_ui12, (ARect){ px, py, pw, ph }, "Nothing selected", g_th->text_muted);
+        return;
+    }
+    const FilesItem *it = &g_fs->items[t->sel];
+    i32 y = py + 12;
+    draw_vector_item_icon(px + 12, y, 32, it);
+    agfx_draw_text_trunc(&g_font_ui14, px + 52, y + 2, pw - 62, it->name, g_th->text_primary);
+    char mstr[11]; f_fmt_mode(it->mode, it->is_dir, mstr);
+    char meta[48]; usize mp = 0;
+    a_append(meta, &mp, sizeof(meta), f_ext_tag(it));
+    a_append(meta, &mp, sizeof(meta), "  ");
+    a_append(meta, &mp, sizeof(meta), mstr);
+    agfx_draw_text(&g_font_mono13, px + 52, y + 20, meta, g_th->text_muted);
+    y += 42;
+    agfx_hline(px + 12, y, pw - 24, g_th->border_subtle);
+    y += 8;
+
+    /* Metadata rows */
+    char sz_s[24];
+    if (it->is_dir) {
+        usize sp = 0;
+        sp += a_fmt_u64(sz_s + sp, sizeof(sz_s) - sp, g_fs->dir_sub_dirs + g_fs->dir_sub_files);
+        a_append(sz_s, &sp, sizeof(sz_s), " items");
+    } else {
+        f_fmt_size(it->size, sz_s, sizeof(sz_s));
+    }
+    agfx_draw_text(&g_font_ui12, px + 12, y, "Size", g_th->text_muted);
+    agfx_draw_text(&g_font_ui12, px + 68, y, sz_s, g_th->text_primary);
+    y += 17;
+    if (!it->is_dir && !g_fs->prev_bin && !g_fs->prev_restricted) {
+        char lw[40]; usize lp = 0;
+        lp += a_fmt_u64(lw + lp, sizeof(lw) - lp, g_fs->prev_lines);
+        a_append(lw, &lp, sizeof(lw), "L  ");
+        lp += a_fmt_u64(lw + lp, sizeof(lw) - lp, g_fs->prev_words);
+        a_append(lw, &lp, sizeof(lw), "W");
+        agfx_draw_text(&g_font_ui12, px + 12, y, "Stats", g_th->text_muted);
+        agfx_draw_text(&g_font_ui12, px + 68, y, lw, g_th->text_primary);
+        y += 17;
+    } else if (it->is_dir) {
+        char ds[36]; f_fmt_size(g_fs->dir_sub_bytes, ds, sizeof(ds));
+        agfx_draw_text(&g_font_ui12, px + 12, y, "Data", g_th->text_muted);
+        agfx_draw_text(&g_font_ui12, px + 68, y, ds, g_th->text_primary);
+        y += 17;
     }
 
-    sy += 8;
-    agfx_hline(12, sy - 4, sw - 24, g_th->border_subtle);
+    /* Quick action buttons */
+    bool rw = f_vol_writable(t->src_vol);
+    i32 bw = (pw - 30) / 2;
+    if (!it->is_dir) {
+        aui_button((ARect){ px + 12, y + 2, bw, 24 }, "Open", true, false);
+        aui_button((ARect){ px + 18 + bw, y + 2, bw, 24 }, "Copy", false, false);
+        y += 30;
+    }
+    if (rw) {
+        aui_button((ARect){ px + 12, y + 2, bw, 24 }, "Rename", false, false);
+        aui_button((ARect){ px + 18 + bw, y + 2, bw, 24 }, "Delete", false, false);
+        y += 30;
+    }
 
-    if (g_src_vol < 0) {
-        agfx_draw_text(&g_font_ui12, 14, sy, "RAMFS FILES", g_th->text_muted);
-        sy += 20;
-        for (i32 i = 0; i < g_fcount && sy + 30 < h - 50; i++) {
-            ARect ir = { 10, sy, sw - 20, 28 };
-            bool sel = (i == g_fsel);
-            bool is_dir = (g_fents[i].flags & RAMFS_FLAG_DIR) != 0;
-            if (sel) agfx_fill_rrect(ir.x, ir.y, ir.w, ir.h, 7, g_th->sel_bg);
-            char lbl[64]; usize lp = 0;
-            if (is_dir) a_append(lbl, &lp, sizeof(lbl), "[D] ");
-            a_append(lbl, &lp, sizeof(lbl), g_fents[i].name);
-            agfx_draw_text_trunc(&g_font_ui14, ir.x + 10, ir.y + 5, ir.w - 54, lbl,
-                                 sel ? g_th->accent_text : (is_dir ? g_th->info : g_th->text_primary));
-            if (!is_dir) {
-                char sb[16]; usize sp = a_fmt_u64(sb, sizeof(sb), g_fents[i].size); a_append(sb, &sp, sizeof(sb), "B");
-                i32 sw2 = agfx_text_w(&g_font_ui12, sb);
-                agfx_draw_text(&g_font_ui12, ir.x + ir.w - sw2 - 6, ir.y + 7, sb, sel ? g_th->accent_text : g_th->text_muted);
-            }
-            sy += 31;
-        }
-        aui_button((ARect){ 10, h - 42, (sw - 26) / 2, 30 }, "+ New", true, false);
-        aui_button((ARect){ 16 + (sw - 26) / 2, h - 42, (sw - 26) / 2, 30 }, "Refresh", false, false);
+    agfx_hline(px + 12, y + 2, pw - 24, g_th->border_subtle);
+    y += 10;
+    i32 rem_h = (py + ph) - y - 8;
+    if (rem_h < 20) return;
 
-        i32 px = sw + 18, pw = w - sw - 34;
-        if (g_fcount == 0) {
-            agfx_draw_text_center(&g_font_ui14, (ARect){ px, 0, pw, h }, "No files in RAMFS", g_th->text_muted);
-            return;
+    if (it->is_dir) {
+        agfx_set_clip((ARect){ px + 10, y, pw - 20, rem_h });
+        i32 ry = y;
+        for (i32 i = 0; i < g_fs->child_cnt && ry + 18 < py + ph - 6; i++) {
+            const FilesItem *ch = &g_fs->child_items[i];
+            agfx_draw_text_trunc(&g_font_ui12, px + 14, ry, pw - 28,
+                                 ch->name, ch->is_dir ? g_th->info : g_th->text_secondary);
+            ry += 18;
         }
-        agfx_draw_text_trunc(&g_font_ui17, px, 16, pw - 210, g_fents[g_fsel].name, g_th->text_primary);
-        aui_button((ARect){ w - 196, 14, 108, 30 }, "Open in Notes", true, false);
-        aui_button((ARect){ w - 80, 14, 62, 30 }, "Delete", false, false);
-        aui_card(px, 56, pw, h - 72);
-        agfx_set_clip((ARect){ px + 10, 66, pw - 20, h - 92 });
-        i32 y = 68; const char *p = g_fprev;
-        while (*p && y + 16 < h - 22) {
-            const char *nl = p; while (*nl && *nl != '\n') nl++;
-            agfx_draw_textn(&g_font_mono13, px + 14, y, p, (usize)(nl - p), g_th->text_primary);
-            y += 17; p = (*nl == '\n') ? nl + 1 : nl;
-        }
+        if (g_fs->child_cnt == 0) agfx_draw_text(&g_font_ui12, px + 14, ry, "(empty)", g_th->text_muted);
         agfx_reset_clip();
-        return;
-    }
-
-    /* Read-only FAT32 disk volume view */
-    agfx_draw_text_trunc(&g_font_ui12, 14, sy, sw - 28, g_disk_path, g_th->text_muted);
-    sy += 20;
-    for (i32 i = 0; i < g_dcount && sy + 30 < h - 50; i++) {
-        ARect ir = { 10, sy, sw - 20, 28 };
-        bool sel = (i == g_dsel);
-        if (sel) agfx_fill_rrect(ir.x, ir.y, ir.w, ir.h, 7, g_th->sel_bg);
-        char label[72]; usize lp = 0;
-        if (g_dents[i].is_dir) a_append(label, &lp, sizeof(label), "[D] ");
-        a_append(label, &lp, sizeof(label), g_dents[i].name);
-        agfx_draw_text_trunc(&g_font_ui12, ir.x + 8, ir.y + 7, ir.w - 14, label,
-                             sel ? g_th->accent_text : (g_dents[i].is_dir ? g_th->info : g_th->text_primary));
-        sy += 30;
-    }
-    if (u_strcmp(g_disk_path, "/") != 0) {
-        aui_button((ARect){ 10, h - 42, (sw - 26) / 2, 30 }, "Up", false, false);
-        aui_button((ARect){ 16 + (sw - 26) / 2, h - 42, (sw - 26) / 2, 30 }, "Refresh", false, false);
-    } else if (!g_stor.vols[g_src_vol].read_only && !g_stor.vols[g_src_vol].is_esp) {
-        aui_button((ARect){ 10, h - 42, (sw - 26) / 2, 30 }, "+ New", true, false);
-        aui_button((ARect){ 16 + (sw - 26) / 2, h - 42, (sw - 26) / 2, 30 }, "Refresh", false, false);
+    } else if (g_fs->prev_restricted) {
+        agfx_draw_text(&g_font_ui12, px + 14, y, "[Restricted (mode 0600)]", g_th->warn);
+    } else if (g_fs->prev_bin) {
+        draw_hex_preview(px + 10, y, pw - 20, rem_h);
     } else {
-        agfx_fill_rrect(10, h - 40, sw - 20, 26, 7, g_th->accent_soft);
-        agfx_draw_text_center(&g_font_ui12, (ARect){ 10, h - 40, sw - 20, 26 },
-                              g_stor.vols[g_src_vol].is_esp ? "ESP (Protected)" : "Read-Only Volume", g_th->accent);
-    }
-
-    i32 px = sw + 18, pw = w - sw - 34;
-    if (g_dcount == 0) {
-        agfx_draw_text_center(&g_font_ui14, (ARect){ px, 0, pw, h }, "Empty directory", g_th->text_muted);
-        return;
-    }
-    const OliveDirEntry *de = &g_dents[g_dsel];
-    bool disk_rw = (!g_stor.vols[g_src_vol].read_only && !g_stor.vols[g_src_vol].is_esp);
-    agfx_draw_text_trunc(&g_font_ui17, px, 16, pw - 210, de->name, g_th->text_primary);
-    if (!de->is_dir && !g_dprev_bin && g_dprev_len > 0) {
-        aui_button((ARect){ w - (disk_rw ? 196 : 124), 14, 108, 30 }, "Open in Notes", true, false);
-    }
-    if (disk_rw) {
-        aui_button((ARect){ w - 80, 14, 62, 30 }, "Delete", false, false);
-    }
-    aui_card(px, 56, pw, h - 72);
-    if (de->is_dir) {
-        agfx_draw_text_center(&g_font_ui14, (ARect){ px, 56, pw, h - 72 }, "Click folder to open", g_th->text_muted);
-    } else if (g_dprev_bin) {
-        draw_hex_preview(px + 12, 66, pw - 24, h - 92);
-    } else {
-        agfx_set_clip((ARect){ px + 10, 66, pw - 20, h - 92 });
-        i32 y = 68; const char *p = (const char *)g_dprev;
-        while (*p && y + 16 < h - 22) {
+        agfx_set_clip((ARect){ px + 10, y, pw - 20, rem_h });
+        const char *p = (const char *)g_fs->prev_buf;
+        i32 row = 0;
+        while (*p) {
             const char *nl = p; while (*nl && *nl != '\n') nl++;
-            agfx_draw_textn(&g_font_mono13, px + 14, y, p, (usize)(nl - p), g_th->text_primary);
-            y += 17; p = (*nl == '\n') ? nl + 1 : nl;
+            if (row >= g_fs->prev_scroll) {
+                i32 ty = y + (row - g_fs->prev_scroll) * 15;
+                if (ty + 14 >= py + ph - 6) break;
+                agfx_draw_textn(&g_font_mono13, px + 12, ty, p, (usize)(nl - p), g_th->text_primary);
+            }
+            row++;
+            p = (*nl == '\n') ? nl + 1 : nl;
         }
         agfx_reset_clip();
     }
 }
 
-static void disk_go_up(void) {
-    usize n = u_strlen(g_disk_path);
-    while (n > 1 && g_disk_path[n - 1] == '/') g_disk_path[--n] = 0;
-    while (n > 1 && g_disk_path[n - 1] != '/') g_disk_path[--n] = 0;
-    if (n > 1) g_disk_path[--n] = 0;
-    if (g_disk_path[0] == 0) { g_disk_path[0] = '/'; g_disk_path[1] = 0; }
-    g_dsel = 0;
-    disk_refresh();
+static void draw_miller_col(i32 x, i32 y, i32 w, i32 h, const FilesItem *arr, i32 cnt, i32 sel, i32 scroll, bool active) {
+    agfx_set_clip((ARect){ x, y, w, h });
+    i32 row_h = 26;
+    for (i32 i = scroll; i < cnt && y + (i - scroll) * row_h < y + h; i++) {
+        i32 ry = y + (i - scroll) * row_h + 2;
+        bool is_sel = (i == sel);
+        if (is_sel) agfx_fill_rrect(x + 4, ry, w - 8, row_h - 2, 6, active ? g_th->sel_bg : g_th->card_bg_alt);
+        agfx_draw_text_trunc(&g_font_ui12, x + 12, ry + 6, w - 34, arr[i].name,
+                             is_sel && active ? g_th->accent_text : (arr[i].is_dir ? g_th->info : g_th->text_primary));
+        if (arr[i].is_dir) {
+            agfx_draw_text(&g_font_ui12, x + w - 18, ry + 6, ">", is_sel && active ? g_th->accent_text : g_th->text_muted);
+        }
+    }
+    if (cnt == 0) agfx_draw_text(&g_font_ui12, x + 12, y + 10, "(empty)", g_th->text_muted);
+    agfx_reset_clip();
+}
+
+static void files_draw(i32 w, i32 h) {
+    if (!g_fs || !g_fs->initialized) {
+        agfx_fill_rect(0, 0, w, h, g_th->win_bg);
+        agfx_draw_text_center(&g_font_ui14, (ARect){ 0, 0, w, h }, "Files unavailable", g_th->danger);
+        return;
+    }
+    FilesTab *t = f_tab();
+    const i32 tabbar_h = 30;
+    const i32 toolbar_h = 36;
+    const i32 status_h = 24;
+    const i32 prompt_h = (g_fs->prompt_mode != FILES_PROMPT_NONE) ? 30 : 0;
+    const i32 sw = 196;
+    const i32 top_y = tabbar_h + toolbar_h;
+    const i32 body_h = h - top_y - status_h - prompt_h;
+
+    agfx_fill_rect(0, 0, w, h, g_th->win_bg);
+
+    /* 1. Tab bar */
+    agfx_fill_rect(0, 0, w, tabbar_h, g_th->card_bg_alt);
+    agfx_hline(0, tabbar_h - 1, w, g_th->border_subtle);
+    i32 tx = 8;
+    i32 tw = (w - 50) / (g_fs->tab_cnt > 0 ? g_fs->tab_cnt : 1);
+    if (tw > 152) tw = 152;
+    if (tw < 76) tw = 76;
+    for (i32 i = 0; i < g_fs->tab_cnt; i++) {
+        FilesTab *tb = &g_fs->tabs[i];
+        bool act = (i == g_fs->cur_tab);
+        ARect tr = { tx, 4, tw - 4, tabbar_h - 6 };
+        agfx_fill_rrect(tr.x, tr.y, tr.w, tr.h, 6, act ? g_th->sel_bg : g_th->card_bg);
+        char lbl[32]; usize lp = 0;
+        if (tb->src_vol >= 0 && (u32)tb->src_vol < g_fs->stor.vol_count) {
+            a_append(lbl, &lp, sizeof(lbl), g_fs->stor.vols[tb->src_vol].label);
+            if (u_strcmp(tb->path, "/") != 0) {
+                a_append(lbl, &lp, sizeof(lbl), ":");
+                a_append(lbl, &lp, sizeof(lbl), f_basename_ptr(tb->path));
+            }
+        } else {
+            a_append(lbl, &lp, sizeof(lbl), u_strcmp(tb->path, "/") == 0 ? "RAMFS /" : f_basename_ptr(tb->path));
+        }
+        agfx_draw_text_trunc(&g_font_ui12, tr.x + 8, tr.y + 5, tr.w - (g_fs->tab_cnt > 1 ? 26 : 14),
+                             lbl, act ? g_th->accent_text : g_th->text_secondary);
+        if (g_fs->tab_cnt > 1) {
+            agfx_draw_text(&g_font_ui12, tr.x + tr.w - 15, tr.y + 5, "x",
+                           act ? g_th->accent_text : g_th->text_muted);
+        }
+        tx += tw;
+    }
+    if (g_fs->tab_cnt < FILES_MAX_TABS) {
+        agfx_fill_rrect(tx + 2, 5, 22, 20, 6, g_th->card_bg);
+        agfx_draw_text_center(&g_font_ui12, (ARect){ tx + 2, 5, 22, 20 }, "+", g_th->text_primary);
+    }
+
+    /* 2. Toolbar + clickable breadcrumbs */
+    agfx_fill_rect(0, tabbar_h, w, toolbar_h, g_th->card_bg);
+    agfx_hline(0, top_y - 1, w, g_th->border_subtle);
+    aui_button((ARect){ 8, tabbar_h + 6, 24, 24 }, "<", false, false);
+    aui_button((ARect){ 35, tabbar_h + 6, 24, 24 }, ">", false, false);
+    aui_button((ARect){ 62, tabbar_h + 6, 24, 24 }, "^", false, false);
+
+    /* Right-side view/sort/toggle controls */
+    i32 rx = w - 8;
+    rx -= 38; aui_button((ARect){ rx, tabbar_h + 6, 38, 24 }, "Info", g_fs->show_preview, false);
+    rx -= 28; aui_button((ARect){ rx, tabbar_h + 6, 25, 24 }, ".*", t->show_hidden, false);
+    const char *slbl = (t->sort_by == FILES_SORT_SIZE) ? "Sz" : (t->sort_by == FILES_SORT_TYPE ? "Tp" : "Nm");
+    rx -= 36; aui_button((ARect){ rx, tabbar_h + 6, 33, 24 }, slbl, false, false);
+    rx -= 40; aui_button((ARect){ rx, tabbar_h + 6, 37, 24 }, "Cols", t->view_mode == FILES_VIEW_COLUMNS, false);
+    rx -= 38; aui_button((ARect){ rx, tabbar_h + 6, 35, 24 }, "Grid", t->view_mode == FILES_VIEW_GRID, false);
+    rx -= 38; aui_button((ARect){ rx, tabbar_h + 6, 35, 24 }, "List", t->view_mode == FILES_VIEW_LIST, false);
+    rx -= 34; aui_button((ARect){ rx, tabbar_h + 6, 31, 24 }, "Find", t->filter_len > 0 || g_fs->prompt_mode == FILES_PROMPT_SEARCH, false);
+
+    /* Breadcrumb pill bar in [94, rx - 6) */
+    i32 bx = 94, bw = rx - 6 - bx;
+    if (bw > 60) {
+        agfx_fill_rrect(bx, tabbar_h + 6, bw, 24, 6, g_th->term_bg);
+        agfx_set_clip((ARect){ bx + 4, tabbar_h + 6, bw - 8, 24 });
+        g_fs->crumb_cnt = 0;
+        i32 cx = bx + 8;
+        const char *root_lbl = (t->src_vol < 0) ? "RAMFS" : g_fs->stor.vols[t->src_vol].label;
+        i32 rw_px = agfx_text_w(&g_font_ui12, root_lbl);
+        agfx_draw_text(&g_font_ui12, cx, tabbar_h + 11, root_lbl, g_th->accent);
+        if (g_fs->crumb_cnt < 10) {
+            g_fs->crumb_x0[g_fs->crumb_cnt] = cx - 2;
+            g_fs->crumb_x1[g_fs->crumb_cnt] = cx + rw_px + 2;
+            a_strcpy(g_fs->crumb_path[g_fs->crumb_cnt], "/", FILES_PATH_MAX);
+            g_fs->crumb_cnt++;
+        }
+        cx += rw_px + 4;
+        if (u_strcmp(t->path, "/") != 0) {
+            char acc[FILES_PATH_MAX]; acc[0] = 0;
+            const char *p = t->path;
+            while (*p == '/') p++;
+            while (*p && cx < bx + bw - 16) {
+                char seg[FILES_NAME_MAX]; usize sp = 0;
+                while (*p && *p != '/' && sp + 1 < sizeof(seg)) seg[sp++] = *p++;
+                seg[sp] = 0;
+                while (*p == '/') p++;
+                char next[FILES_PATH_MAX];
+                f_join_path(acc[0] ? acc : "/", seg, next, sizeof(next));
+                a_strcpy(acc, next, sizeof(acc));
+                cx = agfx_draw_text(&g_font_ui12, cx, tabbar_h + 11, "/", g_th->text_muted) + 3;
+                i32 sw_px = agfx_text_w(&g_font_ui12, seg);
+                agfx_draw_text(&g_font_ui12, cx, tabbar_h + 11, seg, *p ? g_th->text_secondary : g_th->text_primary);
+                if (g_fs->crumb_cnt < 10) {
+                    g_fs->crumb_x0[g_fs->crumb_cnt] = cx - 2;
+                    g_fs->crumb_x1[g_fs->crumb_cnt] = cx + sw_px + 2;
+                    a_strcpy(g_fs->crumb_path[g_fs->crumb_cnt], acc, FILES_PATH_MAX);
+                    g_fs->crumb_cnt++;
+                }
+                cx += sw_px + 4;
+            }
+        }
+        agfx_reset_clip();
+    }
+
+    /* 3. Left sidebar: Locations + nested expandable Folder Tree + Places */
+    agfx_fill_rect(0, top_y, sw, body_h, g_th->sidebar_tint);
+    agfx_vline(sw, top_y, body_h, g_th->border_subtle);
+    i32 sy = top_y + 10;
+    agfx_draw_text(&g_font_ui12, 12, sy, "LOCATIONS", g_th->text_muted);
+    sy += 18;
+    ARect rr = { 8, sy, sw - 16, 24 };
+    agfx_fill_rrect(rr.x, rr.y, rr.w, rr.h, 6, t->src_vol < 0 ? g_th->sel_bg : g_th->card_bg);
+    agfx_draw_text(&g_font_ui12, rr.x + 8, rr.y + 5, "RAMFS (rw)",
+                   t->src_vol < 0 ? g_th->accent_text : g_th->text_primary);
+    sy += 27;
+    u32 max_v = g_fs->stor.vol_count > 3U ? 3U : g_fs->stor.vol_count;
+    for (u32 v = 0; v < max_v; v++) {
+        ARect vr = { 8, sy, sw - 16, 24 };
+        bool act = (t->src_vol == (i32)v);
+        agfx_fill_rrect(vr.x, vr.y, vr.w, vr.h, 6, act ? g_th->sel_bg : g_th->card_bg);
+        char lbl[32]; usize lp = 0;
+        a_append(lbl, &lp, sizeof(lbl), g_fs->stor.vols[v].label);
+        a_append(lbl, &lp, sizeof(lbl), g_fs->stor.vols[v].read_only ? " (RO)" : (g_fs->stor.vols[v].is_esp ? " (ESP)" : " (RW)"));
+        agfx_draw_text_trunc(&g_font_ui12, vr.x + 8, vr.y + 5, vr.w - 14, lbl,
+                             act ? g_th->accent_text : g_th->text_primary);
+        sy += 27;
+    }
+
+    sy += 6;
+    agfx_hline(10, sy, sw - 20, g_th->border_subtle);
+    sy += 8;
+    agfx_draw_text(&g_font_ui12, 12, sy, "FOLDER TREE", g_th->text_muted);
+    sy += 18;
+    i32 tree_bot = top_y + body_h - 44;
+    agfx_set_clip((ARect){ 0, sy, sw, tree_bot - sy });
+    for (i32 i = g_fs->tree_scroll; i < g_fs->tree_cnt && sy + 22 < tree_bot; i++) {
+        const FilesTreeNode *tn = &g_fs->tree[i];
+        bool act = (t->src_vol < 0 && u_strcmp(t->path, tn->path) == 0);
+        i32 ind = 8 + (i32)tn->depth * 12;
+        if (act) agfx_fill_rrect(6, sy, sw - 12, 21, 5, g_th->sel_bg);
+        if (tn->has_children) {
+            agfx_draw_text(&g_font_ui12, ind, sy + 4, tn->expanded ? "v" : ">",
+                           act ? g_th->accent_text : g_th->text_muted);
+        }
+        agfx_draw_text_trunc(&g_font_ui12, ind + 12, sy + 4, sw - ind - 20, tn->name,
+                             act ? g_th->accent_text : g_th->info);
+        sy += 22;
+    }
+    agfx_reset_clip();
+
+    /* Bottom sidebar create buttons */
+    if (f_vol_writable(t->src_vol)) {
+        aui_button((ARect){ 8, top_y + body_h - 34, (sw - 20) / 2, 26 }, "+ File", true, false);
+        aui_button((ARect){ 12 + (sw - 20) / 2, top_y + body_h - 34, (sw - 20) / 2, 26 }, "+ Dir", false, false);
+    } else {
+        agfx_fill_rrect(8, top_y + body_h - 32, sw - 16, 24, 6, g_th->accent_soft);
+        agfx_draw_text_center(&g_font_ui12, (ARect){ 8, top_y + body_h - 32, sw - 16, 24 }, "Protected / RO", g_th->accent);
+    }
+
+    /* 4. Main content area */
+    i32 main_x = sw + 1;
+    i32 insp_w = (g_fs->show_preview && t->view_mode != FILES_VIEW_COLUMNS && w >= 680) ? 236 : 0;
+    i32 main_w = w - main_x - insp_w;
+
+    if (t->view_mode == FILES_VIEW_COLUMNS) {
+        i32 c1 = main_w * 28 / 100;
+        i32 c2 = main_w * 34 / 100;
+        i32 c3 = main_w - c1 - c2;
+        draw_miller_col(main_x, top_y, c1, body_h, g_fs->parent_items, g_fs->parent_cnt,
+                        t->col_parent_sel, t->col_parent_scroll, false);
+        agfx_vline(main_x + c1, top_y, body_h, g_th->border_subtle);
+        draw_miller_col(main_x + c1 + 1, top_y, c2 - 1, body_h, g_fs->items, g_fs->item_cnt,
+                        t->sel, t->scroll, true);
+        agfx_vline(main_x + c1 + c2, top_y, body_h, g_th->border_subtle);
+        if (g_fs->item_cnt > 0 && t->sel >= 0 && t->sel < g_fs->item_cnt && g_fs->items[t->sel].is_dir) {
+            draw_miller_col(main_x + c1 + c2 + 1, top_y, c3 - 1, body_h,
+                            g_fs->child_items, g_fs->child_cnt, -1, 0, false);
+        } else {
+            draw_inspector(main_x + c1 + c2 + 1, top_y, c3 - 1, body_h);
+        }
+    } else if (t->view_mode == FILES_VIEW_GRID) {
+        agfx_set_clip((ARect){ main_x, top_y, main_w, body_h });
+        i32 cell_w = 108, cell_h = 86;
+        i32 cols = (main_w - 16) / cell_w;
+        if (cols < 1) cols = 1;
+        for (i32 i = t->scroll * cols; i < g_fs->item_cnt; i++) {
+            i32 idx = i - t->scroll * cols;
+            i32 r = idx / cols, c = idx % cols;
+            i32 cx = main_x + 10 + c * cell_w;
+            i32 cy = top_y + 10 + r * cell_h;
+            if (cy >= top_y + body_h) break;
+            bool sel = (i == t->sel);
+            ARect card = { cx, cy, cell_w - 8, cell_h - 8 };
+            agfx_fill_rrect(card.x, card.y, card.w, card.h, 9, sel ? g_th->sel_bg : g_th->card_bg);
+            if (sel) agfx_stroke_rrect(card.x, card.y, card.w, card.h, 9, g_th->accent);
+            draw_vector_item_icon(card.x + (card.w - 34) / 2, card.y + 8, 34, &g_fs->items[i]);
+            agfx_draw_text_trunc(&g_font_ui12, card.x + 6, card.y + 48, card.w - 12,
+                                 g_fs->items[i].name, sel ? g_th->accent_text : g_th->text_primary);
+            char sb[16];
+            if (g_fs->items[i].is_dir) a_strcpy(sb, "Folder", sizeof(sb));
+            else f_fmt_size(g_fs->items[i].size, sb, sizeof(sb));
+            agfx_draw_text(&g_font_ui12, card.x + 6, card.y + 62, sb,
+                           sel ? g_th->accent_text : g_th->text_muted);
+        }
+        if (g_fs->item_cnt == 0) agfx_draw_text_center(&g_font_ui14, (ARect){ main_x, top_y, main_w, body_h }, "Empty folder", g_th->text_muted);
+        agfx_reset_clip();
+    } else {
+        /* List view with column headers */
+        agfx_fill_rect(main_x, top_y, main_w, 24, g_th->card_bg_alt);
+        agfx_hline(main_x, top_y + 23, main_w, g_th->border_subtle);
+        agfx_draw_text(&g_font_ui12, main_x + 48, top_y + 5, "NAME", g_th->text_muted);
+        agfx_draw_text(&g_font_ui12, main_x + main_w - 150, top_y + 5, "MODE", g_th->text_muted);
+        agfx_draw_text(&g_font_ui12, main_x + main_w - 64, top_y + 5, "SIZE", g_th->text_muted);
+
+        agfx_set_clip((ARect){ main_x, top_y + 24, main_w, body_h - 24 });
+        i32 row_h = 28;
+        for (i32 i = t->scroll; i < g_fs->item_cnt; i++) {
+            i32 ry = top_y + 26 + (i - t->scroll) * row_h;
+            if (ry >= top_y + body_h) break;
+            const FilesItem *it = &g_fs->items[i];
+            bool sel = (i == t->sel);
+            if (sel) agfx_fill_rrect(main_x + 6, ry, main_w - 12, row_h - 2, 6, g_th->sel_bg);
+            u32 bcol = f_badge_col(it);
+            agfx_fill_rrect(main_x + 12, ry + 5, 30, 16, 4, ARGB(52, (bcol >> 16) & 255, (bcol >> 8) & 255, bcol & 255));
+            agfx_draw_text_center(&g_font_ui12, (ARect){ main_x + 12, ry + 5, 30, 16 }, f_ext_tag(it), bcol);
+            agfx_draw_text_trunc(&g_font_ui12, main_x + 48, ry + 6, main_w - 206, it->name,
+                                 sel ? g_th->accent_text : (it->is_dir ? g_th->info : g_th->text_primary));
+            char mstr[11]; f_fmt_mode(it->mode, it->is_dir, mstr);
+            agfx_draw_text(&g_font_mono13, main_x + main_w - 150, ry + 6, mstr,
+                           sel ? g_th->accent_text : g_th->text_muted);
+            char sb[20];
+            if (it->is_dir) {
+                usize sp = 0;
+                if (t->src_vol < 0) {
+                    sp += a_fmt_u64(sb + sp, sizeof(sb) - sp, it->child_count);
+                    a_append(sb, &sp, sizeof(sb), " it");
+                } else a_strcpy(sb, "<DIR>", sizeof(sb));
+            } else {
+                f_fmt_size(it->size, sb, sizeof(sb));
+            }
+            agfx_draw_text(&g_font_ui12, main_x + main_w - 64, ry + 6, sb,
+                           sel ? g_th->accent_text : g_th->text_secondary);
+        }
+        if (g_fs->item_cnt == 0) agfx_draw_text_center(&g_font_ui14, (ARect){ main_x, top_y + 24, main_w, body_h - 24 }, "Empty folder", g_th->text_muted);
+        agfx_reset_clip();
+    }
+
+    if (insp_w > 0) draw_inspector(w - insp_w, top_y, insp_w, body_h);
+
+    /* 5. Optional inline prompt bar */
+    i32 st_y = h - status_h;
+    if (prompt_h > 0) {
+        i32 py = st_y - prompt_h;
+        agfx_fill_rect(0, py, w, prompt_h, g_th->card_bg);
+        agfx_hline(0, py, w, g_th->accent);
+        const char *plbl = (g_fs->prompt_mode == FILES_PROMPT_SEARCH) ? "Filter (*=recursive): "
+                         : (g_fs->prompt_mode == FILES_PROMPT_MKDIR)  ? "New folder name: "
+                         : (g_fs->prompt_mode == FILES_PROMPT_NEWF)   ? "New file name: "
+                                                                      : "Rename to: ";
+        i32 px = agfx_draw_text(&g_font_ui12, 12, py + 8, plbl, g_th->accent);
+        px = agfx_draw_textn(&g_font_mono13, px, py + 7, g_fs->prompt_buf, g_fs->prompt_len, g_th->text_primary);
+        agfx_fill_rect(px + 2, py + 8, 6, 14, g_th->accent);
+    }
+
+    /* 6. Status bar */
+    agfx_fill_rect(0, st_y, w, status_h, g_th->card_bg_alt);
+    agfx_hline(0, st_y, w, g_th->border_subtle);
+    char foot[128]; usize fp = 0;
+    fp += a_fmt_u64(foot + fp, sizeof(foot) - fp, (u64)g_fs->item_cnt);
+    a_append(foot, &fp, sizeof(foot), " item(s)");
+    if (t->filter_len > 0) {
+        a_append(foot, &fp, sizeof(foot), "  |  filter: ");
+        a_append(foot, &fp, sizeof(foot), t->filter);
+    }
+    if (g_fs->clip.valid) {
+        a_append(foot, &fp, sizeof(foot), g_fs->clip.is_cut ? "  |  cut: " : "  |  copied: ");
+        a_append(foot, &fp, sizeof(foot), g_fs->clip.name);
+    }
+    agfx_draw_text(&g_font_ui12, 12, st_y + 5, foot, g_th->text_secondary);
+    const char *hints = "Ctrl+T tab  Ctrl+F find  Ctrl+C/X/V  Ctrl+R rename";
+    i32 hw = agfx_text_w(&g_font_ui12, hints);
+    if (hw + 220 < w) agfx_draw_text(&g_font_ui12, w - hw - 12, st_y + 5, hints, g_th->text_muted);
+}
+
+/* ---------- Input Handling ---------- */
+
+static void f_activate_item(i32 idx) {
+    FilesTab *t = f_tab();
+    if (idx < 0 || idx >= g_fs->item_cnt) return;
+    t->sel = idx;
+    const FilesItem *it = &g_fs->items[idx];
+    if (it->is_dir) {
+        f_navigate(t->src_vol, it->full_path, true);
+    } else {
+        f_open_in_notes(it);
+    }
+}
+
+static void f_go_back(void) {
+    FilesTab *t = f_tab();
+    if (t->hist_pos > 0) {
+        t->hist_pos--;
+        f_navigate(t->hist_vol[t->hist_pos], t->hist_path[t->hist_pos], false);
+    }
+}
+
+static void f_go_fwd(void) {
+    FilesTab *t = f_tab();
+    if (t->hist_pos + 1 < t->hist_cnt) {
+        t->hist_pos++;
+        f_navigate(t->hist_vol[t->hist_pos], t->hist_path[t->hist_pos], false);
+    }
+}
+
+static void f_go_up(void) {
+    FilesTab *t = f_tab();
+    if (u_strcmp(t->path, "/") == 0) return;
+    char par[FILES_PATH_MAX];
+    f_parent_dir(t->path, par, sizeof(par));
+    f_navigate(t->src_vol, par, true);
+}
+
+static void f_open_prompt(u8 mode, const char *initial) {
+    g_fs->prompt_mode = mode;
+    a_strcpy(g_fs->prompt_buf, initial ? initial : "", sizeof(g_fs->prompt_buf));
+    g_fs->prompt_len = u_strlen(g_fs->prompt_buf);
+}
+
+static void files_key(u32 key, u32 mods) {
+    if (!g_fs || !g_fs->initialized) return;
+    FilesTab *t = f_tab();
+
+    if (g_fs->prompt_mode != FILES_PROMPT_NONE) {
+        if (key == OLIVE_KEY_ESC) {
+            g_fs->prompt_mode = FILES_PROMPT_NONE;
+            return;
+        }
+        if (key == '\n' || key == '\r') {
+            g_fs->prompt_buf[g_fs->prompt_len] = 0;
+            u8 pm = g_fs->prompt_mode;
+            g_fs->prompt_mode = FILES_PROMPT_NONE;
+            if (pm == FILES_PROMPT_SEARCH) {
+                a_strcpy(t->filter, g_fs->prompt_buf, sizeof(t->filter));
+                t->filter_len = u_strlen(t->filter);
+                t->sel = 0; t->scroll = 0;
+                f_refresh();
+            } else if (pm == FILES_PROMPT_MKDIR) {
+                (void)f_create_dir(g_fs->prompt_buf);
+            } else if (pm == FILES_PROMPT_NEWF) {
+                (void)f_create_file(g_fs->prompt_buf);
+            } else if (pm == FILES_PROMPT_RENAME) {
+                (void)f_rename_selected(g_fs->prompt_buf);
+            }
+            return;
+        }
+        if (key == '\b' || key == 127) {
+            if (g_fs->prompt_len > 0) g_fs->prompt_buf[--g_fs->prompt_len] = 0;
+            if (g_fs->prompt_mode == FILES_PROMPT_SEARCH) {
+                a_strcpy(t->filter, g_fs->prompt_buf, sizeof(t->filter));
+                t->filter_len = g_fs->prompt_len;
+                f_refresh();
+            }
+            return;
+        }
+        if (key >= 0x20 && key < 0x7F && g_fs->prompt_len + 1 < sizeof(g_fs->prompt_buf)) {
+            g_fs->prompt_buf[g_fs->prompt_len++] = (char)key;
+            g_fs->prompt_buf[g_fs->prompt_len] = 0;
+            if (g_fs->prompt_mode == FILES_PROMPT_SEARCH) {
+                a_strcpy(t->filter, g_fs->prompt_buf, sizeof(t->filter));
+                t->filter_len = g_fs->prompt_len;
+                f_refresh();
+            }
+        }
+        return;
+    }
+
+    if (mods & OLIVE_MOD_CTRL) {
+        if (key == 't' || key == 'T') { f_new_tab(); return; }
+        if (key == 'w' || key == 'W') { f_close_tab(g_fs->cur_tab); return; }
+        if (key == OLIVE_KEY_TAB) { g_fs->cur_tab = (g_fs->cur_tab + 1) % g_fs->tab_cnt; f_refresh(); return; }
+        if (key >= '1' && key <= '6') {
+            i32 idx = (i32)(key - '1');
+            if (idx < g_fs->tab_cnt) { g_fs->cur_tab = idx; f_refresh(); }
+            return;
+        }
+        if (key == 'f' || key == 'F') { f_open_prompt(FILES_PROMPT_SEARCH, t->filter); return; }
+        if (key == 'n' || key == 'N') {
+            if (mods & OLIVE_MOD_SHIFT) f_open_prompt(FILES_PROMPT_MKDIR, "newdir");
+            else f_open_prompt(FILES_PROMPT_NEWF, "note.txt");
+            return;
+        }
+        if (key == 'r' || key == 'R') {
+            if (g_fs->item_cnt > 0) f_open_prompt(FILES_PROMPT_RENAME, g_fs->items[t->sel].name);
+            return;
+        }
+        if (key == 'c' || key == 'C') { f_copy_clip(false); return; }
+        if (key == 'x' || key == 'X') { f_copy_clip(true); return; }
+        if (key == 'v' || key == 'V') { (void)f_paste_clip(); return; }
+        if (key == 'h' || key == 'H') { t->show_hidden = !t->show_hidden; f_refresh(); return; }
+    }
+
+    if (key == '/') { f_open_prompt(FILES_PROMPT_SEARCH, t->filter); return; }
+    if (key == OLIVE_KEY_UP && t->sel > 0) { t->sel--; f_load_preview(); return; }
+    if (key == OLIVE_KEY_DOWN && t->sel + 1 < g_fs->item_cnt) { t->sel++; f_load_preview(); return; }
+    if (key == OLIVE_KEY_LEFT) { f_go_up(); return; }
+    if (key == OLIVE_KEY_RIGHT && g_fs->item_cnt > 0 && g_fs->items[t->sel].is_dir) {
+        f_navigate(t->src_vol, g_fs->items[t->sel].full_path, true);
+        return;
+    }
+    if (key == '\n' || key == '\r') { f_activate_item(t->sel); return; }
+    if (key == '\b' || key == 127) { f_go_up(); return; }
+    if (key == OLIVE_KEY_DELETE) { f_delete_selected(); return; }
+}
+
+static void files_scroll(i32 dy) {
+    if (!g_fs || !g_fs->initialized) return;
+    FilesTab *t = f_tab();
+    t->scroll += dy;
+    if (t->scroll < 0) t->scroll = 0;
+    if (t->scroll > g_fs->item_cnt) t->scroll = g_fs->item_cnt > 0 ? g_fs->item_cnt - 1 : 0;
 }
 
 static void files_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u32 btn_code, bool pressed) {
     (void)dx; (void)dy; (void)buttons; (void)btn_code;
-    if (evt_type != OLIVE_EVT_MOUSE_BTN || !pressed) return;
-    i32 sw = 216;
+    if (!g_fs || !g_fs->initialized || evt_type != OLIVE_EVT_MOUSE_BTN || !pressed) return;
+    FilesTab *t = f_tab();
+    const i32 tabbar_h = 30, toolbar_h = 36, status_h = 24;
+    const i32 prompt_h = (g_fs->prompt_mode != FILES_PROMPT_NONE) ? 30 : 0;
+    const i32 sw = 196, top_y = tabbar_h + toolbar_h;
+    const i32 body_h = g_h - top_y - status_h - prompt_h;
 
-    /* Volume switcher clicks */
-    i32 sy = 30;
-    if (apt_in(x, y, (ARect){ 10, sy, sw - 20, 26 })) {
-        g_src_vol = -1;
-        files_refresh();
-        return;
-    }
-    sy += 30;
-    u32 max_v = g_stor.vol_count > 3U ? 3U : g_stor.vol_count;
-    for (u32 v = 0; v < max_v; v++) {
-        if (apt_in(x, y, (ARect){ 10, sy, sw - 20, 26 })) {
-            g_src_vol = (i32)v;
-            a_strcpy(g_disk_path, "/", sizeof(g_disk_path));
-            g_dsel = 0;
-            disk_refresh();
-            return;
-        }
-        sy += 30;
-    }
-    sy += 28;
-
-    if (g_src_vol < 0) {
-        if (apt_in(x, y, (ARect){ 10, g_h - 42, (sw - 26) / 2, 30 })) {
-            char name[24]; usize np = 0;
-            a_append(name, &np, sizeof(name), "DOC");
-            np += a_fmt_u64(name + np, sizeof(name) - np, (u64)g_new_idx++);
-            a_append(name, &np, sizeof(name), ".TXT");
-            const char *body = "New Olive OS document.\nEdit me in Notes!\n";
-            if (rpc_fs_write(name, body, u_strlen(body)) == OLIVE_OK) {
-                (void)rpc_fs_chmod(name, 0666);
-                files_refresh();
-                app_toast("Created file in ramfs");
-            }
-            return;
-        }
-        if (apt_in(x, y, (ARect){ 16 + (sw - 26) / 2, g_h - 42, (sw - 26) / 2, 30 })) {
-            files_refresh();
-            return;
-        }
-        for (i32 i = 0; i < g_fcount && sy + 30 < g_h - 50; i++) {
-            if (apt_in(x, y, (ARect){ 10, sy, sw - 20, 28 })) {
-                g_fsel = i;
-                files_read_selected();
+    /* 1. Tab bar clicks */
+    if (y < tabbar_h) {
+        i32 tx = 8;
+        i32 tw = (g_w - 50) / (g_fs->tab_cnt > 0 ? g_fs->tab_cnt : 1);
+        if (tw > 152) tw = 152;
+        if (tw < 76) tw = 76;
+        for (i32 i = 0; i < g_fs->tab_cnt; i++) {
+            ARect tr = { tx, 4, tw - 4, tabbar_h - 6 };
+            if (apt_in(x, y, tr)) {
+                if (g_fs->tab_cnt > 1 && x >= tr.x + tr.w - 20) f_close_tab(i);
+                else { g_fs->cur_tab = i; f_refresh(); }
                 return;
             }
-            sy += 31;
+            tx += tw;
         }
-        if (g_fcount > 0 && apt_in(x, y, (ARect){ g_w - 196, 14, 108, 30 })) {
-            if (!(g_fents[g_fsel].flags & RAMFS_FLAG_DIR)) {
-                app_open_app(APP_NOTES, g_fents[g_fsel].name);
-            }
-            return;
+        if (g_fs->tab_cnt < FILES_MAX_TABS && apt_in(x, y, (ARect){ tx + 2, 5, 22, 20 })) {
+            f_new_tab();
         }
-        if (g_fcount > 0 && apt_in(x, y, (ARect){ g_w - 80, 14, 62, 30 })) {
-            if (rpc_fs_remove(g_fents[g_fsel].name) == OLIVE_OK) {
-                files_refresh();
-                app_toast("Deleted file");
-            } else {
-                app_toast("Delete failed");
+        return;
+    }
+
+    /* 2. Toolbar clicks */
+    if (y < top_y) {
+        if (apt_in(x, y, (ARect){ 8, tabbar_h + 6, 24, 24 })) { f_go_back(); return; }
+        if (apt_in(x, y, (ARect){ 35, tabbar_h + 6, 24, 24 })) { f_go_fwd(); return; }
+        if (apt_in(x, y, (ARect){ 62, tabbar_h + 6, 24, 24 })) { f_go_up(); return; }
+        i32 rx = g_w - 8;
+        rx -= 38; if (apt_in(x, y, (ARect){ rx, tabbar_h + 6, 38, 24 })) { g_fs->show_preview = !g_fs->show_preview; return; }
+        rx -= 28; if (apt_in(x, y, (ARect){ rx, tabbar_h + 6, 25, 24 })) { t->show_hidden = !t->show_hidden; f_refresh(); return; }
+        rx -= 36; if (apt_in(x, y, (ARect){ rx, tabbar_h + 6, 33, 24 })) {
+            if (t->sort_by == FILES_SORT_NAME) t->sort_by = FILES_SORT_SIZE;
+            else if (t->sort_by == FILES_SORT_SIZE) t->sort_by = FILES_SORT_TYPE;
+            else { t->sort_by = FILES_SORT_NAME; t->sort_desc = !t->sort_desc; }
+            f_refresh(); return;
+        }
+        rx -= 40; if (apt_in(x, y, (ARect){ rx, tabbar_h + 6, 37, 24 })) { t->view_mode = FILES_VIEW_COLUMNS; f_refresh(); return; }
+        rx -= 38; if (apt_in(x, y, (ARect){ rx, tabbar_h + 6, 35, 24 })) { t->view_mode = FILES_VIEW_GRID; return; }
+        rx -= 38; if (apt_in(x, y, (ARect){ rx, tabbar_h + 6, 35, 24 })) { t->view_mode = FILES_VIEW_LIST; return; }
+        rx -= 34; if (apt_in(x, y, (ARect){ rx, tabbar_h + 6, 31, 24 })) { f_open_prompt(FILES_PROMPT_SEARCH, t->filter); return; }
+        for (i32 i = 0; i < g_fs->crumb_cnt; i++) {
+            if (x >= g_fs->crumb_x0[i] && x <= g_fs->crumb_x1[i]) {
+                f_navigate(t->src_vol, g_fs->crumb_path[i], true);
+                return;
             }
         }
         return;
     }
 
-    /* Disk volume clicks */
-    bool disk_rw = (!g_stor.vols[g_src_vol].read_only && !g_stor.vols[g_src_vol].is_esp);
-    if (u_strcmp(g_disk_path, "/") != 0) {
-        if (apt_in(x, y, (ARect){ 10, g_h - 42, (sw - 26) / 2, 30 })) { disk_go_up(); return; }
-        if (apt_in(x, y, (ARect){ 16 + (sw - 26) / 2, g_h - 42, (sw - 26) / 2, 30 })) { disk_refresh(); return; }
-    } else if (disk_rw) {
-        if (apt_in(x, y, (ARect){ 10, g_h - 42, (sw - 26) / 2, 30 })) {
-            char fp[96]; usize pp = 0;
-            a_append(fp, &pp, sizeof(fp), "/NOTE");
-            pp += a_fmt_u64(fp + pp, sizeof(fp) - pp, (u64)g_new_idx++);
-            a_append(fp, &pp, sizeof(fp), ".TXT");
-            const char *body = "Saved persistently on FAT32!\n";
-            if (rpc_stor_write((u32)g_src_vol, fp, 0, body, (u32)u_strlen(body),
-                               OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) >= 0) {
-                (void)rpc_stor_sync((u32)g_src_vol, 0);
-                disk_refresh();
-                app_toast("Created file on FAT32");
-            }
-            return;
+    /* 3. Sidebar clicks */
+    if (x < sw) {
+        i32 sy = top_y + 28;
+        if (apt_in(x, y, (ARect){ 8, sy, sw - 16, 24 })) { f_navigate(-1, "/", true); return; }
+        sy += 27;
+        u32 max_v = g_fs->stor.vol_count > 3U ? 3U : g_fs->stor.vol_count;
+        for (u32 v = 0; v < max_v; v++) {
+            if (apt_in(x, y, (ARect){ 8, sy, sw - 16, 24 })) { f_navigate((i32)v, "/", true); return; }
+            sy += 27;
         }
-        if (apt_in(x, y, (ARect){ 16 + (sw - 26) / 2, g_h - 42, (sw - 26) / 2, 30 })) { disk_refresh(); return; }
-    }
-    for (i32 i = 0; i < g_dcount && sy + 30 < g_h - 50; i++) {
-        if (apt_in(x, y, (ARect){ 10, sy, sw - 20, 28 })) {
-            g_dsel = i;
-            if (g_dents[i].is_dir) {
-                if (u_strcmp(g_dents[i].name, "..") == 0) {
-                    disk_go_up();
-                } else {
-                    usize dp = u_strlen(g_disk_path);
-                    if (dp > 1 && g_disk_path[dp - 1] != '/') a_append(g_disk_path, &dp, sizeof(g_disk_path), "/");
-                    a_append(g_disk_path, &dp, sizeof(g_disk_path), g_dents[i].name);
-                    g_dsel = 0;
-                    disk_refresh();
-                }
+        sy += 32;
+        if (f_vol_writable(t->src_vol) && y >= top_y + body_h - 34) {
+            if (x < sw / 2) {
+                char def[24]; usize np = 0;
+                a_append(def, &np, sizeof(def), "DOC");
+                np += a_fmt_u64(def + np, sizeof(def) - np, (u64)g_fs->new_idx++);
+                a_append(def, &np, sizeof(def), ".TXT");
+                f_open_prompt(FILES_PROMPT_NEWF, def);
             } else {
-                disk_load_preview();
+                f_open_prompt(FILES_PROMPT_MKDIR, "newdir");
             }
             return;
         }
-        sy += 30;
-    }
-    if (g_dcount > 0 && disk_rw && apt_in(x, y, (ARect){ g_w - 80, 14, 62, 30 })) {
-        char fp[160]; usize pp = 0;
-        a_append(fp, &pp, sizeof(fp), g_disk_path);
-        if (pp > 1 && fp[pp - 1] != '/') a_append(fp, &pp, sizeof(fp), "/");
-        a_append(fp, &pp, sizeof(fp), g_dents[g_dsel].name);
-        if (rpc_stor_unlink((u32)g_src_vol, fp) == OLIVE_OK) {
-            (void)rpc_stor_sync((u32)g_src_vol, 0);
-            disk_refresh();
-            app_toast("Deleted from FAT32");
-        } else {
-            app_toast("Delete failed");
+        for (i32 i = g_fs->tree_scroll; i < g_fs->tree_cnt && sy + 22 < top_y + body_h - 44; i++) {
+            if (y >= sy && y < sy + 22) {
+                FilesTreeNode *tn = &g_fs->tree[i];
+                i32 ind = 8 + (i32)tn->depth * 12;
+                if (tn->has_children && x >= ind - 2 && x <= ind + 14) {
+                    f_set_expanded(tn->path, !tn->expanded);
+                    f_rebuild_tree();
+                } else {
+                    f_navigate(-1, tn->path, true);
+                }
+                return;
+            }
+            sy += 22;
         }
         return;
     }
-    if (g_dcount > 0 && !g_dents[g_dsel].is_dir && !g_dprev_bin && g_dprev_len > 0 &&
-        apt_in(x, y, (ARect){ g_w - (disk_rw ? 196 : 124), 14, 108, 30 })) {
-        if (disk_rw) {
-            char fp[64]; usize pp = 0;
-            a_append(fp, &pp, sizeof(fp), "v");
-            pp += a_fmt_u64(fp + pp, sizeof(fp) - pp, (u64)g_src_vol);
-            a_append(fp, &pp, sizeof(fp), ":");
-            a_append(fp, &pp, sizeof(fp), g_disk_path);
-            if (pp > 1 && fp[pp - 1] != '/') a_append(fp, &pp, sizeof(fp), "/");
-            a_append(fp, &pp, sizeof(fp), g_dents[g_dsel].name);
-            app_open_app(APP_NOTES, fp);
-        } else if (rpc_fs_write(g_dents[g_dsel].name, (const char *)g_dprev, (usize)g_dprev_len) == OLIVE_OK) {
-            (void)rpc_fs_chmod(g_dents[g_dsel].name, 0666);
-            app_open_app(APP_NOTES, g_dents[g_dsel].name);
-            app_toast("Opened copy in RAMFS");
+
+    /* 4. Inspector action buttons */
+    i32 main_x = sw + 1;
+    i32 insp_w = (g_fs->show_preview && t->view_mode != FILES_VIEW_COLUMNS && g_w >= 680) ? 236 : 0;
+    i32 main_w = g_w - main_x - insp_w;
+    if (insp_w > 0 && x >= g_w - insp_w && g_fs->item_cnt > 0) {
+        i32 px = g_w - insp_w;
+        i32 bw = (insp_w - 30) / 2;
+        const FilesItem *it = &g_fs->items[t->sel];
+        i32 by = top_y + ((it->is_dir || (!g_fs->prev_bin && !g_fs->prev_restricted)) ? 96 : 79);
+        if (!it->is_dir) {
+            if (apt_in(x, y, (ARect){ px + 12, by, bw, 24 })) { f_open_in_notes(it); return; }
+            if (apt_in(x, y, (ARect){ px + 18 + bw, by, bw, 24 })) { f_copy_clip(false); return; }
+            by += 30;
+        }
+        if (f_vol_writable(t->src_vol)) {
+            if (apt_in(x, y, (ARect){ px + 12, by, bw, 24 })) { f_open_prompt(FILES_PROMPT_RENAME, it->name); return; }
+            if (apt_in(x, y, (ARect){ px + 18 + bw, by, bw, 24 })) { f_delete_selected(); return; }
+        }
+        return;
+    }
+
+    /* 5. Main view item clicks */
+    u64 now = sys_get_time_ns();
+    i32 hit = -1;
+    if (t->view_mode == FILES_VIEW_COLUMNS) {
+        i32 c1 = main_w * 28 / 100;
+        i32 c2 = main_w * 34 / 100;
+        i32 row = (y - top_y) / 26;
+        if (x < main_x + c1) {
+            i32 idx = t->col_parent_scroll + row;
+            if (idx >= 0 && idx < g_fs->parent_cnt) {
+                if (g_fs->parent_items[idx].is_dir) f_navigate(t->src_vol, g_fs->parent_items[idx].full_path, true);
+            }
+            return;
+        }
+        if (x < main_x + c1 + c2) {
+            i32 idx = t->scroll + row;
+            if (idx >= 0 && idx < g_fs->item_cnt) hit = idx;
+        } else if (g_fs->item_cnt > 0 && g_fs->items[t->sel].is_dir) {
+            i32 idx = row;
+            if (idx >= 0 && idx < g_fs->child_cnt) {
+                if (g_fs->child_items[idx].is_dir) f_navigate(t->src_vol, g_fs->child_items[idx].full_path, true);
+                else f_open_in_notes(&g_fs->child_items[idx]);
+            }
+            return;
+        }
+    } else if (t->view_mode == FILES_VIEW_GRID) {
+        i32 cell_w = 108, cell_h = 86;
+        i32 cols = (main_w - 16) / cell_w;
+        if (cols < 1) cols = 1;
+        i32 c = (x - (main_x + 10)) / cell_w;
+        i32 r = (y - (top_y + 10)) / cell_h;
+        if (c >= 0 && c < cols && r >= 0) {
+            i32 idx = (t->scroll + r) * cols + c;
+            if (idx >= 0 && idx < g_fs->item_cnt) hit = idx;
+        }
+    } else if (y >= top_y + 26) {
+        i32 idx = t->scroll + (y - (top_y + 26)) / 28;
+        if (idx >= 0 && idx < g_fs->item_cnt) hit = idx;
+    }
+
+    if (hit >= 0) {
+        bool dbl = (hit == g_fs->last_click_idx && now - g_fs->last_click_ns <= 450000000ULL);
+        g_fs->last_click_idx = hit;
+        g_fs->last_click_ns = now;
+        t->sel = hit;
+        if (dbl) {
+            f_activate_item(hit);
+        } else {
+            f_load_preview();
         }
     }
 }
@@ -416,7 +1823,11 @@ static void files_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type,
 static const AppCallbacks g_files_cb = {
     .init = files_init,
     .draw = files_draw,
+    .on_key = files_key,
     .on_mouse = files_mouse,
+    .on_scroll = files_scroll,
+    .on_open_file = files_on_open,
+    .on_close = files_on_close,
 };
 const AppCallbacks *app_files_cb(void) { return &g_files_cb; }
 

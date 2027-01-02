@@ -695,6 +695,12 @@ int main(void) {
                                  RIGHT_SEND | RIGHT_RECV) == OLIVE_OK,
               "grant ramfs channel to shell");
         sys_cap_close(fs_cli_ch);
+        if (has_netd) {
+            check(sys_proc_grant_cap(sh_proc, net_cli_ch, INIT_CAP_NETD,
+                                     RIGHT_SEND | RIGHT_RECV) == OLIVE_OK,
+                  "grant netd channel to shell");
+            sys_cap_close(net_cli_ch);
+        }
 
         u32 sh_thr = 0;
         check(sys_proc_start(sh_proc, sh_entry, 0, &sh_thr) == OLIVE_OK, "proc_start shell");

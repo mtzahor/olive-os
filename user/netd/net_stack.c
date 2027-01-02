@@ -28,7 +28,8 @@ static u8   g_udp_buf[1500];
 static u32  g_udp_len = 0;
 static bool g_udp_got = false;
 
-static TcpConn *g_active_tcp = NULL;
+#define NET_MAX_TCPS 4
+static TcpConn *g_tcps[NET_MAX_TCPS];
 static bool g_in_arp_lookup = false;
 
 static u16 ip_checksum(const u8 *data, usize len) {
@@ -296,10 +297,18 @@ static void tcp_maybe_retransmit(TcpConn *c) {
 }
 
 static void tcp_handle_rx(u32 src_ip, const u8 *seg, usize len) {
-    TcpConn *c = g_active_tcp;
-    if (!c || len < 20) return;
+    if (len < 20) return;
     u16 sport = be16(seg + 0), dport = be16(seg + 2);
-    if (src_ip != c->remote_ip || sport != c->remote_port || dport != c->local_port) return;
+    TcpConn *c = NULL;
+    for (int i = 0; i < NET_MAX_TCPS; i++) {
+        TcpConn *cand = g_tcps[i];
+        if (cand && src_ip == cand->remote_ip &&
+            sport == cand->remote_port && dport == cand->local_port) {
+            c = cand;
+            break;
+        }
+    }
+    if (!c) return;
 
     u32 seq = be32(seg + 4);
     u32 ack = be32(seg + 8);
@@ -465,9 +474,14 @@ void net_poll_once(u64 timeout_ms) {
             net_process_frame(frame, (usize)nb);
         }
     }
-    if (!g_in_arp_lookup && g_active_tcp && g_active_tcp->open && g_active_tcp->ack_pending > 0) {
-        g_active_tcp->ack_pending = 0;
-        tcp_emit(g_active_tcp, 0x10 /* ACK */, NULL, 0);
+    if (!g_in_arp_lookup) {
+        for (int i = 0; i < NET_MAX_TCPS; i++) {
+            TcpConn *c = g_tcps[i];
+            if (c && c->open && c->ack_pending > 0) {
+                c->ack_pending = 0;
+                tcp_emit(c, 0x10 /* ACK */, NULL, 0);
+            }
+        }
     }
 }
 
@@ -730,11 +744,17 @@ bool tcp_connect(TcpConn *c, u32 dst_ip, u16 dst_port, u32 timeout_ms) {
     if (g_ephem_port > 62000) g_ephem_port = 49152;
     c->remote_port = dst_port;
 
+    int slot = -1;
+    for (int i = 0; i < NET_MAX_TCPS; i++) {
+        if (!g_tcps[i]) { slot = i; break; }
+    }
+    if (slot < 0) return false;
+
     u8 rnd[4];
     sys_entropy(rnd, 4);
     c->snd_nxt = le32(rnd);
     c->snd_una = c->snd_nxt;
-    g_active_tcp = c;
+    g_tcps[slot] = c;
 
     u64 dl = sys_get_time_ns() + (u64)timeout_ms * 1000000ULL;
     u64 last_syn = 0;
@@ -748,7 +768,7 @@ bool tcp_connect(TcpConn *c, u32 dst_ip, u16 dst_port, u32 timeout_ms) {
         if (c->open) return true;
         if (c->rst) break;
     }
-    g_active_tcp = NULL;
+    g_tcps[slot] = NULL;
     return false;
 }
 
@@ -807,5 +827,7 @@ void tcp_close(TcpConn *c) {
         net_poll_once(20);
     }
     c->open = false;
-    if (g_active_tcp == c) g_active_tcp = NULL;
+    for (int i = 0; i < NET_MAX_TCPS; i++) {
+        if (g_tcps[i] == c) g_tcps[i] = NULL;
+    }
 }

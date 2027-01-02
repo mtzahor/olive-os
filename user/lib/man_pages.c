@@ -860,6 +860,61 @@ static const ManPage g_man_pages[] = {
         "vi /home/demo.sh",
         "vi(1)"
     },
+    {
+        "tmux", NULL, 1,
+        "terminal multiplexer with split panes, windows, and copy mode",
+        "tmux [new [-s name] | split-window [-h|-v] | new-window [-n name] |\n"
+        "      select-window -t <n> | select-pane [-L|-R|-U|-D|-t <id>] |\n"
+        "      resize-pane [-L|-R|-U|-D|-Z] | kill-pane | kill-window |\n"
+        "      rename-window <name> | list-windows | list-panes | list-sessions |\n"
+        "      set-buffer <text> | show-buffer | paste-buffer | send-keys ...]",
+        "Multiplexes up to 4 windows and 4 split panes per window inside the\n"
+        "Olive Desktop Terminal. Each pane maintains its own scrollback, input\n"
+        "line, history, cwd, environment, aliases, functions, and optional SSH\n"
+        "session. Prefix key is Ctrl+B.",
+        "Ctrl+B %    Split left/right    Ctrl+B \"   Split top/bottom\n"
+        "Ctrl+B c    New window          Ctrl+B n/p Next/prev window\n"
+        "Ctrl+B ,    Rename window       Ctrl+B z   Toggle pane zoom\n"
+        "Ctrl+B o    Cycle pane focus    Ctrl+B x   Kill active pane\n"
+        "Ctrl+B [    Copy/scroll mode    Ctrl+B ]   Paste buffer",
+        "tmux new -s dev\n"
+        "tmux split-window -h\n"
+        "tmux new-window -n build\n"
+        "tmux send-keys -t 1 pwd Enter",
+        "ssh(1), sh(1), vi(1)"
+    },
+    {
+        "ssh", NULL, 1,
+        "encrypted SSH-2.0 remote shell and command client",
+        "ssh [-p port] [-i keyfile] [-l user] [-o StrictHostKeyChecking=no]\n"
+        "    [user@]host [command...]",
+        "Connects to SSH-2.0 servers via the isolated netd process using\n"
+        "curve25519-sha256 KEX, host key signature verification (ssh-ed25519,\n"
+        "rsa-sha2-256, rsa-sha2-512, ecdsa-sha2-nistp256) with known_hosts\n"
+        "pinning, chacha20-poly1305@openssh.com / aes128-gcm@openssh.com /\n"
+        "aes128-ctr+hmac-sha2-256 encryption, and publickey or password auth.\n"
+        "Type '~.' on an empty line to disconnect an interactive session.",
+        "-p port  Remote TCP port (default 22)\n"
+        "-i file  Ed25519 private key path (default /home/.ssh/id_ed25519)\n"
+        "-l user  Remote username\n"
+        "-o opt   StrictHostKeyChecking=no skips unknown-host confirmation",
+        "ssh alice@192.168.1.10\n"
+        "ssh -p 2222 alice@example.com uname -a",
+        "ssh-keygen(1), tmux(1), net(1)"
+    },
+    {
+        "ssh-keygen", NULL, 1,
+        "generate Ed25519 SSH-2.0 authentication key pairs",
+        "ssh-keygen [-t ed25519] [-f path]",
+        "Generates an Ed25519 key pair in RAMFS. The private key is stored with\n"
+        "strict owner-only permissions (mode 0600) and the OpenSSH-format public\n"
+        "key is written to <path>.pub (mode 0644).",
+        "-t type  Key algorithm (ed25519)\n"
+        "-f path  Output private key path (default /home/.ssh/id_ed25519)",
+        "ssh-keygen\n"
+        "ssh-keygen -f /home/.ssh/work_ed25519",
+        "ssh(1), chmod(1)"
+    },
 };
 
 static const usize g_man_count = sizeof(g_man_pages) / sizeof(g_man_pages[0]);

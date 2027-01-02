@@ -1,4 +1,5 @@
 #include "netd.h"
+#include "ssh.h"
 #include "../olive.h"
 
 static bool g_crypto_ok = false;
@@ -132,12 +133,96 @@ static void handle_fetch(const OliveMsg *req) {
     send_resp(NET_TAG_OK, NULL, 0);
 }
 
+static bool map_ssh_vmo(const OliveMsg *req, u32 *out_vmo, u64 *out_va, usize *out_sz) {
+    if (req->cap_count < 1 || req->caps[0] == 0) {
+        send_resp(NET_TAG_ERR, "Missing SSH VMO", 15);
+        return false;
+    }
+    u32 vmo = req->caps[0];
+    OliveCapStat cst;
+    n_memset(&cst, 0, sizeof(cst));
+    if (sys_cap_stat(vmo, &cst) != OLIVE_OK || cst.type != CAP_VMO || cst.size_bytes < OLIVE_SSH_VMO_SIZE) {
+        sys_cap_close(vmo);
+        send_resp(NET_TAG_ERR, "Invalid SSH VMO", 15);
+        return false;
+    }
+    u64 va = 0;
+    if (sys_vmo_map(vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK || va == 0) {
+        sys_cap_close(vmo);
+        send_resp(NET_TAG_ERR, "SSH VMO map failed", 18);
+        return false;
+    }
+    *out_vmo = vmo;
+    *out_va = va;
+    *out_sz = cst.size_bytes;
+    return true;
+}
+
+static void scrub_bytes(void *p, usize n) {
+    volatile u8 *b = (volatile u8 *)p;
+    while (n--) *b++ = 0;
+}
+
+static void handle_ssh_open(const OliveMsg *req) {
+    u32 vmo = 0; u64 va = 0; usize sz = 0;
+    if (!map_ssh_vmo(req, &vmo, &va, &sz)) return;
+    OliveSshVmo *sv = (OliveSshVmo *)va;
+    static OliveSshOpenReq s_req;
+    static OliveSshOpenResp s_resp;
+    n_memcpy(&s_req, &sv->open_req, sizeof(s_req));
+    scrub_bytes(sv->open_req.password, sizeof(sv->open_req.password));
+    scrub_bytes(sv->open_req.privkey_seed, sizeof(sv->open_req.privkey_seed));
+    s_req.host[sizeof(s_req.host) - 1] = 0;
+    s_req.user[sizeof(s_req.user) - 1] = 0;
+    s_req.password[sizeof(s_req.password) - 1] = 0;
+    s_req.exec_cmd[sizeof(s_req.exec_cmd) - 1] = 0;
+    (void)ssh_mgr_open(&s_req, &s_resp);
+    scrub_bytes(&s_req, sizeof(s_req));
+    n_memcpy(&sv->open_resp, &s_resp, sizeof(s_resp));
+    sys_vmo_unmap(va, sz);
+    sys_cap_close(vmo);
+    send_resp(NET_TAG_OK, NULL, 0);
+}
+
+static void handle_ssh_io(const OliveMsg *req) {
+    u32 vmo = 0; u64 va = 0; usize sz = 0;
+    if (!map_ssh_vmo(req, &vmo, &va, &sz)) return;
+    OliveSshVmo *sv = (OliveSshVmo *)va;
+    (void)ssh_mgr_io(&sv->io);
+    scrub_bytes(sv->io.tx_data, sizeof(sv->io.tx_data));
+    sys_vmo_unmap(va, sz);
+    sys_cap_close(vmo);
+    send_resp(NET_TAG_OK, NULL, 0);
+}
+
+static void handle_ssh_close(const OliveMsg *req) {
+    u32 sid = 0;
+    if (req->data_len >= 4) n_memcpy(&sid, req->data, 4);
+    ssh_mgr_close(sid);
+    send_resp(NET_TAG_OK, NULL, 0);
+}
+
+static void handle_ssh_keygen(const OliveMsg *req) {
+    u32 vmo = 0; u64 va = 0; usize sz = 0;
+    if (!map_ssh_vmo(req, &vmo, &va, &sz)) return;
+    OliveSshVmo *sv = (OliveSshVmo *)va;
+    ssh_keygen_ed25519(&sv->keygen, NULL);
+    sys_vmo_unmap(va, sz);
+    sys_cap_close(vmo);
+    send_resp(NET_TAG_OK, NULL, 0);
+}
+
 int main(void) {
     g_crypto_ok = crypto_selftest();
     if (g_crypto_ok) {
         u_print("[NETD] Crypto self-tests PASS (SHA-256, X25519, AES-128-GCM, ChaCha20-Poly1305)\n");
     } else {
         u_print("[NETD] Crypto self-tests FAIL!\n");
+    }
+    if (ssh_selftest()) {
+        u_print("[NETD] SSH-2.0 self-tests PASS (Curve25519, Ed25519, ChaCha20-Poly1305, AES-GCM, AES-CTR)\n");
+    } else {
+        u_print("[NETD] SSH-2.0 self-tests FAIL!\n");
     }
 
     OliveNetInfo ni;
@@ -185,6 +270,21 @@ int main(void) {
             handle_fetch(&req);
             break;
         case NET_OP_DHCP:   handle_dhcp(); break;
+        case NET_OP_SSH_OPEN:
+            if (req.cap_count >= 1 && req.caps[0] != 0) consumed = 1;
+            handle_ssh_open(&req);
+            break;
+        case NET_OP_SSH_IO:
+            if (req.cap_count >= 1 && req.caps[0] != 0) consumed = 1;
+            handle_ssh_io(&req);
+            break;
+        case NET_OP_SSH_CLOSE:
+            handle_ssh_close(&req);
+            break;
+        case NET_OP_SSH_KEYGEN:
+            if (req.cap_count >= 1 && req.caps[0] != 0) consumed = 1;
+            handle_ssh_keygen(&req);
+            break;
         default:
             send_resp(NET_TAG_ERR, "unknown op", 10);
             break;

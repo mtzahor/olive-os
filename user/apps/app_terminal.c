@@ -27,11 +27,955 @@ static u64  g_last_blink = 0;
 static bool g_mirror_serial = true;
 static u32  g_curl_vmo = 0;
 static u64  g_curl_va = 0;
+static u32  g_ssh_vmo = 0;
+static u64  g_ssh_va = 0;
 static PosixShell g_sh;
 static PshBuf *g_hook_out = NULL;
 static PshBuf *g_hook_err = NULL;
 static ViEditor g_vi;
 static bool g_vi_active = false;
+static void exec_cmd(const char *raw);
+static void push_line(const char *s, u8 color);
+static void term_println_c(const char *s, u8 color);
+
+/* ================= TMUX MULTIPLEXER + SSH CLIENT STATE ================= */
+
+#define TMUX_MAX_WINS   4
+#define TMUX_MAX_NODES  7
+#define TMUX_PANE_POOL  8
+#define PANE_MAX_LINES  128
+#define PANE_HIST_MAX   12
+#define TMUX_VMO_SIZE   (512 * 1024)
+
+typedef struct {
+    bool            used;
+    u32             id;
+    char            title[24];
+    TermLine        lines[PANE_MAX_LINES];
+    u32             line_count;
+    i32             scroll;
+    char            input[TERM_INPUT_MAX];
+    usize           in_len;
+    usize           cursor;
+    char            hist[PANE_HIST_MAX][TERM_INPUT_MAX];
+    i32             hist_cnt;
+    i32             hist_pos;
+    PshSessionState sh_state;
+
+    /* Per-pane SSH session & ANSI state */
+    i32             ssh_sid;
+    char            ssh_label[48];
+    u8              ansi_state; /* 0=norm, 1=esc, 2=csi */
+    u8              ansi_color;
+    char            ansi_csi[24];
+    u8              ansi_csi_len;
+    bool            ssh_at_line_start;
+    bool            ssh_tilde_pending;
+    u16             last_cols;
+    u16             last_rows;
+
+    /* Copy / scrollback mode */
+    bool            copy_mode;
+    i32             copy_row;
+} TermPane;
+
+typedef struct {
+    bool used;
+    bool is_leaf;
+    bool split_horiz; /* true = top/bottom, false = left/right */
+    i32  ratio_pct;   /* 20..80 */
+    i32  pane_idx;
+    i32  left_node;
+    i32  right_node;
+} TmuxNode;
+
+typedef struct {
+    bool     used;
+    char     name[20];
+    TmuxNode nodes[TMUX_MAX_NODES];
+    i32      root_node;
+    i32      active_pane;
+    bool     zoomed;
+} TmuxWin;
+
+typedef struct {
+    char     session_name[20];
+    bool     prefix_armed;
+    bool     rename_mode;
+    char     rename_buf[20];
+    usize    rename_len;
+    char     paste_buf[512];
+    u32      next_pane_id;
+    i32      active_win;
+    TmuxWin  wins[TMUX_MAX_WINS];
+    TermPane panes[TMUX_PANE_POOL];
+
+    /* Last drawn hitboxes for mouse focus & tab bar clicks */
+    i32      tab_x0[TMUX_MAX_WINS];
+    i32      tab_x1[TMUX_MAX_WINS];
+    ARect    pane_rects[TMUX_PANE_POOL];
+    bool     pane_visible[TMUX_PANE_POOL];
+} TermMux;
+
+_Static_assert(sizeof(TermMux) <= TMUX_VMO_SIZE, "TermMux must fit in 512 KiB VMO");
+
+static u32      g_mux_vmo = 0;
+static u64      g_mux_va = 0;
+static TermMux *g_mux = NULL;
+static i32      g_cur_pane_idx = -1;
+static PshSessionState g_default_sh_state;
+static bool     g_has_default_sh = false;
+
+static bool     g_ssh_prompt_pass = false;
+static bool     g_ssh_prompt_tofu = false;
+static char     g_ssh_pending_host[128];
+static char     g_ssh_pending_user[64];
+static char     g_ssh_pending_key[64];
+static u16      g_ssh_pending_port = 22;
+static u8       g_ssh_pending_strict = 1;
+static u8       g_ssh_pending_hk[640];
+static u32      g_ssh_pending_hk_len = 0;
+static char     g_ssh_pending_fp[64];
+
+static void mux_save_active(void) {
+    if (!g_mux || g_cur_pane_idx < 0 || g_cur_pane_idx >= TMUX_PANE_POOL) return;
+    TermPane *p = &g_mux->panes[g_cur_pane_idx];
+    if (!p->used) return;
+    u32 keep = g_line_count < PANE_MAX_LINES ? g_line_count : PANE_MAX_LINES;
+    u32 src_off = g_line_count > PANE_MAX_LINES ? g_line_count - PANE_MAX_LINES : 0;
+    for (u32 i = 0; i < keep; i++) p->lines[i] = g_lines[src_off + i];
+    p->line_count = keep;
+    p->scroll = g_scroll;
+    a_memcpy(p->input, g_input, TERM_INPUT_MAX);
+    p->in_len = g_in_len;
+    p->cursor = g_cursor;
+    i32 hkeep = g_hist_cnt < PANE_HIST_MAX ? g_hist_cnt : PANE_HIST_MAX;
+    i32 hsrc = g_hist_cnt > PANE_HIST_MAX ? g_hist_cnt - PANE_HIST_MAX : 0;
+    for (i32 i = 0; i < hkeep; i++) a_strcpy(p->hist[i], g_hist[hsrc + i], TERM_INPUT_MAX);
+    p->hist_cnt = hkeep;
+    p->hist_pos = g_hist_pos < hkeep ? g_hist_pos : -1;
+    psh_state_save(&g_sh, &p->sh_state);
+}
+
+static void mux_load_active(i32 pane_idx) {
+    if (!g_mux || pane_idx < 0 || pane_idx >= TMUX_PANE_POOL) return;
+    TermPane *p = &g_mux->panes[pane_idx];
+    if (!p->used) return;
+    g_cur_pane_idx = pane_idx;
+    g_line_count = p->line_count;
+    for (u32 i = 0; i < p->line_count; i++) g_lines[i] = p->lines[i];
+    g_scroll = p->scroll;
+    a_memcpy(g_input, p->input, TERM_INPUT_MAX);
+    g_in_len = p->in_len;
+    g_cursor = p->cursor;
+    if (g_cursor > g_in_len) g_cursor = g_in_len;
+    g_hist_cnt = p->hist_cnt;
+    for (i32 i = 0; i < p->hist_cnt; i++) a_strcpy(g_hist[i], p->hist[i], TERM_INPUT_MAX);
+    g_hist_pos = p->hist_pos;
+    psh_state_load(&g_sh, &p->sh_state);
+}
+
+static void mux_switch_pane(i32 pane_idx) {
+    if (!g_mux || pane_idx < 0 || pane_idx >= TMUX_PANE_POOL || !g_mux->panes[pane_idx].used) return;
+    if (pane_idx == g_cur_pane_idx) return;
+    mux_save_active();
+    mux_load_active(pane_idx);
+    g_mux->wins[g_mux->active_win].active_pane = pane_idx;
+}
+
+static TermPane *mux_cur_pane(void) {
+    if (!g_mux || g_cur_pane_idx < 0 || g_cur_pane_idx >= TMUX_PANE_POOL) return NULL;
+    return &g_mux->panes[g_cur_pane_idx];
+}
+
+static i32 mux_alloc_pane(void) {
+    if (!g_mux) return -1;
+    for (i32 i = 0; i < TMUX_PANE_POOL; i++) {
+        if (!g_mux->panes[i].used) {
+            TermPane *p = &g_mux->panes[i];
+            a_memset(p, 0, sizeof(*p));
+            p->used = true;
+            p->id = g_mux->next_pane_id++;
+            p->ssh_sid = -1;
+            p->ssh_at_line_start = true;
+            a_strcpy(p->title, "olive-sh", sizeof(p->title));
+            if (g_has_default_sh) psh_memcpy(&p->sh_state, &g_default_sh_state, sizeof(PshSessionState));
+            else psh_state_save(&g_sh, &p->sh_state);
+            return i;
+        }
+    }
+    return -1;
+}
+
+static i32 mux_alloc_node(TmuxWin *w) {
+    for (i32 i = 0; i < TMUX_MAX_NODES; i++) {
+        if (!w->nodes[i].used) {
+            a_memset(&w->nodes[i], 0, sizeof(w->nodes[i]));
+            w->nodes[i].used = true;
+            w->nodes[i].ratio_pct = 50;
+            w->nodes[i].pane_idx = -1;
+            w->nodes[i].left_node = -1;
+            w->nodes[i].right_node = -1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static i32 mux_find_leaf(TmuxWin *w, i32 pane_idx) {
+    for (i32 i = 0; i < TMUX_MAX_NODES; i++) {
+        if (w->nodes[i].used && w->nodes[i].is_leaf && w->nodes[i].pane_idx == pane_idx) return i;
+    }
+    return -1;
+}
+
+static i32 mux_find_parent(TmuxWin *w, i32 node_idx) {
+    for (i32 i = 0; i < TMUX_MAX_NODES; i++) {
+        if (w->nodes[i].used && !w->nodes[i].is_leaf &&
+            (w->nodes[i].left_node == node_idx || w->nodes[i].right_node == node_idx)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static i32 mux_win_pane_count(TmuxWin *w) {
+    i32 c = 0;
+    for (i32 i = 0; i < TMUX_MAX_NODES; i++) {
+        if (w->nodes[i].used && w->nodes[i].is_leaf) c++;
+    }
+    return c;
+}
+
+static void mux_collect_panes(TmuxWin *w, i32 node_idx, i32 out[TMUX_MAX_NODES], i32 *cnt) {
+    if (node_idx < 0 || node_idx >= TMUX_MAX_NODES || !w->nodes[node_idx].used) return;
+    TmuxNode *n = &w->nodes[node_idx];
+    if (n->is_leaf) {
+        if (*cnt < TMUX_MAX_NODES) out[(*cnt)++] = n->pane_idx;
+        return;
+    }
+    mux_collect_panes(w, n->left_node, out, cnt);
+    mux_collect_panes(w, n->right_node, out, cnt);
+}
+
+static bool mux_any_ssh_active(void) {
+    if (!g_mux) return false;
+    for (i32 i = 0; i < TMUX_PANE_POOL; i++) {
+        if (g_mux->panes[i].used && g_mux->panes[i].ssh_sid >= 0) return true;
+    }
+    return false;
+}
+
+static void mux_update_tick(void) {
+    app_set_tick(mux_any_ssh_active() ? 30 : 500);
+}
+
+static bool mux_split_active(bool horiz) {
+    if (!g_mux) return false;
+    TmuxWin *w = &g_mux->wins[g_mux->active_win];
+    if (mux_win_pane_count(w) >= 4) { term_println_c("tmux: max 4 panes per window", 4); return false; }
+    i32 leaf = mux_find_leaf(w, w->active_pane);
+    if (leaf < 0) return false;
+    i32 np = mux_alloc_pane();
+    i32 ln = mux_alloc_node(w);
+    i32 rn = mux_alloc_node(w);
+    if (np < 0 || ln < 0 || rn < 0) {
+        if (np >= 0) g_mux->panes[np].used = false;
+        if (ln >= 0) w->nodes[ln].used = false;
+        if (rn >= 0) w->nodes[rn].used = false;
+        term_println_c("tmux: no free pane slots", 4);
+        return false;
+    }
+    mux_save_active();
+    i32 old_p = w->nodes[leaf].pane_idx;
+    w->nodes[ln].is_leaf = true;
+    w->nodes[ln].pane_idx = old_p;
+    w->nodes[rn].is_leaf = true;
+    w->nodes[rn].pane_idx = np;
+    w->nodes[leaf].is_leaf = false;
+    w->nodes[leaf].split_horiz = horiz;
+    w->nodes[leaf].ratio_pct = 50;
+    w->nodes[leaf].left_node = ln;
+    w->nodes[leaf].right_node = rn;
+    w->nodes[leaf].pane_idx = -1;
+    w->zoomed = false;
+    /* Inherit cwd of parent pane */
+    a_strcpy(g_mux->panes[np].sh_state.cwd, g_mux->panes[old_p].sh_state.cwd, PSH_MAX_PATH);
+    mux_switch_pane(np);
+    return true;
+}
+
+static bool mux_new_window(const char *name) {
+    if (!g_mux) return false;
+    i32 wi = -1;
+    for (i32 i = 0; i < TMUX_MAX_WINS; i++) {
+        if (!g_mux->wins[i].used) { wi = i; break; }
+    }
+    if (wi < 0) { term_println_c("tmux: max 4 windows open", 4); return false; }
+    i32 np = mux_alloc_pane();
+    if (np < 0) { term_println_c("tmux: no free pane slots", 4); return false; }
+    mux_save_active();
+    TmuxWin *w = &g_mux->wins[wi];
+    a_memset(w, 0, sizeof(*w));
+    w->used = true;
+    a_strcpy(w->name, (name && name[0]) ? name : "olive-sh", sizeof(w->name));
+    i32 rn = mux_alloc_node(w);
+    w->nodes[rn].is_leaf = true;
+    w->nodes[rn].pane_idx = np;
+    w->root_node = rn;
+    w->active_pane = np;
+    g_mux->active_win = wi;
+    mux_load_active(np);
+    return true;
+}
+
+static void mux_kill_pane(i32 pane_idx) {
+    if (!g_mux || pane_idx < 0 || pane_idx >= TMUX_PANE_POOL) return;
+    TmuxWin *w = &g_mux->wins[g_mux->active_win];
+    if (g_mux->panes[pane_idx].ssh_sid >= 0) {
+        (void)rpc_ssh_close((u32)g_mux->panes[pane_idx].ssh_sid);
+        g_mux->panes[pane_idx].ssh_sid = -1;
+        mux_update_tick();
+    }
+    i32 leaf = mux_find_leaf(w, pane_idx);
+    if (leaf < 0) return;
+    i32 par = mux_find_parent(w, leaf);
+    if (par < 0) {
+        /* Last pane in this window: close window if another exists, else clear pane */
+        i32 other_w = -1;
+        for (i32 i = 0; i < TMUX_MAX_WINS; i++) {
+            if (i != g_mux->active_win && g_mux->wins[i].used) { other_w = i; break; }
+        }
+        if (other_w >= 0) {
+            g_mux->panes[pane_idx].used = false;
+            w->used = false;
+            g_mux->active_win = other_w;
+            mux_load_active(g_mux->wins[other_w].active_pane);
+        } else {
+            g_line_count = 0; g_scroll = 0; g_in_len = 0; g_cursor = 0; g_input[0] = 0;
+        }
+        return;
+    }
+    i32 sib = (w->nodes[par].left_node == leaf) ? w->nodes[par].right_node : w->nodes[par].left_node;
+    TmuxNode keep = w->nodes[sib];
+    w->nodes[par] = keep;
+    w->nodes[leaf].used = false;
+    w->nodes[sib].used = false;
+    g_mux->panes[pane_idx].used = false;
+    w->zoomed = false;
+    i32 list[TMUX_MAX_NODES]; i32 cnt = 0;
+    mux_collect_panes(w, w->root_node, list, &cnt);
+    if (cnt > 0) {
+        w->active_pane = list[0];
+        mux_load_active(list[0]);
+    }
+}
+
+static void mux_select_win(i32 wi) {
+    if (!g_mux || wi < 0 || wi >= TMUX_MAX_WINS || !g_mux->wins[wi].used) return;
+    if (wi == g_mux->active_win) return;
+    mux_save_active();
+    g_mux->active_win = wi;
+    mux_load_active(g_mux->wins[wi].active_pane);
+}
+
+static void mux_cycle_win(i32 dir) {
+    if (!g_mux) return;
+    for (i32 step = 1; step <= TMUX_MAX_WINS; step++) {
+        i32 wi = (g_mux->active_win + dir * step + TMUX_MAX_WINS * 2) % TMUX_MAX_WINS;
+        if (g_mux->wins[wi].used) { mux_select_win(wi); return; }
+    }
+}
+
+static void mux_cycle_pane(i32 dir) {
+    if (!g_mux) return;
+    TmuxWin *w = &g_mux->wins[g_mux->active_win];
+    i32 list[TMUX_MAX_NODES]; i32 cnt = 0;
+    mux_collect_panes(w, w->root_node, list, &cnt);
+    if (cnt <= 1) return;
+    i32 cur = 0;
+    for (i32 i = 0; i < cnt; i++) if (list[i] == w->active_pane) cur = i;
+    i32 nxt = list[(cur + dir + cnt * 2) % cnt];
+    mux_switch_pane(nxt);
+}
+
+static void mux_resize_active(i32 delta) {
+    if (!g_mux) return;
+    TmuxWin *w = &g_mux->wins[g_mux->active_win];
+    i32 leaf = mux_find_leaf(w, w->active_pane);
+    if (leaf < 0) return;
+    i32 par = mux_find_parent(w, leaf);
+    if (par < 0) return;
+    i32 nr = w->nodes[par].ratio_pct + delta;
+    if (nr < 20) nr = 20;
+    if (nr > 80) nr = 80;
+    w->nodes[par].ratio_pct = nr;
+}
+
+static void mux_kill_window(i32 wi) {
+    if (!g_mux || wi < 0 || wi >= TMUX_MAX_WINS || !g_mux->wins[wi].used) return;
+    i32 other = -1;
+    for (i32 i = 0; i < TMUX_MAX_WINS; i++) {
+        if (i != wi && g_mux->wins[i].used) { other = i; break; }
+    }
+    if (other < 0) { term_println_c("tmux: cannot kill last window", 4); return; }
+    TmuxWin *w = &g_mux->wins[wi];
+    for (i32 i = 0; i < TMUX_MAX_NODES; i++) {
+        if (w->nodes[i].used && w->nodes[i].is_leaf) {
+            i32 pi = w->nodes[i].pane_idx;
+            if (pi >= 0 && pi < TMUX_PANE_POOL) {
+                if (g_mux->panes[pi].ssh_sid >= 0) (void)rpc_ssh_close((u32)g_mux->panes[pi].ssh_sid);
+                g_mux->panes[pi].used = false;
+            }
+        }
+    }
+    w->used = false;
+    g_mux->active_win = other;
+    mux_load_active(g_mux->wins[other].active_pane);
+    mux_update_tick();
+}
+
+static void mux_layout_node(TmuxWin *w, i32 node_idx, ARect r) {
+    if (node_idx < 0 || node_idx >= TMUX_MAX_NODES || !w->nodes[node_idx].used) return;
+    TmuxNode *n = &w->nodes[node_idx];
+    if (n->is_leaf) {
+        if (n->pane_idx >= 0 && n->pane_idx < TMUX_PANE_POOL) {
+            g_mux->pane_rects[n->pane_idx] = r;
+            g_mux->pane_visible[n->pane_idx] = true;
+        }
+        return;
+    }
+    if (n->split_horiz) {
+        i32 h1 = (r.h * n->ratio_pct) / 100;
+        if (h1 < 60) h1 = 60;
+        if (h1 > r.h - 60) h1 = r.h / 2;
+        mux_layout_node(w, n->left_node, (ARect){ r.x, r.y, r.w, h1 - 1 });
+        mux_layout_node(w, n->right_node, (ARect){ r.x, r.y + h1 + 1, r.w, r.h - h1 - 1 });
+    } else {
+        i32 w1 = (r.w * n->ratio_pct) / 100;
+        if (w1 < 120) w1 = 120;
+        if (w1 > r.w - 120) w1 = r.w / 2;
+        mux_layout_node(w, n->left_node, (ARect){ r.x, r.y, w1 - 1, r.h });
+        mux_layout_node(w, n->right_node, (ARect){ r.x + w1 + 1, r.y, r.w - w1 - 1, r.h });
+    }
+}
+
+static void mux_paste_into_active(void) {
+    if (!g_mux || !g_mux->paste_buf[0]) return;
+    TermPane *p = mux_cur_pane();
+    if (p && p->ssh_sid >= 0 && g_ssh_va) {
+        OliveSshIoMsg *io = &((OliveSshVmo *)g_ssh_va)->io;
+        a_memset(io, 0, sizeof(*io));
+        io->session_id = p->ssh_sid;
+        usize n = u_strlen(g_mux->paste_buf);
+        if (n > sizeof(io->tx_data)) n = sizeof(io->tx_data);
+        a_memcpy(io->tx_data, g_mux->paste_buf, n);
+        io->tx_len = (u32)n;
+        (void)rpc_ssh_io_vmo(g_ssh_vmo);
+        return;
+    }
+    for (usize i = 0; g_mux->paste_buf[i] && g_in_len + 1 < sizeof(g_input); i++) {
+        char ch = g_mux->paste_buf[i];
+        if (ch < 0x20 || ch >= 0x7F) continue;
+        for (usize k = g_in_len; k > g_cursor; k--) g_input[k] = g_input[k - 1];
+        g_input[g_cursor++] = ch;
+        g_in_len++;
+        g_input[g_in_len] = 0;
+    }
+}
+
+static void cmd_tmux(int argc, char **argv) {
+    if (!g_mux) { term_println_c("tmux: unavailable", 5); return; }
+    const char *sub = (argc >= 2) ? argv[1] : "new";
+    if (u_strcmp(sub, "new") == 0 || u_strcmp(sub, "new-session") == 0) {
+        for (int i = 2; i + 1 < argc; i++) {
+            if (u_strcmp(argv[i], "-s") == 0) a_strcpy(g_mux->session_name, argv[i + 1], sizeof(g_mux->session_name));
+        }
+        char msg[64]; usize mp = 0;
+        a_append(msg, &mp, sizeof(msg), "[tmux] session=");
+        a_append(msg, &mp, sizeof(msg), g_mux->session_name);
+        term_println_c(msg, 1);
+    } else if (u_strcmp(sub, "split-window") == 0 || u_strcmp(sub, "splitw") == 0) {
+        bool horiz = true; /* tmux default -v = stacked top/bottom */
+        if (argc >= 3 && u_strcmp(argv[2], "-h") == 0) horiz = false;
+        if (mux_split_active(horiz)) term_println_c("[tmux] split pane created", 1);
+    } else if (u_strcmp(sub, "new-window") == 0 || u_strcmp(sub, "neww") == 0) {
+        const char *wn = "shell";
+        for (int i = 2; i + 1 < argc; i++) if (u_strcmp(argv[i], "-n") == 0) wn = argv[i + 1];
+        if (mux_new_window(wn)) {
+            char msg[64]; usize mp = 0;
+            a_append(msg, &mp, sizeof(msg), "[tmux] new window: ");
+            a_append(msg, &mp, sizeof(msg), wn);
+            term_println_c(msg, 1);
+        }
+    } else if (u_strcmp(sub, "select-window") == 0 || u_strcmp(sub, "selectw") == 0) {
+        for (int i = 2; i + 1 < argc; i++) {
+            if (u_strcmp(argv[i], "-t") == 0) {
+                i32 idx = argv[i + 1][0] - '0';
+                mux_select_win(idx);
+            }
+        }
+    } else if (u_strcmp(sub, "next-window") == 0 || u_strcmp(sub, "next") == 0) {
+        mux_cycle_win(1);
+    } else if (u_strcmp(sub, "previous-window") == 0 || u_strcmp(sub, "prev") == 0) {
+        mux_cycle_win(-1);
+    } else if (u_strcmp(sub, "select-pane") == 0 || u_strcmp(sub, "selectp") == 0) {
+        if (argc >= 3 && u_strcmp(argv[2], "-t") == 0 && argc >= 4) {
+            u32 target = (u32)(argv[3][0] - '0');
+            for (i32 i = 0; i < TMUX_PANE_POOL; i++) {
+                if (g_mux->panes[i].used && g_mux->panes[i].id == target) {
+                    mux_switch_pane(i); break;
+                }
+            }
+        } else {
+            mux_cycle_pane((argc >= 3 && (u_strcmp(argv[2], "-L") == 0 || u_strcmp(argv[2], "-U") == 0)) ? -1 : 1);
+        }
+    } else if (u_strcmp(sub, "resize-pane") == 0 || u_strcmp(sub, "resizep") == 0 || u_strcmp(sub, "zoom") == 0) {
+        if (u_strcmp(sub, "zoom") == 0 || (argc >= 3 && u_strcmp(argv[2], "-Z") == 0)) {
+            g_mux->wins[g_mux->active_win].zoomed = !g_mux->wins[g_mux->active_win].zoomed;
+        } else if (argc >= 3 && (u_strcmp(argv[2], "-L") == 0 || u_strcmp(argv[2], "-U") == 0)) {
+            mux_resize_active(-8);
+        } else {
+            mux_resize_active(8);
+        }
+    } else if (u_strcmp(sub, "kill-pane") == 0 || u_strcmp(sub, "killp") == 0) {
+        mux_kill_pane(g_cur_pane_idx);
+    } else if (u_strcmp(sub, "kill-window") == 0 || u_strcmp(sub, "killw") == 0) {
+        mux_kill_window(g_mux->active_win);
+    } else if (u_strcmp(sub, "rename-window") == 0 || u_strcmp(sub, "renamew") == 0) {
+        if (argc >= 3) a_strcpy(g_mux->wins[g_mux->active_win].name, argv[2], sizeof(g_mux->wins[0].name));
+    } else if (u_strcmp(sub, "list-sessions") == 0 || u_strcmp(sub, "ls") == 0) {
+        i32 wc = 0;
+        for (i32 i = 0; i < TMUX_MAX_WINS; i++) if (g_mux->wins[i].used) wc++;
+        char line[96]; usize lp = 0;
+        a_append(line, &lp, sizeof(line), g_mux->session_name);
+        a_append(line, &lp, sizeof(line), ": ");
+        lp += a_fmt_u64(line + lp, sizeof(line) - lp, (u64)wc);
+        a_append(line, &lp, sizeof(line), " windows (attached)");
+        term_println_c(line, 0);
+    } else if (u_strcmp(sub, "list-windows") == 0 || u_strcmp(sub, "lsw") == 0) {
+        for (i32 i = 0; i < TMUX_MAX_WINS; i++) {
+            if (!g_mux->wins[i].used) continue;
+            char line[96]; usize lp = 0;
+            lp += a_fmt_u64(line + lp, sizeof(line) - lp, (u64)i);
+            a_append(line, &lp, sizeof(line), ": ");
+            a_append(line, &lp, sizeof(line), g_mux->wins[i].name);
+            if (i == g_mux->active_win) a_append(line, &lp, sizeof(line), "*");
+            a_append(line, &lp, sizeof(line), " (");
+            lp += a_fmt_u64(line + lp, sizeof(line) - lp, (u64)mux_win_pane_count(&g_mux->wins[i]));
+            a_append(line, &lp, sizeof(line), " panes)");
+            term_println_c(line, i == g_mux->active_win ? 1 : 0);
+        }
+    } else if (u_strcmp(sub, "list-panes") == 0 || u_strcmp(sub, "lsp") == 0) {
+        TmuxWin *w = &g_mux->wins[g_mux->active_win];
+        i32 list[TMUX_MAX_NODES]; i32 cnt = 0;
+        mux_collect_panes(w, w->root_node, list, &cnt);
+        for (i32 i = 0; i < cnt; i++) {
+            TermPane *p = &g_mux->panes[list[i]];
+            char line[96]; usize lp = 0;
+            lp += a_fmt_u64(line + lp, sizeof(line) - lp, (u64)p->id);
+            a_append(line, &lp, sizeof(line), ": ");
+            a_append(line, &lp, sizeof(line), list[i] == g_cur_pane_idx ? g_sh.cwd : p->sh_state.cwd);
+            if (list[i] == g_cur_pane_idx) a_append(line, &lp, sizeof(line), " (active)");
+            if (p->ssh_sid >= 0) { a_append(line, &lp, sizeof(line), " [ssh:"); a_append(line, &lp, sizeof(line), p->ssh_label); a_append(line, &lp, sizeof(line), "]"); }
+            term_println_c(line, list[i] == g_cur_pane_idx ? 1 : 0);
+        }
+    } else if (u_strcmp(sub, "set-buffer") == 0) {
+        usize pp = 0; g_mux->paste_buf[0] = 0;
+        for (int i = 2; i < argc; i++) {
+            if (i > 2) a_append(g_mux->paste_buf, &pp, sizeof(g_mux->paste_buf), " ");
+            a_append(g_mux->paste_buf, &pp, sizeof(g_mux->paste_buf), argv[i]);
+        }
+    } else if (u_strcmp(sub, "show-buffer") == 0) {
+        term_println_c(g_mux->paste_buf, 0);
+    } else if (u_strcmp(sub, "paste-buffer") == 0) {
+        mux_paste_into_active();
+    } else if (u_strcmp(sub, "send-keys") == 0) {
+        i32 orig = g_cur_pane_idx;
+        i32 start = 2;
+        if (argc >= 4 && u_strcmp(argv[2], "-t") == 0) {
+            u32 target = (u32)(argv[3][0] - '0');
+            start = 4;
+            for (i32 i = 0; i < TMUX_PANE_POOL; i++) {
+                if (g_mux->panes[i].used && g_mux->panes[i].id == target) {
+                    mux_switch_pane(i); break;
+                }
+            }
+        }
+        char cmdbuf[256]; usize cp = 0; cmdbuf[0] = 0;
+        bool do_enter = false;
+        for (int i = start; i < argc; i++) {
+            if (u_strcmp(argv[i], "Enter") == 0) { do_enter = true; break; }
+            if (cp > 0) a_append(cmdbuf, &cp, sizeof(cmdbuf), " ");
+            a_append(cmdbuf, &cp, sizeof(cmdbuf), argv[i]);
+        }
+        if (do_enter && cmdbuf[0]) exec_cmd(cmdbuf);
+        else if (cmdbuf[0]) {
+            a_strcpy(g_input, cmdbuf, sizeof(g_input));
+            g_in_len = u_strlen(g_input);
+            g_cursor = g_in_len;
+        }
+        if (orig != g_cur_pane_idx) mux_switch_pane(orig);
+    } else {
+        term_println_c("  usage: tmux [new -s name|split-window [-h|-v]|new-window -n name|list-windows|list-panes|select-window|select-pane|resize-pane|kill-pane|kill-window|set-buffer|show-buffer|send-keys]", 3);
+    }
+}
+
+/* ================= SSH COMMANDS & ANSI RENDERER ================= */
+
+static bool ssh_ensure_vmo(void) {
+    if (g_ssh_vmo != 0 && g_ssh_va != 0) return true;
+    i64 v = sys_vmo_create(OLIVE_SSH_VMO_SIZE);
+    if (v <= 0) return false;
+    u64 va = 0;
+    if (sys_vmo_map((u32)v, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) != OLIVE_OK || va == 0) {
+        sys_cap_close((u32)v);
+        return false;
+    }
+    g_ssh_vmo = (u32)v;
+    g_ssh_va = va;
+    return true;
+}
+
+static char ssh_hex_ch(u8 v) { return (char)(v < 10 ? ('0' + v) : ('a' + (v - 10))); }
+static int ssh_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void ssh_emit_bytes(const u8 *data, usize len, bool is_err) {
+    TermPane *p = mux_cur_pane();
+    if (g_hook_out) {
+        PshBuf *dst = (is_err && g_hook_err) ? g_hook_err : g_hook_out;
+        psh_buf_putn(dst, (const char *)data, len);
+        return;
+    }
+    u8 cur_col = is_err ? 5 : (p ? p->ansi_color : 0);
+    for (usize i = 0; i < len; i++) {
+        u8 ch = data[i];
+        if (p) {
+            if (p->ansi_state == 1) {
+                if (ch == '[') { p->ansi_state = 2; p->ansi_csi_len = 0; }
+                else p->ansi_state = 0;
+                continue;
+            }
+            if (p->ansi_state == 2) {
+                if (ch >= 0x40 && ch <= 0x7E) {
+                    p->ansi_csi[p->ansi_csi_len] = 0;
+                    if (ch == 'J' && p->ansi_csi[0] == '2') { g_line_count = 0; g_scroll = 0; }
+                    else if (ch == 'K' && g_line_count > 0) { g_lines[g_line_count - 1].text[0] = 0; }
+                    else if (ch == 'm') {
+                        if (p->ansi_csi[0] == 0 || p->ansi_csi[0] == '0') cur_col = 0;
+                        else if (p->ansi_csi[0] == '3' && p->ansi_csi[1] >= '1' && p->ansi_csi[1] <= '6') {
+                            u8 c = (u8)(p->ansi_csi[1] - '0');
+                            cur_col = (c == 1) ? 5 : (c == 2 ? 1 : (c == 3 ? 4 : 3));
+                        }
+                        p->ansi_color = cur_col;
+                    }
+                    p->ansi_state = 0;
+                } else if (p->ansi_csi_len + 1 < sizeof(p->ansi_csi)) {
+                    p->ansi_csi[p->ansi_csi_len++] = (char)ch;
+                }
+                continue;
+            }
+            if (ch == 27) { p->ansi_state = 1; continue; }
+        }
+        if (ch == '\r') continue;
+        if (ch == '\n') {
+            push_line("", cur_col);
+            continue;
+        }
+        if (ch == '\b') {
+            if (g_line_count > 0) {
+                usize l = u_strlen(g_lines[g_line_count - 1].text);
+                if (l > 0) g_lines[g_line_count - 1].text[l - 1] = 0;
+            }
+            continue;
+        }
+        if (ch >= 0x20 && ch < 0x7F) {
+            if (g_line_count == 0) push_line("", cur_col);
+            TermLine *ln = &g_lines[g_line_count - 1];
+            usize l = u_strlen(ln->text);
+            if (l + 1 >= TERM_MAX_COLS) { push_line("", cur_col); ln = &g_lines[g_line_count - 1]; l = 0; }
+            ln->text[l] = (char)ch;
+            ln->text[l + 1] = 0;
+            ln->color = cur_col;
+        }
+    }
+    g_scroll = 0;
+}
+
+static bool ssh_known_hosts_lookup(const char *host, u16 port, u8 *out_blob, u32 *out_len) {
+    char buf[4096];
+    i64 n = rpc_fs_read("home/.ssh/known_hosts", buf, sizeof(buf));
+    if (n <= 0) return false;
+    char match[144]; usize mp = 0;
+    a_append(match, &mp, sizeof(match), host);
+    a_append(match, &mp, sizeof(match), ":");
+    mp += a_fmt_u64(match + mp, sizeof(match) - mp, port);
+    a_append(match, &mp, sizeof(match), " ");
+    const char *p = buf;
+    while (*p) {
+        const char *nl = p; while (*nl && *nl != '\n') nl++;
+        if (u_strncmp(p, match, mp) == 0) {
+            const char *hx = p + mp;
+            u32 len = 0;
+            while (hx + 1 < nl && len < 640) {
+                int hi = ssh_hex_val(hx[0]), lo = ssh_hex_val(hx[1]);
+                if (hi < 0 || lo < 0) break;
+                out_blob[len++] = (u8)((hi << 4) | lo);
+                hx += 2;
+            }
+            if (len > 0) { *out_len = len; return true; }
+        }
+        p = (*nl == '\n') ? nl + 1 : nl;
+    }
+    return false;
+}
+
+static void ssh_known_hosts_save(const char *host, u16 port, const u8 *blob, u32 blob_len) {
+    (void)rpc_fs_mkdir("home/.ssh");
+    char buf[4096];
+    i64 n = rpc_fs_read("home/.ssh/known_hosts", buf, sizeof(buf) - 1600);
+    usize p = (n > 0) ? (usize)n : 0;
+    if (p > 0 && buf[p - 1] != '\n' && p + 1 < sizeof(buf)) buf[p++] = '\n';
+    a_append(buf, &p, sizeof(buf), host);
+    a_append(buf, &p, sizeof(buf), ":");
+    p += a_fmt_u64(buf + p, sizeof(buf) - p, port);
+    a_append(buf, &p, sizeof(buf), " ");
+    for (u32 i = 0; i < blob_len && p + 3 < sizeof(buf); i++) {
+        buf[p++] = ssh_hex_ch(blob[i] >> 4);
+        buf[p++] = ssh_hex_ch(blob[i] & 0x0F);
+    }
+    if (p + 1 < sizeof(buf)) buf[p++] = '\n';
+    buf[p] = 0;
+    (void)rpc_fs_write_mode("home/.ssh/known_hosts", buf, p, 0644);
+}
+
+static bool ssh_load_privkey(const char *path, u8 seed[32]) {
+    const char *rel = (path && path[0] == '/') ? path + 1 : (path ? path : "home/.ssh/id_ed25519");
+    char buf[160];
+    i64 n = rpc_fs_read(rel, buf, sizeof(buf));
+    if (n <= 0) return false;
+    const char *p = buf;
+    if (u_strncmp(p, "OLIVE-ED25519-KEY\n", 18) == 0) p += 18;
+    for (int i = 0; i < 32; i++) {
+        int hi = ssh_hex_val(p[i * 2]), lo = ssh_hex_val(p[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        seed[i] = (u8)((hi << 4) | lo);
+    }
+    for (volatile usize zi = 0; zi < sizeof(buf); zi++) ((volatile char *)buf)[zi] = 0;
+    return true;
+}
+
+static void cmd_ssh_keygen(int argc, char **argv) {
+    const char *path = "/home/.ssh/id_ed25519";
+    for (int i = 1; i + 1 < argc; i++) {
+        if (u_strcmp(argv[i], "-f") == 0) path = argv[++i];
+    }
+    if (!ssh_ensure_vmo()) { term_println_c("ssh-keygen: VMO alloc failed", 5); return; }
+    if (!rpc_ssh_keygen_vmo(g_ssh_vmo)) { term_println_c("ssh-keygen: netd unavailable", 5); return; }
+    OliveSshKeygenResp *kr = &((OliveSshVmo *)g_ssh_va)->keygen;
+    if (kr->status != OLIVE_SSH_OK) { term_println_c("ssh-keygen: failed", 5); return; }
+
+    (void)rpc_fs_mkdir("home/.ssh");
+    char priv[128]; usize pp = 0;
+    a_append(priv, &pp, sizeof(priv), "OLIVE-ED25519-KEY\n");
+    for (int i = 0; i < 32 && pp + 2 < sizeof(priv); i++) {
+        priv[pp++] = ssh_hex_ch(kr->seed[i] >> 4);
+        priv[pp++] = ssh_hex_ch(kr->seed[i] & 0x0F);
+    }
+    priv[pp++] = '\n'; priv[pp] = 0;
+
+    const char *rel = (path[0] == '/') ? path + 1 : path;
+    char pub_rel[128]; usize prp = 0;
+    a_append(pub_rel, &prp, sizeof(pub_rel), rel);
+    a_append(pub_rel, &prp, sizeof(pub_rel), ".pub");
+
+    char pub_line[180]; usize plp = 0;
+    a_append(pub_line, &plp, sizeof(pub_line), kr->openssh_pub);
+    a_append(pub_line, &plp, sizeof(pub_line), "\n");
+
+    i64 w1 = rpc_fs_write_mode(rel, priv, pp, 0600);
+    i64 w2 = rpc_fs_write_mode(pub_rel, pub_line, plp, 0644);
+    for (volatile usize zi = 0; zi < sizeof(priv); zi++) ((volatile char *)priv)[zi] = 0;
+    for (volatile usize zi = 0; zi < 32; zi++) ((volatile u8 *)kr->seed)[zi] = 0;
+
+    if (w1 != OLIVE_OK || w2 != OLIVE_OK) {
+        term_println_c("ssh-keygen: failed writing key files to RAMFS", 5);
+        return;
+    }
+    char out[192]; usize op = 0;
+    a_append(out, &op, sizeof(out), "Generated Ed25519 key: ");
+    a_append(out, &op, sizeof(out), path);
+    term_println_c(out, 1);
+    op = 0; out[0] = 0;
+    a_append(out, &op, sizeof(out), "  Fingerprint: ");
+    a_append(out, &op, sizeof(out), kr->fingerprint);
+    term_println_c(out, 3);
+    term_println_c(kr->openssh_pub, 0);
+}
+
+static void ssh_try_connect(const char *host, u16 port, const char *user,
+                            const char *keypath, const char *password,
+                            const char *exec_cmd_s, u8 strict_hk) {
+    if (!ssh_ensure_vmo()) { term_println_c("ssh: VMO alloc failed", 5); return; }
+    OliveSshOpenReq *req = &((OliveSshVmo *)g_ssh_va)->open_req;
+    a_memset(req, 0, sizeof(*req));
+    a_strcpy(req->host, host, sizeof(req->host));
+    req->port = port;
+    a_strcpy(req->user, user, sizeof(req->user));
+    req->strict_host_key = strict_hk;
+    req->want_pty = exec_cmd_s[0] ? 0 : 1;
+    req->cols = 80;
+    req->rows = 24;
+    a_strcpy(req->exec_cmd, exec_cmd_s, sizeof(req->exec_cmd));
+
+    if (ssh_known_hosts_lookup(host, port, req->pinned_hostkey, &req->pinned_hostkey_len)) {
+        req->has_pinned_hostkey = 1;
+    }
+
+    if (password && password[0]) {
+        req->auth_mode = OLIVE_SSH_AUTH_PASSWORD;
+        a_strcpy(req->password, password, sizeof(req->password));
+    } else if (ssh_load_privkey(keypath, req->privkey_seed)) {
+        req->auth_mode = OLIVE_SSH_AUTH_PUBKEY;
+        req->has_privkey = 1;
+    } else {
+        a_strcpy(g_ssh_pending_host, host, sizeof(g_ssh_pending_host));
+        a_strcpy(g_ssh_pending_user, user, sizeof(g_ssh_pending_user));
+        a_strcpy(g_ssh_pending_key, keypath, sizeof(g_ssh_pending_key));
+        g_ssh_pending_port = port;
+        g_ssh_pending_strict = strict_hk;
+        g_ssh_prompt_pass = true;
+        char pr[96]; usize pp = 0;
+        a_append(pr, &pp, sizeof(pr), user);
+        a_append(pr, &pp, sizeof(pr), "@");
+        a_append(pr, &pp, sizeof(pr), host);
+        a_append(pr, &pp, sizeof(pr), "'s password:");
+        term_println_c(pr, 3);
+        return;
+    }
+
+    bool ok = rpc_ssh_open_vmo(g_ssh_vmo);
+    OliveSshOpenResp *resp = &((OliveSshVmo *)g_ssh_va)->open_resp;
+    if (!ok) { term_println_c("ssh: netd unavailable", 5); return; }
+
+    if (resp->status == OLIVE_SSH_ERR_HOSTKEY_UNKNOWN) {
+        a_strcpy(g_ssh_pending_host, host, sizeof(g_ssh_pending_host));
+        a_strcpy(g_ssh_pending_user, user, sizeof(g_ssh_pending_user));
+        a_strcpy(g_ssh_pending_key, keypath, sizeof(g_ssh_pending_key));
+        g_ssh_pending_port = port;
+        g_ssh_pending_strict = strict_hk;
+        g_ssh_pending_hk_len = resp->hostkey_len;
+        a_memcpy(g_ssh_pending_hk, resp->hostkey_blob, resp->hostkey_len);
+        a_strcpy(g_ssh_pending_fp, resp->hostkey_fp, sizeof(g_ssh_pending_fp));
+        g_ssh_prompt_tofu = true;
+        char ln[128]; usize lp = 0;
+        a_append(ln, &lp, sizeof(ln), "Host key ");
+        a_append(ln, &lp, sizeof(ln), resp->hostkey_type);
+        a_append(ln, &lp, sizeof(ln), " ");
+        a_append(ln, &lp, sizeof(ln), resp->hostkey_fp);
+        term_println_c(ln, 4);
+        term_println_c("Are you sure you want to continue connecting (yes/no)?", 4);
+        return;
+    }
+    if (resp->status == OLIVE_SSH_ERR_HOSTKEY_MISMATCH) {
+        term_println_c("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", 5);
+        term_println_c(resp->hostkey_fp, 5);
+        return;
+    }
+    if (resp->status != OLIVE_SSH_OK) {
+        term_println_c(resp->error_msg[0] ? resp->error_msg : "ssh: connection failed", 5);
+        return;
+    }
+
+    if (exec_cmd_s[0]) {
+        i32 sid = resp->session_id;
+        OliveSshIoMsg *io = &((OliveSshVmo *)g_ssh_va)->io;
+        for (int iter = 0; iter < 400; iter++) {
+            bool ctrl_c = false;
+            if (app_poll_wm_while_busy(&ctrl_c) || ctrl_c) break;
+            a_memset(io, 0, sizeof(*io));
+            io->session_id = sid;
+            if (!rpc_ssh_io_vmo(g_ssh_vmo)) break;
+            if (io->rx_len > 0) ssh_emit_bytes(io->rx_data, io->rx_len, false);
+            if (io->rx_err_len > 0) ssh_emit_bytes(io->rx_err, io->rx_err_len, true);
+            if (io->closed || io->eof) break;
+            sys_sleep_ms(20);
+        }
+        (void)rpc_ssh_close((u32)sid);
+        return;
+    }
+
+    TermPane *p = mux_cur_pane();
+    if (p) {
+        p->ssh_sid = resp->session_id;
+        p->ssh_at_line_start = true;
+        p->ssh_tilde_pending = false;
+        usize lp = 0;
+        a_append(p->ssh_label, &lp, sizeof(p->ssh_label), user);
+        a_append(p->ssh_label, &lp, sizeof(p->ssh_label), "@");
+        a_append(p->ssh_label, &lp, sizeof(p->ssh_label), host);
+        mux_update_tick();
+    }
+    char banner[128]; usize bp = 0;
+    a_append(banner, &bp, sizeof(banner), "Connected to ");
+    a_append(banner, &bp, sizeof(banner), host);
+    a_append(banner, &bp, sizeof(banner), " (");
+    a_append(banner, &bp, sizeof(banner), resp->cipher_name);
+    a_append(banner, &bp, sizeof(banner), ")  '~.' to disconnect");
+    term_println_c(banner, 1);
+}
+
+static void cmd_ssh(int argc, char **argv) {
+    if (argc < 2) {
+        term_println_c("  usage: ssh [-p port] [-i keyfile] [-l user] [-o StrictHostKeyChecking=no] [user@]host [cmd...]", 4);
+        return;
+    }
+    u16 port = 22;
+    const char *user = "olive";
+    const char *keypath = "/home/.ssh/id_ed25519";
+    u8 strict_hk = 1;
+    int i = 1;
+    while (i < argc && argv[i][0] == '-') {
+        if (u_strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
+            i64 pv = 22; psh_parse_i64(argv[++i], &pv);
+            if (pv > 0 && pv <= 65535) port = (u16)pv;
+        } else if (u_strcmp(argv[i], "-l") == 0 && i + 1 < argc) {
+            user = argv[++i];
+        } else if (u_strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
+            keypath = argv[++i];
+        } else if (u_strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+            if (u_strcmp(argv[++i], "StrictHostKeyChecking=no") == 0) strict_hk = 0;
+        } else {
+            break;
+        }
+        i++;
+    }
+    if (i >= argc) { term_println_c("ssh: missing hostname", 4); return; }
+    char ubuf[64], hbuf[128];
+    const char *target = argv[i++];
+    const char *at = NULL;
+    for (const char *s = target; *s; s++) if (*s == '@') { at = s; break; }
+    if (at) {
+        usize ul = (usize)(at - target);
+        if (ul >= sizeof(ubuf)) ul = sizeof(ubuf) - 1;
+        a_memcpy(ubuf, target, ul); ubuf[ul] = 0;
+        user = ubuf;
+        a_strcpy(hbuf, at + 1, sizeof(hbuf));
+    } else {
+        a_strcpy(hbuf, target, sizeof(hbuf));
+    }
+    char ecmd[256]; usize ep = 0; ecmd[0] = 0;
+    for (; i < argc; i++) {
+        if (ep > 0) a_append(ecmd, &ep, sizeof(ecmd), " ");
+        a_append(ecmd, &ep, sizeof(ecmd), argv[i]);
+    }
+    ssh_try_connect(hbuf, port, user, keypath, NULL, ecmd, strict_hk);
+}
 
 static void serial_write_chunked(const char *s, usize len) {
     usize off = 0;
@@ -1212,7 +2156,7 @@ static const char *const k_term_native_cmds[] = {
     "caps", "klog", "ramprobe", "bootlog", "savelog", "stortest", "storguardtest",
     "ipcbench", "fputest", "sectest", "ecsectest", "faultstorm", "net", "ping",
     "nslookup", "curl", "open", "kill", "crash", "theme", "wallpaper", "bootsplash",
-    "fps", NULL
+    "fps", "tmux", "ssh", "ssh-keygen", NULL
 };
 
 static void tc_add_list(const char *const *list, const char *prefix,
@@ -1294,6 +2238,17 @@ static bool term_native_complete(void *ctx, const char *cmd, int arg_idx,
     if (u_strcmp(cmd, "storguardtest") == 0 && arg_idx == 2) {
         static const char *const k_sg[] = { "corrupt", NULL };
         tc_add_list(k_sg, prefix, add_item, add_ctx);
+        return true;
+    }
+    if (u_strcmp(cmd, "tmux") == 0 && arg_idx == 1) {
+        static const char *const k_tmux[] = {
+            "new", "split-window", "new-window", "select-window", "select-pane",
+            "resize-pane", "zoom", "kill-pane", "kill-window", "rename-window",
+            "list-sessions", "list-windows", "list-panes", "next-window",
+            "previous-window", "set-buffer", "show-buffer", "paste-buffer",
+            "send-keys", NULL
+        };
+        tc_add_list(k_tmux, prefix, add_item, add_ctx);
         return true;
     }
     return false;
@@ -1430,6 +2385,18 @@ static void term_reap_active_child(void) {
 
 static void term_on_close(void) {
     term_reap_active_child();
+    if (g_mux) {
+        for (i32 i = 0; i < TMUX_PANE_POOL; i++) {
+            if (g_mux->panes[i].used && g_mux->panes[i].ssh_sid >= 0) {
+                (void)rpc_ssh_close((u32)g_mux->panes[i].ssh_sid);
+                g_mux->panes[i].ssh_sid = -1;
+            }
+        }
+    }
+    if (g_mux_va) { sys_vmo_unmap(g_mux_va, TMUX_VMO_SIZE); g_mux_va = 0; g_mux = NULL; }
+    if (g_mux_vmo) { sys_cap_close(g_mux_vmo); g_mux_vmo = 0; }
+    if (g_ssh_va) { sys_vmo_unmap(g_ssh_va, OLIVE_SSH_VMO_SIZE); g_ssh_va = 0; }
+    if (g_ssh_vmo) { sys_cap_close(g_ssh_vmo); g_ssh_vmo = 0; }
 }
 
 static i32 term_exec_elf(void *ctx, const char *name, const u8 *elf, usize elf_len,
@@ -1763,6 +2730,12 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
         a_append(line, &lp, sizeof(line), "ms  dirty="); lp += a_fmt_u64(line + lp, sizeof(line) - lp, g_shm->wm_dirty_pct);
         a_append(line, &lp, sizeof(line), "%");
         term_println_c(line, 3);
+    } else if (u_strcmp(c, "tmux") == 0) {
+        cmd_tmux(argc, argv);
+    } else if (u_strcmp(c, "ssh") == 0) {
+        cmd_ssh(argc, argv);
+    } else if (u_strcmp(c, "ssh-keygen") == 0) {
+        cmd_ssh_keygen(argc, argv);
     } else {
         handled = false;
     }
@@ -1908,6 +2881,38 @@ static void term_init(void) {
     ops.native_cmds = k_term_native_cmds;
     ops.native_complete = term_native_complete;
     psh_init(&g_sh, &ops);
+    psh_state_save(&g_sh, &g_default_sh_state);
+    g_has_default_sh = true;
+
+    if (!g_mux) {
+        i64 v = sys_vmo_create(TMUX_VMO_SIZE);
+        if (v > 0) {
+            u64 va = 0;
+            if (sys_vmo_map((u32)v, 0, VMO_PROT_READ | VMO_PROT_WRITE, &va) == OLIVE_OK && va != 0) {
+                g_mux_vmo = (u32)v;
+                g_mux_va = va;
+                g_mux = (TermMux *)va;
+            } else {
+                sys_cap_close((u32)v);
+            }
+        }
+    }
+    if (g_mux) {
+        a_memset(g_mux, 0, sizeof(*g_mux));
+        a_strcpy(g_mux->session_name, "olive", sizeof(g_mux->session_name));
+        g_mux->next_pane_id = 0;
+        g_mux->active_win = 0;
+        TmuxWin *w0 = &g_mux->wins[0];
+        w0->used = true;
+        a_strcpy(w0->name, "olive-sh", sizeof(w0->name));
+        i32 p0 = mux_alloc_pane();
+        i32 n0 = mux_alloc_node(w0);
+        w0->nodes[n0].is_leaf = true;
+        w0->nodes[n0].pane_idx = p0;
+        w0->root_node = n0;
+        w0->active_pane = p0;
+        g_cur_pane_idx = p0;
+    }
 
     push_line("Olive Desktop Terminal  //  Isolated Ring 3 POSIX Shell", 1);
     push_line("Own CR3 + CapTable + Crash Shield  |  Unified / RAMFS + /mnt/volN (RO)", 2);
@@ -2085,6 +3090,84 @@ static void term_draw_vi(i32 w, i32 h) {
     }
 }
 
+static void draw_pane_contents(ARect r, i32 pane_idx, bool active) {
+    agfx_set_clip(r);
+    agfx_fill_rect(r.x, r.y, r.w, r.h, g_th->term_bg);
+    TermPane *mp = (g_mux && pane_idx >= 0 && pane_idx < TMUX_PANE_POOL) ? &g_mux->panes[pane_idx] : NULL;
+    TermLine *lines = active ? g_lines : (mp ? mp->lines : g_lines);
+    u32 lcnt = active ? g_line_count : (mp ? mp->line_count : 0);
+    i32 scr = active ? g_scroll : (mp ? mp->scroll : 0);
+    const char *inp = active ? g_input : (mp ? mp->input : "");
+    usize ilen = active ? g_in_len : (mp ? mp->in_len : 0);
+    usize cur = active ? g_cursor : (mp ? mp->cursor : 0);
+
+    i32 lh = 17;
+    i32 vis = (r.h - 32) / lh;
+    if (vis < 1) vis = 1;
+    i32 end = (i32)lcnt - scr;
+    if (end < 0) end = 0;
+    i32 start = end - vis;
+    if (start < 0) start = 0;
+
+    i32 y = r.y + 8;
+    for (i32 i = start; i < end; i++) {
+        if (active && mp && mp->copy_mode && i == mp->copy_row) {
+            agfx_fill_rect(r.x + 2, y - 1, r.w - 4, lh, g_th->sel_bg);
+        }
+        agfx_draw_text(&g_font_mono13, r.x + 10, y, lines[i].text, tag_col(lines[i].color));
+        y += lh;
+    }
+
+    if (active && mp && mp->copy_mode) {
+        agfx_fill_rrect(r.x + r.w - 220, r.y + 4, 214, 18, 4, g_th->warn);
+        agfx_draw_text(&g_font_ui12, r.x + r.w - 212, r.y + 6, "[COPY] Space yank, q quit", g_th->term_bg);
+    }
+
+    /* Prompt / input line */
+    char prompt[48];
+    if (mp && mp->ssh_sid >= 0) {
+        a_strcpy(prompt, "", sizeof(prompt));
+    } else if (active && g_ssh_prompt_pass) {
+        a_strcpy(prompt, "pass> ", sizeof(prompt));
+    } else if (active && g_ssh_prompt_tofu) {
+        a_strcpy(prompt, "yes/no> ", sizeof(prompt));
+    } else if (active) {
+        psh_prompt(&g_sh, prompt, sizeof(prompt));
+    } else if (mp) {
+        if (u_strcmp(mp->sh_state.cwd, "/") == 0) a_strcpy(prompt, "olive> ", sizeof(prompt));
+        else {
+            usize pp = 0;
+            a_append(prompt, &pp, sizeof(prompt), "olive:");
+            a_append(prompt, &pp, sizeof(prompt), mp->sh_state.cwd);
+            a_append(prompt, &pp, sizeof(prompt), "> ");
+        }
+    } else {
+        a_strcpy(prompt, "olive> ", sizeof(prompt));
+    }
+    i32 py = r.y + r.h - 22;
+    i32 px = agfx_draw_text(&g_font_mono13, r.x + 10, py, prompt, active ? g_th->accent : g_th->text_muted);
+    if (active && g_ssh_prompt_pass) {
+        char stars[64];
+        usize sl = ilen < 63 ? ilen : 63;
+        for (usize i = 0; i < sl; i++) stars[i] = '*';
+        stars[sl] = 0;
+        i32 cx = agfx_draw_textn(&g_font_mono13, px, py, stars, sl, g_th->text_primary);
+        if (g_blink_on) agfx_fill_rect(cx + 2, py + 1, 7, 15, g_th->accent);
+    } else {
+        i32 cx = agfx_draw_textn(&g_font_mono13, px, py, inp, cur, active ? g_th->text_primary : g_th->text_secondary);
+        if (cur < ilen) {
+            agfx_draw_textn(&g_font_mono13, cx, py, inp + cur, ilen - cur, active ? g_th->text_primary : g_th->text_secondary);
+            if (active && g_blink_on) agfx_fill_rect(cx, py + 1, 2, 15, g_th->accent);
+        } else if (active && g_blink_on) {
+            agfx_fill_rect(cx + 2, py + 1, 7, 15, g_th->accent);
+        }
+    }
+    agfx_reset_clip();
+    if (g_mux && mux_win_pane_count(&g_mux->wins[g_mux->active_win]) > 1) {
+        agfx_stroke_rrect(r.x, r.y, r.w, r.h, 2, active ? g_th->accent : g_th->border_subtle);
+    }
+}
+
 static void term_draw(i32 w, i32 h) {
     if (g_vi_active) {
         term_draw_vi(w, h);
@@ -2092,43 +3175,81 @@ static void term_draw(i32 w, i32 h) {
     }
     i32 foot_h = 24, body_h = h - foot_h;
     agfx_fill_rect(0, 0, w, body_h, g_th->term_bg);
+
+    if (g_mux) {
+        for (i32 i = 0; i < TMUX_PANE_POOL; i++) g_mux->pane_visible[i] = false;
+        TmuxWin *cw = &g_mux->wins[g_mux->active_win];
+        if (cw->zoomed || mux_win_pane_count(cw) <= 1) {
+            i32 ap = cw->active_pane;
+            if (ap >= 0 && ap < TMUX_PANE_POOL) {
+                g_mux->pane_rects[ap] = (ARect){ 0, 0, w, body_h };
+                g_mux->pane_visible[ap] = true;
+            }
+        } else {
+            mux_layout_node(cw, cw->root_node, (ARect){ 0, 0, w, body_h });
+        }
+        for (i32 i = 0; i < TMUX_PANE_POOL; i++) {
+            if (g_mux->pane_visible[i]) {
+                draw_pane_contents(g_mux->pane_rects[i], i, i == g_cur_pane_idx);
+            }
+        }
+    } else {
+        draw_pane_contents((ARect){ 0, 0, w, body_h }, -1, true);
+    }
+
+    /* Tmux-styled status bar */
     agfx_fill_rect(0, body_h, w, foot_h, g_th->card_bg);
     agfx_hline(0, body_h, w, g_th->border_subtle);
+    i32 sx = 6;
+    if (g_mux) {
+        char sess[28]; usize sp = 0;
+        a_append(sess, &sp, sizeof(sess), "[");
+        a_append(sess, &sp, sizeof(sess), g_mux->session_name);
+        a_append(sess, &sp, sizeof(sess), "]");
+        i32 sw = agfx_text_w(&g_font_ui12, sess) + 12;
+        u32 pcol = g_mux->prefix_armed ? g_th->warn : g_th->accent;
+        agfx_fill_rrect(sx, body_h + 3, sw, 18, 4, pcol);
+        agfx_draw_text(&g_font_ui12, sx + 6, body_h + 5, sess, g_th->term_bg);
+        sx += sw + 6;
+        for (i32 i = 0; i < TMUX_MAX_WINS; i++) {
+            g_mux->tab_x0[i] = 0; g_mux->tab_x1[i] = 0;
+            if (!g_mux->wins[i].used) continue;
+            char wl[32]; usize wp = 0;
+            wp += a_fmt_u64(wl + wp, sizeof(wl) - wp, (u64)i);
+            a_append(wl, &wp, sizeof(wl), ":");
+            a_append(wl, &wp, sizeof(wl), g_mux->wins[i].name);
+            if (i == g_mux->active_win) a_append(wl, &wp, sizeof(wl), g_mux->wins[i].zoomed ? "*Z" : "*");
+            i32 ww = agfx_text_w(&g_font_ui12, wl) + 10;
+            if (i == g_mux->active_win) {
+                agfx_fill_rrect(sx, body_h + 3, ww, 18, 4, g_th->sel_bg);
+            }
+            agfx_draw_text(&g_font_ui12, sx + 5, body_h + 5, wl,
+                           i == g_mux->active_win ? g_th->accent_text : g_th->text_secondary);
+            g_mux->tab_x0[i] = sx;
+            g_mux->tab_x1[i] = sx + ww;
+            sx += ww + 4;
+        }
+        if (g_mux->rename_mode) {
+            char rb[40]; usize rp = 0;
+            a_append(rb, &rp, sizeof(rb), "rename: ");
+            a_append(rb, &rp, sizeof(rb), g_mux->rename_buf);
+            agfx_draw_text(&g_font_ui12, sx + 6, body_h + 5, rb, g_th->warn);
+        }
+    }
 
-    agfx_fill_circle(14, body_h + foot_h / 2, 3, g_th->ok);
     char foot[96]; usize fp = 0;
-    a_append(foot, &fp, sizeof(foot), "PID ");
-    fp += a_fmt_u64(foot + fp, sizeof(foot) - fp, g_shm->app_pid);
-    a_append(foot, &fp, sizeof(foot), "  -  isolated  -  ramfs: ");
-    a_append(foot, &fp, sizeof(foot), g_shm->has_ramfs ? "ok" : "off");
-    agfx_draw_text(&g_font_ui12, 24, body_h + 5, foot, g_th->text_secondary);
-
-    i32 lh = 17;
-    i32 vis = (body_h - 32) / lh;
-    if (vis < 1) vis = 1;
-    i32 end = (i32)g_line_count - g_scroll;
-    if (end < 0) end = 0;
-    i32 start = end - vis;
-    if (start < 0) start = 0;
-
-    i32 y = 10;
-    for (i32 i = start; i < end; i++) {
-        agfx_draw_text(&g_font_mono13, 14, y, g_lines[i].text, tag_col(g_lines[i].color));
-        y += lh;
+    TermPane *ap = mux_cur_pane();
+    if (ap && ap->ssh_sid >= 0) {
+        a_append(foot, &fp, sizeof(foot), "SSH ");
+        a_append(foot, &fp, sizeof(foot), ap->ssh_label);
+    } else {
+        a_append(foot, &fp, sizeof(foot), "PID ");
+        fp += a_fmt_u64(foot + fp, sizeof(foot) - fp, g_shm->app_pid);
+        a_append(foot, &fp, sizeof(foot), " - ramfs:");
+        a_append(foot, &fp, sizeof(foot), g_shm->has_ramfs ? "ok" : "off");
     }
-
-    /* Prompt line */
-    char prompt[48];
-    psh_prompt(&g_sh, prompt, sizeof(prompt));
-    i32 py = body_h - 24;
-    i32 px = agfx_draw_text(&g_font_mono13, 14, py, prompt, g_th->accent);
-    i32 cx = agfx_draw_textn(&g_font_mono13, px, py, g_input, g_cursor, g_th->text_primary);
-    if (g_cursor < g_in_len) {
-        agfx_draw_textn(&g_font_mono13, cx, py, g_input + g_cursor, g_in_len - g_cursor, g_th->text_primary);
-        if (g_blink_on) agfx_fill_rect(cx, py + 1, 2, 15, g_th->accent);
-    } else if (g_blink_on) {
-        agfx_fill_rect(cx + 2, py + 1, 7, 15, g_th->accent);
-    }
+    i32 fw = agfx_text_w(&g_font_ui12, foot);
+    if (sx + fw + 16 < w) agfx_draw_text(&g_font_ui12, w - fw - 10, body_h + 5, foot, g_th->text_muted);
 }
 
 static void term_input_clear(void) {
@@ -2145,6 +3266,173 @@ static void term_key(u32 key, u32 mods) {
             g_vi_active = false;
             g_vi.quit_requested = false;
             if (g_vi.status_msg[0]) push_line(g_vi.status_msg, g_vi.status_is_err ? 5 : 2);
+        }
+        return;
+    }
+
+    /* Tmux rename-window inline input */
+    if (g_mux && g_mux->rename_mode) {
+        if (key == OLIVE_KEY_ESC) { g_mux->rename_mode = false; return; }
+        if (key == '\n' || key == '\r') {
+            if (g_mux->rename_len > 0) {
+                a_strcpy(g_mux->wins[g_mux->active_win].name, g_mux->rename_buf, sizeof(g_mux->wins[0].name));
+            }
+            g_mux->rename_mode = false;
+            return;
+        }
+        if (key == '\b' || key == 127) {
+            if (g_mux->rename_len > 0) g_mux->rename_buf[--g_mux->rename_len] = 0;
+            return;
+        }
+        if (key >= 0x20 && key < 0x7F && g_mux->rename_len + 1 < sizeof(g_mux->rename_buf)) {
+            g_mux->rename_buf[g_mux->rename_len++] = (char)key;
+            g_mux->rename_buf[g_mux->rename_len] = 0;
+        }
+        return;
+    }
+
+    /* Tmux Ctrl+B prefix mode */
+    if (g_mux && g_mux->prefix_armed) {
+        g_mux->prefix_armed = false;
+        if (key == '%') { (void)mux_split_active(false); return; }
+        if (key == '"') { (void)mux_split_active(true); return; }
+        if (key == 'c') { (void)mux_new_window("shell"); return; }
+        if (key == 'n') { mux_cycle_win(1); return; }
+        if (key == 'p') { mux_cycle_win(-1); return; }
+        if (key >= '0' && key <= '3') { mux_select_win((i32)(key - '0')); return; }
+        if (key == 'o' || key == 'l' || key == 'j' || key == OLIVE_KEY_RIGHT || key == OLIVE_KEY_DOWN) {
+            mux_cycle_pane(1); return;
+        }
+        if (key == 'h' || key == 'k' || key == OLIVE_KEY_LEFT || key == OLIVE_KEY_UP) {
+            mux_cycle_pane(-1); return;
+        }
+        if (key == 'H' || key == 'K') { mux_resize_active(-8); return; }
+        if (key == 'L' || key == 'J') { mux_resize_active(8); return; }
+        if (key == 'z') { g_mux->wins[g_mux->active_win].zoomed = !g_mux->wins[g_mux->active_win].zoomed; return; }
+        if (key == 'x') { mux_kill_pane(g_cur_pane_idx); return; }
+        if (key == '&') { mux_kill_window(g_mux->active_win); return; }
+        if (key == ',') {
+            g_mux->rename_mode = true;
+            a_strcpy(g_mux->rename_buf, g_mux->wins[g_mux->active_win].name, sizeof(g_mux->rename_buf));
+            g_mux->rename_len = u_strlen(g_mux->rename_buf);
+            return;
+        }
+        if (key == '[') {
+            TermPane *cp = mux_cur_pane();
+            if (cp) { cp->copy_mode = true; cp->copy_row = g_line_count > 0 ? (i32)g_line_count - 1 : 0; }
+            return;
+        }
+        if (key == ']') { mux_paste_into_active(); return; }
+        if (key == '?') {
+            term_println_c("tmux (Ctrl+B): % vsplit | \" hsplit | c newwin | n/p/0-3 win | o pane | z zoom | x kill | , rename | [ copy | ] paste", 3);
+            return;
+        }
+    }
+    if (g_mux && (mods & OLIVE_MOD_CTRL) && (key == 'b' || key == 'B')) {
+        g_mux->prefix_armed = true;
+        return;
+    }
+
+    /* Tmux copy/scrollback mode */
+    TermPane *cp = mux_cur_pane();
+    if (cp && cp->copy_mode) {
+        if (key == 'q' || key == OLIVE_KEY_ESC) { cp->copy_mode = false; return; }
+        if ((key == 'k' || key == OLIVE_KEY_UP) && cp->copy_row > 0) { cp->copy_row--; return; }
+        if ((key == 'j' || key == OLIVE_KEY_DOWN) && cp->copy_row + 1 < (i32)g_line_count) { cp->copy_row++; return; }
+        if (key == 'g') { cp->copy_row = 0; return; }
+        if (key == 'G') { cp->copy_row = g_line_count > 0 ? (i32)g_line_count - 1 : 0; return; }
+        if (key == ' ' || key == '\n' || key == '\r') {
+            if (cp->copy_row >= 0 && cp->copy_row < (i32)g_line_count) {
+                a_strcpy(g_mux->paste_buf, g_lines[cp->copy_row].text, sizeof(g_mux->paste_buf));
+                app_toast("Yanked line to tmux buffer");
+            }
+            cp->copy_mode = false;
+            return;
+        }
+        return;
+    }
+
+    /* SSH interactive password / TOFU prompts */
+    if (g_ssh_prompt_pass) {
+        if (key == '\n' || key == '\r') {
+            g_input[g_in_len] = 0;
+            g_ssh_prompt_pass = false;
+            char pw[128]; a_strcpy(pw, g_input, sizeof(pw));
+            term_input_clear();
+            ssh_try_connect(g_ssh_pending_host, g_ssh_pending_port, g_ssh_pending_user,
+                            g_ssh_pending_key, pw, "", g_ssh_pending_strict);
+            for (volatile usize zi = 0; zi < sizeof(pw); zi++) ((volatile char *)pw)[zi] = 0;
+        } else if (key == '\b' || key == 127) {
+            if (g_in_len > 0) { g_input[--g_in_len] = 0; g_cursor = g_in_len; }
+        } else if ((mods & OLIVE_MOD_CTRL) && (key == 'c' || key == 'C')) {
+            g_ssh_prompt_pass = false; term_input_clear(); term_println_c("^C", 2);
+        } else if (key >= 0x20 && key < 0x7F && g_in_len + 1 < sizeof(g_input)) {
+            g_input[g_in_len++] = (char)key; g_input[g_in_len] = 0; g_cursor = g_in_len;
+        }
+        return;
+    }
+    if (g_ssh_prompt_tofu) {
+        if (key == '\n' || key == '\r') {
+            g_input[g_in_len] = 0;
+            g_ssh_prompt_tofu = false;
+            bool yes = (u_strcmp(g_input, "yes") == 0 || u_strcmp(g_input, "y") == 0);
+            term_input_clear();
+            if (yes) {
+                ssh_known_hosts_save(g_ssh_pending_host, g_ssh_pending_port,
+                                     g_ssh_pending_hk, g_ssh_pending_hk_len);
+                term_println_c("Host key saved to /home/.ssh/known_hosts", 1);
+                ssh_try_connect(g_ssh_pending_host, g_ssh_pending_port, g_ssh_pending_user,
+                                g_ssh_pending_key, NULL, "", 1);
+            } else {
+                term_println_c("Host key verification aborted.", 4);
+            }
+        } else if (key == '\b' || key == 127) {
+            if (g_in_len > 0) { g_input[--g_in_len] = 0; g_cursor = g_in_len; }
+        } else if (key >= 0x20 && key < 0x7F && g_in_len + 1 < sizeof(g_input)) {
+            g_input[g_in_len++] = (char)key; g_input[g_in_len] = 0; g_cursor = g_in_len;
+        }
+        return;
+    }
+
+    /* Live attached SSH pane pass-through */
+    if (cp && cp->ssh_sid >= 0 && g_ssh_va) {
+        u8 seq[8]; usize sl = 0;
+        if (cp->ssh_tilde_pending) {
+            cp->ssh_tilde_pending = false;
+            if (key == '.') {
+                (void)rpc_ssh_close((u32)cp->ssh_sid);
+                cp->ssh_sid = -1;
+                mux_update_tick();
+                term_println_c("Connection closed.", 3);
+                return;
+            }
+            seq[sl++] = '~';
+        }
+        if (cp->ssh_at_line_start && key == '~') {
+            cp->ssh_tilde_pending = true;
+            cp->ssh_at_line_start = false;
+            return;
+        }
+        if (key == '\n' || key == '\r') { seq[sl++] = '\r'; cp->ssh_at_line_start = true; }
+        else if (key == '\b' || key == 127) { seq[sl++] = 0x7F; cp->ssh_at_line_start = false; }
+        else if (key == OLIVE_KEY_TAB) { seq[sl++] = '\t'; cp->ssh_at_line_start = false; }
+        else if (key == OLIVE_KEY_UP) { seq[0] = 27; seq[1] = '['; seq[2] = 'A'; sl = 3; }
+        else if (key == OLIVE_KEY_DOWN) { seq[0] = 27; seq[1] = '['; seq[2] = 'B'; sl = 3; }
+        else if (key == OLIVE_KEY_RIGHT) { seq[0] = 27; seq[1] = '['; seq[2] = 'C'; sl = 3; }
+        else if (key == OLIVE_KEY_LEFT) { seq[0] = 27; seq[1] = '['; seq[2] = 'D'; sl = 3; }
+        else if ((mods & OLIVE_MOD_CTRL) && key >= 'a' && key <= 'z') { seq[sl++] = (u8)(key - 'a' + 1); }
+        else if ((mods & OLIVE_MOD_CTRL) && key >= 'A' && key <= 'Z') { seq[sl++] = (u8)(key - 'A' + 1); }
+        else if (key >= 0x20 && key < 0x7F) { seq[sl++] = (u8)key; cp->ssh_at_line_start = false; }
+        if (sl > 0) {
+            OliveSshIoMsg *io = &((OliveSshVmo *)g_ssh_va)->io;
+            a_memset(io, 0, sizeof(*io));
+            io->session_id = cp->ssh_sid;
+            io->tx_len = (u32)sl;
+            a_memcpy(io->tx_data, seq, sl);
+            if (rpc_ssh_io_vmo(g_ssh_vmo)) {
+                if (io->rx_len > 0) ssh_emit_bytes(io->rx_data, io->rx_len, false);
+                if (io->closed) { cp->ssh_sid = -1; mux_update_tick(); term_println_c("Connection closed.", 3); }
+            }
         }
         return;
     }
@@ -2216,9 +3504,12 @@ static void term_key(u32 key, u32 mods) {
         return;
     }
     if (key == '\n' || key == '\r') {
+        char cmd_copy[TERM_INPUT_MAX];
         g_input[g_in_len] = 0;
-        exec_cmd(g_input);
+        a_strcpy(cmd_copy, g_input, sizeof(cmd_copy));
         term_input_clear();
+        exec_cmd(cmd_copy);
+        for (volatile usize zi = 0; zi < sizeof(cmd_copy); zi++) ((volatile char *)cmd_copy)[zi] = 0;
     } else if (key == '\b' || key == 127) {
         if (g_cursor > 0) {
             for (usize i = g_cursor; i < g_in_len; i++) g_input[i - 1] = g_input[i];
@@ -2273,7 +3564,43 @@ static void term_scroll(i32 dy) {
     if (g_scroll > (i32)g_line_count) g_scroll = (i32)g_line_count;
 }
 
+static void term_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, u32 btn_code, bool pressed) {
+    (void)dx; (void)dy; (void)buttons; (void)btn_code;
+    if (!g_mux || g_vi_active || evt_type != OLIVE_EVT_MOUSE_BTN || !pressed) return;
+    if (y >= g_h - 24) {
+        for (i32 i = 0; i < TMUX_MAX_WINS; i++) {
+            if (g_mux->wins[i].used && x >= g_mux->tab_x0[i] && x <= g_mux->tab_x1[i]) {
+                mux_select_win(i);
+                return;
+            }
+        }
+        return;
+    }
+    for (i32 i = 0; i < TMUX_PANE_POOL; i++) {
+        if (g_mux->pane_visible[i] && apt_in(x, y, g_mux->pane_rects[i])) {
+            mux_switch_pane(i);
+            return;
+        }
+    }
+}
+
 static void term_tick(u64 now_ns) {
+    TermPane *p = mux_cur_pane();
+    if (p && p->ssh_sid >= 0 && g_ssh_va) {
+        OliveSshIoMsg *io = &((OliveSshVmo *)g_ssh_va)->io;
+        a_memset(io, 0, sizeof(*io));
+        io->session_id = p->ssh_sid;
+        if (rpc_ssh_io_vmo(g_ssh_vmo)) {
+            if (io->rx_len > 0) { ssh_emit_bytes(io->rx_data, io->rx_len, false); app_request_redraw(); }
+            if (io->rx_err_len > 0) { ssh_emit_bytes(io->rx_err, io->rx_err_len, true); app_request_redraw(); }
+            if (io->closed) {
+                p->ssh_sid = -1;
+                mux_update_tick();
+                term_println_c("Connection closed.", 3);
+                app_request_redraw();
+            }
+        }
+    }
     if (now_ns - g_last_blink >= 500000000ULL) {
         g_last_blink = now_ns;
         g_blink_on = !g_blink_on;
@@ -2285,6 +3612,7 @@ static const AppCallbacks g_cb = {
     .init = term_init,
     .draw = term_draw,
     .on_key = term_key,
+    .on_mouse = term_mouse,
     .on_scroll = term_scroll,
     .on_tick = term_tick,
     .on_close = term_on_close,

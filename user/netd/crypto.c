@@ -670,6 +670,85 @@ bool chacha20_poly1305_decrypt(const u8 key[32], const u8 nonce[12],
     return true;
 }
 
+static void ssh_seq_nonce(u32 seqno, u8 nonce[12]) {
+    n_memset(nonce, 0, 12);
+    put_be32(nonce + 8, seqno);
+}
+
+void aes128_ctr_xor(const u8 key[16], u8 iv[16],
+                    const u8 *in, usize len, u8 *out) {
+    u8 rk[176];
+    aes128_expand(key, rk);
+    usize off = 0;
+    while (off < len) {
+        u8 ks[16];
+        aes128_encrypt_block(rk, iv, ks);
+        for (int j = 15; j >= 0; j--) {
+            if (++iv[j] != 0) break;
+        }
+        usize take = len - off;
+        if (take > 16) take = 16;
+        for (usize i = 0; i < take; i++) out[off + i] = in[off + i] ^ ks[i];
+        off += take;
+    }
+}
+
+bool ssh_chacha20_poly1305_encrypt(const u8 k_main[32], const u8 k_hdr[32], u32 seqno,
+                                   const u8 *plain_body, usize body_len,
+                                   u8 *out_wire, usize *out_len) {
+    if (!k_main || !k_hdr || !plain_body || !out_wire || !out_len) return false;
+    u8 nonce[12], ks[64], otk[64];
+    ssh_seq_nonce(seqno, nonce);
+
+    u8 len_be[4];
+    put_be32(len_be, (u32)body_len);
+    chacha20_block(k_hdr, 0, nonce, ks);
+    for (int i = 0; i < 4; i++) out_wire[i] = len_be[i] ^ ks[i];
+
+    chacha20_block(k_main, 0, nonce, otk);
+    if (body_len > 0) chacha20_xor(k_main, 1, nonce, plain_body, body_len, out_wire + 4);
+
+    Poly1305Ctx p;
+    poly_init(&p, otk);
+    poly_update(&p, out_wire, 4 + body_len);
+    poly_finish(&p, out_wire + 4 + body_len);
+    *out_len = 4 + body_len + 16;
+    return true;
+}
+
+bool ssh_chacha20_poly1305_decrypt_len(const u8 k_hdr[32], u32 seqno,
+                                       const u8 enc_len[4], u32 *out_pkt_len) {
+    if (!k_hdr || !enc_len || !out_pkt_len) return false;
+    u8 nonce[12], ks[64], len_be[4];
+    ssh_seq_nonce(seqno, nonce);
+    chacha20_block(k_hdr, 0, nonce, ks);
+    for (int i = 0; i < 4; i++) len_be[i] = enc_len[i] ^ ks[i];
+    *out_pkt_len = be32(len_be);
+    return true;
+}
+
+bool ssh_chacha20_poly1305_decrypt_body(const u8 k_main[32], u32 seqno,
+                                        const u8 enc_len[4], const u8 *enc_body,
+                                        usize body_len, const u8 tag[16],
+                                        u8 *plain_out) {
+    if (!k_main || !enc_len || !tag || (body_len > 0 && (!enc_body || !plain_out))) return false;
+    u8 nonce[12], otk[64], exp_tag[16];
+    ssh_seq_nonce(seqno, nonce);
+    chacha20_block(k_main, 0, nonce, otk);
+
+    Poly1305Ctx p;
+    poly_init(&p, otk);
+    poly_update(&p, enc_len, 4);
+    if (body_len > 0) poly_update(&p, enc_body, body_len);
+    poly_finish(&p, exp_tag);
+
+    u8 diff = 0;
+    for (int i = 0; i < 16; i++) diff |= (u8)(exp_tag[i] ^ tag[i]);
+    if (diff != 0) return false;
+    if (body_len > 0) chacha20_xor(k_main, 1, nonce, enc_body, body_len, plain_out);
+    return true;
+}
+
 /* ================= SHA-512 & SHA-384 (FIPS 180-4) ================= */
 
 static inline u64 rotr64(u64 x, u64 n) { return (x >> n) | (x << (64 - n)); }
@@ -1615,6 +1694,111 @@ bool ed25519_verify(const u8 pub[32], const u8 *msg, usize msg_len,
     return n_memcmp(y_out, sig, 32) == 0;
 }
 
+static void ed_encode_point(u8 out[32], const gf p[4]) {
+    gf zinv, tx, ty;
+    gf_inv(zinv, p[2]);
+    gf_mul(tx, p[0], zinv);
+    gf_mul(ty, p[1], zinv);
+    u8 xb[32];
+    pack25519(xb, tx);
+    pack25519(out, ty);
+    out[31] ^= (u8)((xb[0] & 1) << 7);
+}
+
+static void ed_reduce_scalar_64(u8 out[32], const i64 x_in[64]) {
+    i64 x[64];
+    for (int i = 0; i < 64; i++) x[i] = x_in[i];
+    static const i64 Lbytes[32] = {
+        0xed,0xd3,0xf5,0x5c,0x1a,0x63,0x12,0x58,
+        0xd6,0x9c,0xf7,0xa2,0xde,0xf9,0xde,0x14,
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x10
+    };
+    for (int i = 63; i >= 32; i--) {
+        i64 carry = 0;
+        for (int j = i - 32; j < i - 12; j++) {
+            x[j] += carry - 16 * x[i] * Lbytes[j - (i - 32)];
+            carry = (x[j] + 128) >> 8;
+            x[j] -= carry * 256;
+        }
+        x[i - 12] += carry;
+        x[i] = 0;
+    }
+    i64 carry = 0;
+    for (int j = 0; j < 32; j++) {
+        x[j] += carry - (x[31] >> 4) * Lbytes[j];
+        carry = x[j] >> 8;
+        x[j] &= 255;
+    }
+    for (int j = 0; j < 32; j++) x[j] -= carry * Lbytes[j];
+    for (int i = 0; i < 32; i++) {
+        x[i + 1] += x[i] >> 8;
+        out[i] = (u8)(x[i] & 255);
+    }
+}
+
+void ed25519_pubkey(const u8 seed[32], u8 pub[32]) {
+    u8 az[64];
+    sha512_oneshot(seed, 32, az);
+    az[0] &= 248;
+    az[31] &= 127;
+    az[31] |= 64;
+    gf p[4];
+    ed_scalarbase(p, az);
+    ed_encode_point(pub, p);
+}
+
+void ed25519_sign(const u8 seed[32], const u8 pub[32],
+                  const u8 *msg, usize msg_len, u8 sig[64]) {
+    u8 az[64];
+    sha512_oneshot(seed, 32, az);
+    az[0] &= 248;
+    az[31] &= 127;
+    az[31] |= 64;
+
+    Sha512Ctx sc;
+    sha512_init(&sc);
+    sha512_update(&sc, az + 32, 32);
+    if (msg_len > 0) sha512_update(&sc, msg, msg_len);
+    u8 hr[64], r[32];
+    sha512_final(&sc, hr);
+    ed_modL(r, hr);
+
+    gf R[4];
+    ed_scalarbase(R, r);
+    ed_encode_point(sig, R);
+
+    sha512_init(&sc);
+    sha512_update(&sc, sig, 32);
+    sha512_update(&sc, pub, 32);
+    if (msg_len > 0) sha512_update(&sc, msg, msg_len);
+    u8 hk[64], k[32];
+    sha512_final(&sc, hk);
+    ed_modL(k, hk);
+
+    i64 x[64];
+    for (int i = 0; i < 64; i++) x[i] = 0;
+    for (int i = 0; i < 32; i++) x[i] = (i64)r[i];
+    for (int i = 0; i < 32; i++) {
+        for (int j = 0; j < 32; j++) {
+            x[i + j] += (i64)k[i] * (i64)az[j];
+        }
+    }
+    ed_reduce_scalar_64(sig + 32, x);
+    /* Canonicalize if S >= L */
+    u64 sl[4];
+    n_memset(sl, 0, sizeof(sl));
+    for (int i = 0; i < 32; i++) sl[i >> 3] |= ((u64)sig[32 + i]) << ((i & 7) * 8);
+    if (bn_cmp(sl, g_ed_L, 4) >= 0) {
+        u64 borrow = 0;
+        for (int i = 0; i < 4; i++) {
+            u64 d = sl[i] - g_ed_L[i] - borrow;
+            borrow = (sl[i] < g_ed_L[i] + borrow) ? 1ULL : 0ULL;
+            sl[i] = d;
+        }
+        for (int i = 0; i < 32; i++) sig[32 + i] = (u8)(sl[i >> 3] >> ((i & 7) * 8));
+    }
+}
+
 /* ================= Startup Crypto Self-Tests ================= */
 
 bool crypto_selftest(void) {
@@ -1697,6 +1881,35 @@ bool crypto_selftest(void) {
     bool bad_ok = ed25519_verify(ed_pub, NULL, 0, ed_sig);
     ed_sig[0] ^= 1;
     if (bad_ok) return false;
+
+    /* 5b. Ed25519 RFC 8032 TEST 1 keygen + sign exact match */
+    static const u8 ed_seed[32] = {
+        0x9d,0x61,0xb1,0x9d,0xef,0xfd,0x5a,0x60,0xba,0x84,0x4a,0xf4,0x92,0xec,0x2c,0xc4,
+        0x44,0x49,0xc5,0x69,0x7b,0x32,0x69,0x19,0x70,0x3b,0xac,0x03,0x1c,0xae,0x7f,0x60,
+    };
+    u8 gen_pub[32], gen_sig[64];
+    ed25519_pubkey(ed_seed, gen_pub);
+    if (n_memcmp(gen_pub, ed_pub, 32) != 0) return false;
+    ed25519_sign(ed_seed, gen_pub, NULL, 0, gen_sig);
+    if (n_memcmp(gen_sig, ed_sig, 64) != 0) return false;
+
+    /* 6. SSH chacha20-poly1305@openssh.com & aes128_ctr_xor roundtrip + tamper */
+    u8 km[32], kh[32], swire[64], sdec[32];
+    n_memset(km, 0x11, 32); n_memset(kh, 0x22, 32);
+    usize swlen = 0; u32 declen = 0;
+    if (!ssh_chacha20_poly1305_encrypt(km, kh, 7, msg, mlen, swire, &swlen)) return false;
+    if (swlen != 4 + mlen + 16) return false;
+    if (!ssh_chacha20_poly1305_decrypt_len(kh, 7, swire, &declen) || declen != mlen) return false;
+    if (!ssh_chacha20_poly1305_decrypt_body(km, 7, swire, swire + 4, mlen, swire + 4 + mlen, sdec)) return false;
+    if (n_memcmp(sdec, msg, mlen) != 0) return false;
+    swire[4 + mlen] ^= 0x01;
+    if (ssh_chacha20_poly1305_decrypt_body(km, 7, swire, swire + 4, mlen, swire + 4 + mlen, sdec)) return false;
+
+    u8 iv1[16], iv2[16];
+    n_memset(iv1, 0xFF, 16); n_memset(iv2, 0xFF, 16);
+    aes128_ctr_xor(k16, iv1, msg, mlen, ct);
+    aes128_ctr_xor(k16, iv2, ct, mlen, pt);
+    if (n_memcmp(pt, msg, mlen) != 0) return false;
 
     return true;
 }

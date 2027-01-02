@@ -216,8 +216,21 @@ typedef struct PosixShell {
     PshFrame frames[PSH_MAX_DEPTH];
 } PosixShell;
 
+/* Per-pane serializable session state for tmux multiplexing */
+typedef struct {
+    PshVar   vars[PSH_MAX_VARS];
+    PshAlias aliases[PSH_MAX_ALIASES];
+    PshFunc  funcs[PSH_MAX_FUNCS];
+    char     cwd[PSH_MAX_PATH];
+    char     oldpwd[PSH_MAX_PATH];
+    i32      last_status;
+    u32      opts;
+} PshSessionState;
+
 /* Public API */
 void  psh_init(PosixShell *sh, const PosixShOps *ops);
+void  psh_state_save(const PosixShell *sh, PshSessionState *dst);
+void  psh_state_load(PosixShell *sh, const PshSessionState *src);
 i32   psh_exec(PosixShell *sh, const char *line);
 void  psh_prompt(const PosixShell *sh, char *out, usize cap);
 void  psh_hist_push(PosixShell *sh, const char *line);
