@@ -219,7 +219,34 @@ static void calc_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type, 
 }
 
 static void calc_key(u32 key, u32 mods) {
-    (void)mods;
+    if (mods & OLIVE_MOD_CTRL) {
+        if (key == 'c' || key == 'C') {
+            usize dl = u_strlen(g_disp);
+            if (dl > 0 && rpc_clip_set(g_disp, dl, "text/plain", 0U) == OLIVE_OK) {
+                app_toast("Copied result");
+            }
+            return;
+        }
+        if (key == 'v' || key == 'V') {
+            char pbuf[64];
+            u32 flags = 0U, seq = 0U;
+            i64 n = rpc_clip_get(pbuf, sizeof(pbuf), NULL, 0, &flags, &seq);
+            if (n > 0) {
+                press_key("AC");
+                for (i64 i = 0; i < n; i++) {
+                    char ch = pbuf[i];
+                    if ((ch >= '0' && ch <= '9') || ch == '.') {
+                        char s[2] = { ch, 0 };
+                        press_key(s);
+                    } else if (ch == '-' && i == 0) {
+                        press_key("+/-");
+                    }
+                }
+                if (flags & OLIVE_CLIP_FLAG_SENSITIVE) clip_scrub_mem(pbuf, (usize)n);
+            }
+            return;
+        }
+    }
     if (key >= '0' && key <= '9') { char s[2] = { (char)key, 0 }; press_key(s); }
     else if (key == '.') press_key(".");
     else if (key == '+') press_key("+");

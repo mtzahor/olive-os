@@ -2,6 +2,7 @@
 
 #include <olive/types.h>
 #include <olive/ramfs.h>
+#include <olive/clipboard.h>
 #include <olive/storage.h>
 #include <olive/syscall.h>
 #include <olive/time_tz.h>
@@ -167,6 +168,14 @@ typedef struct {
                             const char *prev_arg, const char *prefix,
                             void (*add_item)(void *add_ctx, const char *text, bool is_dir, bool add_space),
                             void *add_ctx);
+
+    /* Optional system clipboard callbacks (compositor-brokered in GUI, local in headless shell) */
+    i64  (*clip_set)(void *ctx, const char *data, usize len, const char *mime, u32 flags);
+    i64  (*clip_get)(void *ctx, u32 idx, char *out, usize cap, char *mime_out, usize mime_cap, u32 *out_flags, u32 *out_seq);
+    i64  (*clip_clear)(void *ctx, bool all_history);
+    i32  (*clip_list)(void *ctx, OliveClipMeta *out, i32 max_items);
+    i64  (*clip_select)(void *ctx, u32 idx, u32 action);
+    bool (*clip_info)(void *ctx, u32 *out_seq, u32 *out_count, u32 *out_len);
 } PosixShOps;
 
 typedef struct PosixShell {

@@ -194,6 +194,29 @@ static const ManPage g_man_pages[] = {
         "rmdir(1), mkdir(1)"
     },
     {
+        "clip", "pbcopy pbpaste", 1,
+        "manage the Olive OS system clipboard and history",
+        "clip [list|info|get [idx]|set [-s] [-m mime] [text...]|select|pin|delete|clear [-a]]\n"
+        "pbcopy [-s] [-m mime] [-c] [text...]\n"
+        "pbpaste [idx]",
+        "Interacts with the compositor-brokered system clipboard (16-entry history,\n"
+        "8 KiB max entry, MIME sanitization, pinning, deduplication, and 30s TTL\n"
+        "with zero-scrubbing for sensitive items). Only the focused GUI window can\n"
+        "read, write, list, select, or clear clipboard entries; unfocused apps get\n"
+        "permission denied. 'clip info' exposes only sequence, count, and length.\n"
+        "Press Alt+V in the desktop to toggle the clipboard history menu.",
+        "-s        Mark item sensitive (masked preview, unpinnable, 30s auto-wipe)\n"
+        "-m mime   Set MIME type (e.g. text/plain, text/html, text/uri-list)\n"
+        "-c        Clear entire clipboard history (pbcopy)\n"
+        "-a        Clear all history entries (clip clear)",
+        "printf 'hello' | pbcopy && pbpaste\n"
+        "clip set -m text/html '<b>hi</b>'\n"
+        "clip set -s 'secret-token'\n"
+        "clip list\n"
+        "clip select 1 && pbpaste",
+        "tmux(1), vi(1)"
+    },
+    {
         "cat", NULL, 1,
         "concatenate and print files",
         "cat [-nbEs] [file...]",

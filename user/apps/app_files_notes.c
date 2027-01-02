@@ -848,6 +848,8 @@ static void f_copy_clip(bool is_cut) {
     g_fs->clip.src_vol = t->src_vol;
     a_strcpy(g_fs->clip.full_path, it->full_path, sizeof(g_fs->clip.full_path));
     a_strcpy(g_fs->clip.name, it->name, sizeof(g_fs->clip.name));
+    usize pl = u_strlen(it->full_path);
+    if (pl > 0) (void)rpc_clip_set(it->full_path, pl, "text/uri-list", 0U);
     app_toast(is_cut ? "Cut to clipboard" : "Copied to clipboard");
 }
 
@@ -1622,7 +1624,18 @@ static void files_key(u32 key, u32 mods) {
             if (g_fs->item_cnt > 0) f_open_prompt(FILES_PROMPT_RENAME, g_fs->items[t->sel].name);
             return;
         }
-        if (key == 'c' || key == 'C') { f_copy_clip(false); return; }
+        if (key == 'c' || key == 'C') {
+            if ((mods & OLIVE_MOD_SHIFT) && g_fs->item_cnt > 0 && t->sel >= 0 && t->sel < g_fs->item_cnt) {
+                const char *fp = g_fs->items[t->sel].full_path;
+                usize fpl = u_strlen(fp);
+                if (fpl > 0 && rpc_clip_set(fp, fpl, "text/plain", 0U) == OLIVE_OK) {
+                    app_toast("Copied path");
+                }
+                return;
+            }
+            f_copy_clip(false);
+            return;
+        }
         if (key == 'x' || key == 'X') { f_copy_clip(true); return; }
         if (key == 'v' || key == 'V') { (void)f_paste_clip(); return; }
         if (key == 'h' || key == 'H') { t->show_hidden = !t->show_hidden; f_refresh(); return; }
@@ -1838,6 +1851,66 @@ static char g_note_name[64] = "NOTES.TXT";
 static char g_note_buf[NOTE_CAP];
 static usize g_note_len = 0;
 static bool g_note_dirty = false;
+static usize g_note_cur = 0;
+static isize g_note_sel_a = -1;
+static isize g_note_sel_b = -1;
+static char g_note_clip_tmp[NOTE_CAP];
+
+static void notes_sel_clear(void) { g_note_sel_a = -1; g_note_sel_b = -1; }
+static bool notes_has_sel(void) {
+    return g_note_sel_a >= 0 && g_note_sel_b >= 0 && g_note_sel_a != g_note_sel_b;
+}
+static void notes_sel_bounds(usize *out_a, usize *out_b) {
+    isize a = g_note_sel_a, b = g_note_sel_b;
+    if (a > b) { isize t = a; a = b; b = t; }
+    if (a < 0) a = 0;
+    if ((usize)b > g_note_len) b = (isize)g_note_len;
+    *out_a = (usize)a;
+    *out_b = (usize)b;
+}
+static void notes_copy(bool cut) {
+    usize a = 0, b = g_note_len;
+    if (notes_has_sel()) notes_sel_bounds(&a, &b);
+    if (b <= a) return;
+    if (rpc_clip_set(g_note_buf + a, b - a, "text/plain", 0U) == OLIVE_OK) {
+        app_toast(cut ? "Cut to clipboard" : "Copied to clipboard");
+    }
+    if (cut) {
+        usize rem = g_note_len - b;
+        for (usize i = 0; i < rem; i++) g_note_buf[a + i] = g_note_buf[b + i];
+        g_note_len = a + rem;
+        g_note_buf[g_note_len] = 0;
+        g_note_cur = a;
+        notes_sel_clear();
+        g_note_dirty = true;
+    }
+}
+static void notes_paste(void) {
+    u32 flags = 0U, seq = 0U;
+    i64 got = rpc_clip_get(g_note_clip_tmp, sizeof(g_note_clip_tmp), NULL, 0, &flags, &seq);
+    if (got <= 0) return;
+    if (notes_has_sel()) {
+        usize a = 0, b = 0; notes_sel_bounds(&a, &b);
+        usize rem = g_note_len - b;
+        for (usize i = 0; i < rem; i++) g_note_buf[a + i] = g_note_buf[b + i];
+        g_note_len = a + rem;
+        g_note_buf[g_note_len] = 0;
+        g_note_cur = a;
+        notes_sel_clear();
+    }
+    usize ins = (usize)got;
+    if (g_note_len + ins >= NOTE_CAP) ins = NOTE_CAP - 1 - g_note_len;
+    if (ins > 0) {
+        if (g_note_cur > g_note_len) g_note_cur = g_note_len;
+        for (usize i = g_note_len; i > g_note_cur; i--) g_note_buf[i + ins - 1] = g_note_buf[i - 1];
+        a_memcpy(g_note_buf + g_note_cur, g_note_clip_tmp, ins);
+        g_note_len += ins;
+        g_note_cur += ins;
+        g_note_buf[g_note_len] = 0;
+        g_note_dirty = true;
+    }
+    if (flags & OLIVE_CLIP_FLAG_SENSITIVE) clip_scrub_mem(g_note_clip_tmp, (usize)got);
+}
 
 static bool notes_parse_disk_target(const char *name, u32 *out_vol, const char **out_sub) {
     if (!name || name[0] != 'v' || name[1] < '0' || name[1] > '9' || name[2] != ':') return false;
@@ -1868,22 +1941,49 @@ static void notes_init(void) {
     const char *def = "Welcome to Olive OS Notes.\n\nThis editor runs in its own isolated Ring 3 process!\nPress Ctrl+S or click Save to persist to RAMFS.\n";
     a_strcpy(g_note_buf, def, NOTE_CAP);
     g_note_len = u_strlen(g_note_buf);
+    g_note_cur = g_note_len;
+    notes_sel_clear();
     g_note_dirty = false;
     app_set_tick(0);
 }
 
 static void notes_open_file(const char *name, const char *content, u32 len) {
     if (name && name[0]) {
+        if (u_strcmp(name, "selftest") == 0) {
+            char in_buf[128]; in_buf[0] = 0;
+            u32 flags = 0U, seq = 0U;
+            i64 got = rpc_clip_get(in_buf, sizeof(in_buf), NULL, 0, &flags, &seq);
+            static const char k_out[] = "notes-to-term-clip";
+            i64 wrc = rpc_clip_set(k_out, sizeof(k_out) - 1, "text/plain", 0U);
+            char rb[64]; rb[0] = 0;
+            i64 rbn = rpc_clip_get(rb, sizeof(rb), NULL, 0, &flags, &seq);
+            if (got >= 0 && wrc == OLIVE_OK && rbn == (i64)(sizeof(k_out) - 1) && u_strcmp(rb, k_out) == 0) {
+                char msg[192]; usize mp = 0;
+                a_append(msg, &mp, sizeof(msg), "[NOTES] Clipboard selftest PASS (in=");
+                a_append(msg, &mp, sizeof(msg), in_buf);
+                a_append(msg, &mp, sizeof(msg), " out=");
+                a_append(msg, &mp, sizeof(msg), rb);
+                a_append(msg, &mp, sizeof(msg), ")\n");
+                u_print(msg);
+            } else {
+                u_print("[NOTES] Clipboard selftest FAIL\n");
+            }
+            return;
+        }
         if (len > 0 && content) {
             a_strcpy(g_note_name, name, sizeof(g_note_name));
             usize n = len < NOTE_CAP - 1 ? len : NOTE_CAP - 1;
             a_memcpy(g_note_buf, content, n);
             g_note_buf[n] = 0;
             g_note_len = n;
+            g_note_cur = n;
+            notes_sel_clear();
             g_note_dirty = false;
             app_send_action(ACT_SET_SUBTITLE, 0, g_note_name);
         } else {
             notes_load(name);
+            g_note_cur = g_note_len;
+            notes_sel_clear();
         }
     }
 }
@@ -1916,6 +2016,8 @@ static void notes_draw(i32 w, i32 h) {
     a_append(hdr, &hp, sizeof(hdr), g_note_name);
     if (g_note_dirty) a_append(hdr, &hp, sizeof(hdr), " *");
     agfx_draw_text(&g_font_ui14, 16, 12, hdr, g_th->text_primary);
+    aui_button((ARect){ w - 296, 7, 60, 28 }, "Copy", false, false);
+    aui_button((ARect){ w - 230, 7, 62, 28 }, "Paste", false, false);
     aui_button((ARect){ w - 160, 7, 70, 28 }, "Clear", false, false);
     aui_button((ARect){ w - 82, 7, 68, 28 }, "Save", true, false);
 
@@ -1929,15 +2031,27 @@ static void notes_draw(i32 w, i32 h) {
         if (c == ' ' || c == '\n' || c == '\t') in_w = false;
         else if (!in_w) { in_w = true; words++; }
     }
+    bool has_sel = notes_has_sel();
+    usize sa = 0, sb = 0;
+    if (has_sel) notes_sel_bounds(&sa, &sb);
     while (y + 18 < h - 34) {
         const char *nl = p;
         while (*nl && *nl != '\n') nl++;
-        agfx_draw_textn(&g_font_mono13, 18, y, p, (usize)(nl - p), g_th->text_primary);
-        if (!*nl) {
-            i32 cx = 18 + agfx_text_wn(&g_font_mono13, p, (usize)(nl - p));
-            agfx_fill_rect(cx + 1, y + 1, 2, 16, g_th->accent);
-            break;
+        usize ls = (usize)(p - g_note_buf);
+        usize le = (usize)(nl - g_note_buf);
+        if (has_sel && sb > ls && sa < le) {
+            usize hs = sa > ls ? sa : ls;
+            usize he = sb < le ? sb : le;
+            i32 sx0 = 18 + agfx_text_wn(&g_font_mono13, p, hs - ls);
+            i32 sx1 = 18 + agfx_text_wn(&g_font_mono13, p, he - ls);
+            agfx_fill_rect(sx0, y - 1, sx1 > sx0 ? (sx1 - sx0) : 4, 17, g_th->accent_soft);
         }
+        agfx_draw_textn(&g_font_mono13, 18, y, p, (usize)(nl - p), g_th->text_primary);
+        if (g_note_cur >= ls && g_note_cur <= le) {
+            i32 cx = 18 + agfx_text_wn(&g_font_mono13, p, g_note_cur - ls);
+            agfx_fill_rect(cx + 1, y + 1, 2, 16, g_th->accent);
+        }
+        if (!*nl) break;
         y += 20;
         p = nl + 1;
     }
@@ -1956,15 +2070,45 @@ static void notes_draw(i32 w, i32 h) {
 }
 
 static void notes_key(u32 key, u32 mods) {
-    if ((mods & OLIVE_MOD_CTRL) && (key == 's' || key == 'S')) { notes_save(); return; }
+    if (mods & OLIVE_MOD_CTRL) {
+        if (key == 's' || key == 'S') { notes_save(); return; }
+        if (key == 'a' || key == 'A') { g_note_sel_a = 0; g_note_sel_b = (isize)g_note_len; g_note_cur = g_note_len; return; }
+        if (key == 'c' || key == 'C') { notes_copy(false); return; }
+        if (key == 'x' || key == 'X') { notes_copy(true); return; }
+        if (key == 'v' || key == 'V') { notes_paste(); return; }
+        return;
+    }
+    if (key == OLIVE_KEY_LEFT) { if (g_note_cur > 0) g_note_cur--; notes_sel_clear(); return; }
+    if (key == OLIVE_KEY_RIGHT) { if (g_note_cur < g_note_len) g_note_cur++; notes_sel_clear(); return; }
+    if (key == OLIVE_KEY_HOME) { g_note_cur = 0; notes_sel_clear(); return; }
+    if (key == OLIVE_KEY_END) { g_note_cur = g_note_len; notes_sel_clear(); return; }
     if (key == '\b' || key == 127) {
-        if (g_note_len > 0) { g_note_buf[--g_note_len] = 0; g_note_dirty = true; }
-    } else if (key == '\n' || key == '\r') {
-        if (g_note_len + 1 < NOTE_CAP) { g_note_buf[g_note_len++] = '\n'; g_note_buf[g_note_len] = 0; g_note_dirty = true; }
-    } else if (key >= 0x20 && key < 0x7F && g_note_len + 1 < NOTE_CAP) {
-        g_note_buf[g_note_len++] = (char)key;
-        g_note_buf[g_note_len] = 0;
-        g_note_dirty = true;
+        if (notes_has_sel()) {
+            usize a = 0, b = 0; notes_sel_bounds(&a, &b);
+            usize rem = g_note_len - b;
+            for (usize i = 0; i < rem; i++) g_note_buf[a + i] = g_note_buf[b + i];
+            g_note_len = a + rem; g_note_buf[g_note_len] = 0; g_note_cur = a;
+            notes_sel_clear(); g_note_dirty = true;
+        } else if (g_note_cur > 0) {
+            for (usize i = g_note_cur - 1; i + 1 < g_note_len; i++) g_note_buf[i] = g_note_buf[i + 1];
+            g_note_len--; g_note_cur--; g_note_buf[g_note_len] = 0; g_note_dirty = true;
+        }
+    } else if (key == '\n' || key == '\r' || (key >= 0x20 && key < 0x7F)) {
+        char ch = (key == '\n' || key == '\r') ? '\n' : (char)key;
+        if (notes_has_sel()) {
+            usize a = 0, b = 0; notes_sel_bounds(&a, &b);
+            usize rem = g_note_len - b;
+            for (usize i = 0; i < rem; i++) g_note_buf[a + i] = g_note_buf[b + i];
+            g_note_len = a + rem; g_note_cur = a; notes_sel_clear();
+        }
+        if (g_note_len + 1 < NOTE_CAP) {
+            if (g_note_cur > g_note_len) g_note_cur = g_note_len;
+            for (usize i = g_note_len; i > g_note_cur; i--) g_note_buf[i] = g_note_buf[i - 1];
+            g_note_buf[g_note_cur++] = ch;
+            g_note_len++;
+            g_note_buf[g_note_len] = 0;
+            g_note_dirty = true;
+        }
     }
 }
 
@@ -1972,7 +2116,9 @@ static void notes_mouse(i32 x, i32 y, i32 dx, i32 dy, u32 buttons, u32 evt_type,
     (void)dx; (void)dy; (void)buttons; (void)btn_code;
     if (evt_type != OLIVE_EVT_MOUSE_BTN || !pressed) return;
     if (apt_in(x, y, (ARect){ g_w - 82, 7, 68, 28 })) notes_save();
-    else if (apt_in(x, y, (ARect){ g_w - 160, 7, 70, 28 })) { g_note_buf[0] = 0; g_note_len = 0; g_note_dirty = true; }
+    else if (apt_in(x, y, (ARect){ g_w - 160, 7, 70, 28 })) { g_note_buf[0] = 0; g_note_len = 0; g_note_cur = 0; notes_sel_clear(); g_note_dirty = true; }
+    else if (apt_in(x, y, (ARect){ g_w - 230, 7, 62, 28 })) notes_paste();
+    else if (apt_in(x, y, (ARect){ g_w - 296, 7, 60, 28 })) notes_copy(false);
 }
 
 static const AppCallbacks g_notes_cb = {

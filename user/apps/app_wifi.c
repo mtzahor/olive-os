@@ -1061,6 +1061,35 @@ static void wifi_key(u32 key, u32 mods) {
         do_scan();
         return;
     }
+    if ((mods & OLIVE_MOD_CTRL) && (key == 'c' || key == 'C')) {
+        if (g_tab == WIFI_TAB_MANUAL && g_focus_field == 0) {
+            if (g_in_ssid_len > 0 && rpc_clip_set(g_in_ssid, g_in_ssid_len, "text/plain", 0U) == OLIVE_OK) {
+                app_toast("Copied SSID");
+            }
+        } else {
+            app_toast("Cannot copy password");
+        }
+        return;
+    }
+    if ((mods & OLIVE_MOD_CTRL) && (key == 'v' || key == 'V')) {
+        char *buf = (g_tab == WIFI_TAB_MANUAL && g_focus_field == 0) ? g_in_ssid : g_in_pass;
+        usize *len = (g_tab == WIFI_TAB_MANUAL && g_focus_field == 0) ? &g_in_ssid_len : &g_in_pass_len;
+        usize cap = (g_tab == WIFI_TAB_MANUAL && g_focus_field == 0) ? sizeof(g_in_ssid) : sizeof(g_in_pass);
+        char pbuf[128];
+        u32 flags = 0U, seq = 0U;
+        i64 n = rpc_clip_get(pbuf, sizeof(pbuf), NULL, 0, &flags, &seq);
+        if (n > 0) {
+            for (i64 i = 0; i < n && *len + 1 < cap; i++) {
+                char ch = pbuf[i];
+                if (ch >= 0x20 && ch < 0x7F) {
+                    buf[(*len)++] = ch;
+                    buf[*len] = 0;
+                }
+            }
+            clip_scrub_mem(pbuf, sizeof(pbuf));
+        }
+        return;
+    }
     if (key == OLIVE_KEY_UP && g_tab != WIFI_TAB_MANUAL) {
         if (g_tab == WIFI_TAB_NEARBY && g_ap_count > 0) {
             if (g_sel_ap > 0) g_sel_ap--;

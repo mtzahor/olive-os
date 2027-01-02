@@ -1001,6 +1001,9 @@ static void js_lex_next(JsVm *vm) {
         if (kw == JT_IDENT) {
             vm->tok_off = js_str_intern(vm, s + st, il);
             vm->tok_len = (u32)il;
+        } else {
+            vm->tok_off = (u32)st;
+            vm->tok_len = (u32)il;
         }
         vm->pos = i;
         return;
@@ -1341,6 +1344,9 @@ static i16 parse_postfix(JsVm *vm) {
                 if (vm->tok == JT_IDENT || (vm->tok >= JT_VAR && vm->tok <= JT_UNDEFINED)) {
                     if (vm->tok == JT_IDENT) {
                         vm->ast[m].str_off = vm->tok_off;
+                        vm->ast[m].str_len = vm->tok_len;
+                    } else if (vm->tok_off + vm->tok_len <= vm->src_len) {
+                        vm->ast[m].str_off = js_str_intern(vm, vm->src + vm->tok_off, vm->tok_len);
                         vm->ast[m].str_len = vm->tok_len;
                     }
                     js_lex_next(vm);

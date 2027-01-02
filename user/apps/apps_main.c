@@ -480,6 +480,83 @@ i64 rpc_time_set_wall(u64 unix_sec) {
     return rep.status;
 }
 
+static void rpc_scrub_buf(usize n) {
+    if (n > OLIVE_RPC_BUF_SZ) n = OLIVE_RPC_BUF_SZ;
+    volatile u8 *vp = (volatile u8 *)g_shm->rpc_buf;
+    for (usize i = 0; i < n; i++) vp[i] = 0;
+}
+
+i64 rpc_clip_set(const char *data, usize len, const char *mime, u32 flags) {
+    if (!g_shm || !data || len == 0) return OLIVE_ERR_INVAL;
+    if (len > OLIVE_CLIP_MAX_DATA) len = OLIVE_CLIP_MAX_DATA;
+    if (len > OLIVE_RPC_BUF_SZ) len = OLIVE_RPC_BUF_SZ;
+    a_memcpy(g_shm->rpc_buf, data, len);
+    g_shm->rpc_len = (u32)len;
+    WmRpcRepPayload rep;
+    bool ok = rpc_call_mode(RPC_CLIP_SET, (mime && mime[0]) ? mime : "text/plain", (u32)len, flags, 0, &rep);
+    if (flags & OLIVE_CLIP_FLAG_SENSITIVE) rpc_scrub_buf(len);
+    if (!ok) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+i64 rpc_clip_get_idx(u32 idx, char *out, usize cap, char *mime_out, usize mime_cap, u32 *out_flags, u32 *out_seq) {
+    if (!g_shm) return OLIVE_ERR_CLOSED;
+    WmRpcRepPayload rep;
+    if (!rpc_call_mode(RPC_CLIP_GET, NULL, idx, 0, 0, &rep)) return OLIVE_ERR_CLOSED;
+    if (rep.status != OLIVE_OK) return rep.status;
+    usize n = rep.len;
+    if (n > OLIVE_RPC_BUF_SZ) n = OLIVE_RPC_BUF_SZ;
+    if (mime_out && mime_cap > 0) a_strcpy(mime_out, rep.err, mime_cap);
+    if (out_flags) *out_flags = rep.v1;
+    if (out_seq) *out_seq = rep.v0;
+    usize ret = n;
+    if (out && cap > 0) {
+        usize copy = n < (cap - 1) ? n : (cap - 1);
+        if (copy > 0) a_memcpy(out, g_shm->rpc_buf, copy);
+        out[copy] = 0;
+        ret = copy;
+    }
+    if (rep.v1 & OLIVE_CLIP_FLAG_SENSITIVE) rpc_scrub_buf(n);
+    return (i64)ret;
+}
+
+i64 rpc_clip_get(char *out, usize cap, char *mime_out, usize mime_cap, u32 *out_flags, u32 *out_seq) {
+    return rpc_clip_get_idx(0U, out, cap, mime_out, mime_cap, out_flags, out_seq);
+}
+
+i64 rpc_clip_clear(bool all_history) {
+    WmRpcRepPayload rep;
+    if (!rpc_call_mode(RPC_CLIP_CLEAR, NULL, 0, all_history ? 1U : 0U, 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+i32 rpc_clip_list(OliveClipMeta *out, i32 max_items) {
+    if (!g_shm || !out || max_items <= 0) return -1;
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_CLIP_LIST, NULL, 0, 0, &rep) || rep.status != OLIVE_OK) return rep.status < 0 ? rep.status : -1;
+    i32 cnt = (i32)rep.v0;
+    if (cnt > max_items) cnt = max_items;
+    usize bytes = (usize)cnt * sizeof(OliveClipMeta);
+    if (bytes > rep.len) cnt = (i32)(rep.len / sizeof(OliveClipMeta));
+    if (cnt > 0) a_memcpy(out, g_shm->rpc_buf, (usize)cnt * sizeof(OliveClipMeta));
+    return cnt;
+}
+
+i64 rpc_clip_select(u32 idx, u32 action) {
+    WmRpcRepPayload rep;
+    if (!rpc_call_mode(RPC_CLIP_SELECT, NULL, idx, action, 0, &rep)) return OLIVE_ERR_CLOSED;
+    return rep.status;
+}
+
+bool rpc_clip_info(u32 *out_seq, u32 *out_count, u32 *out_len) {
+    WmRpcRepPayload rep;
+    if (!rpc_call(RPC_CLIP_INFO, NULL, 0, 0, &rep) || rep.status != OLIVE_OK) return false;
+    if (out_seq) *out_seq = rep.v0;
+    if (out_count) *out_count = rep.v1;
+    if (out_len) *out_len = rep.len;
+    return true;
+}
+
 i64 rpc_stor_init_gpt(const OliveInitGptReq *req) {
     a_memcpy(g_shm->rpc_buf, req, sizeof(*req)); g_shm->rpc_len = sizeof(*req);
     WmRpcRepPayload rep;

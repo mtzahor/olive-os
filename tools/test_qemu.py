@@ -143,6 +143,13 @@ REQUIRED_MARKERS = [
     "[tmux] new window: work",
     "tmux-clip-ok",
     "TMUX(1)",
+    "CLIP(1)",
+    "olive-sys-clip-ok",
+    "entries=2",
+    "[Sensitive - hidden]",
+    "pbpaste: permission denied (window not focused)",
+    "[NOTES] Clipboard selftest PASS",
+    "notes-to-term-clip",
     "SSH(1)",
     "Generated Ed25519 key: /home/.ssh/id_ed25519",
     "ssh-ed25519 ",
@@ -290,6 +297,13 @@ def main() -> int:
         "cc -run /home/c23_c2y.c",
         "cc -S /home/c23_c2y.c",
         "cc --bench /home/c23_c2y.c",
+        "clip clear -a && printf 'olive-sys-clip-ok' | pbcopy && pbpaste",
+        "clip set -m text/html '<b>hi</b>' && clip list && clip info",
+        "clip select 1 && pbpaste",
+        "printf 'hidden-tok' | pbcopy -s && clip list",
+        "open calc; sleep 1; pbpaste; kill calc; sleep 1",
+        "printf 'olive-sys-clip-ok' | pbcopy && open notes selftest; sleep 2; kill notes; sleep 1; pbpaste",
+        "man clip | head -n 4",
         "open calc; open monitor; open wifi selftest; sleep 1; ls -la /etc; cat /etc/wifi.conf; cat /etc//wifi.conf; chmod 0644 /etc/wifi.conf; rm /etc/wifi.conf; echo hacked > /etc/wifi.conf; kill wifi",
         "open browser selftest; sleep 1; kill browser; open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown",
     ]
@@ -348,8 +362,17 @@ def main() -> int:
                 if cmd_str == "cc -S /home/c23_c2y.c":
                     if not (("[OCC-C23-C2Y]" in full and waited > 0.8) or waited > 15.0):
                         continue
-                if cmd_str.startswith("open calc; open monitor; open wifi selftest"):
+                if cmd_str.startswith("clip clear -a && printf 'olive-sys-clip-ok'"):
                     if not (("[OCC-BENCH]" in full and waited > 0.8) or waited > 15.0):
+                        continue
+                if cmd_str.startswith("printf 'olive-sys-clip-ok' | pbcopy && open notes selftest"):
+                    if not (("pbpaste: permission denied (window not focused)" in full and waited > 2.6) or waited > 10.0):
+                        continue
+                if cmd_str == "man clip | head -n 4":
+                    if not (full.count("notes-to-term-clip") >= 2 or waited > 12.0):
+                        continue
+                if cmd_str.startswith("open calc; open monitor; open wifi selftest"):
+                    if not ("CLIP(1)" in full or waited > 10.0):
                         continue
                 if cmd_str == "open browser selftest; sleep 1; kill browser; open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown":
                     if not (("[WIFI] Selftest saved /etc/wifi.conf" in full and waited > 1.8) or waited > 15.0):

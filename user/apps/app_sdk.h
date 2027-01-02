@@ -5,6 +5,7 @@
 #include <olive/net.h>
 #include <olive/syscall.h>
 #include <olive/wm_proto.h>
+#include <olive/clipboard.h>
 #include <olive/ramfs.h>
 #include <olive/wp_pak.h>
 #include "../gui/themes_data.h"
@@ -133,6 +134,13 @@ i64  rpc_stor_install_mod_ex(u32 vol_id, u32 mod_idx, const char *dst_path, u32 
 i64  rpc_stor_install_mod(u32 vol_id, u32 mod_idx, const char *dst_path, u32 *out_bytes, char *err, usize err_cap);
 i64  rpc_time_set_tz(const char *tz_spec);
 i64  rpc_time_set_wall(u64 unix_sec);
+i64  rpc_clip_set(const char *data, usize len, const char *mime, u32 flags);
+i64  rpc_clip_get(char *out, usize cap, char *mime_out, usize mime_cap, u32 *out_flags, u32 *out_seq);
+i64  rpc_clip_get_idx(u32 idx, char *out, usize cap, char *mime_out, usize mime_cap, u32 *out_flags, u32 *out_seq);
+i64  rpc_clip_clear(bool all_history);
+i32  rpc_clip_list(OliveClipMeta *out, i32 max_items);
+i64  rpc_clip_select(u32 idx, u32 action);
+bool rpc_clip_info(u32 *out_seq, u32 *out_count, u32 *out_len);
 
 /* App callback accessors */
 const AppCallbacks *app_terminal_cb(void);

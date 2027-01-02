@@ -187,6 +187,13 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define RPC_SSH_IO           30U  /* caps[0] = OLIVE_SSH_VMO_SIZE VMO */
 #define RPC_SSH_CLOSE        31U  /* len = session_id */
 #define RPC_SSH_KEYGEN       32U  /* caps[0] = OLIVE_SSH_VMO_SIZE VMO */
+/* Compositor-brokered system clipboard (focus-gated except RPC_CLIP_INFO) */
+#define RPC_CLIP_SET         33U  /* data in rpc_buf[0..len), mime in arg, flags in mode */
+#define RPC_CLIP_GET         34U  /* index in len; reply data in rpc_buf, mime in err, v0=seq, v1=flags */
+#define RPC_CLIP_CLEAR       35U  /* mode=1 clears all history, 0 clears active entry */
+#define RPC_CLIP_LIST        36U  /* reply OliveClipMeta[] in rpc_buf, v0=count */
+#define RPC_CLIP_SELECT      37U  /* index in len, OLIVE_CLIP_SEL_* in mode */
+#define RPC_CLIP_INFO        38U  /* reply v0=seq, v1=count, len=active_len (allowed unfocused) */
 
 typedef struct {
     u32 vol_id;

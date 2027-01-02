@@ -67,6 +67,9 @@ jobs:
       - name: Build Olive OS
         run: make all
 
+      - name: Run system clipboard host test suite
+        run: make clip-test
+
       - name: Run HTML5 & CSS3 web engine host test suite
         run: make web-test
 

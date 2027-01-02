@@ -162,6 +162,7 @@ USER_OBJS := \
 SHELL_OBJS := \
 	$(BUILD)/user/crt0.o \
 	$(BUILD)/user/lib/acpi_user.o \
+	$(BUILD)/user/lib/clipboard.o \
 	$(BUILD)/user/lib/posix_sh.o \
 	$(BUILD)/user/lib/posix_cmds.o \
 	$(BUILD)/user/lib/posix_complete.o \
@@ -188,6 +189,7 @@ DESKTOP_SRCS := \
 DESKTOP_OBJS := \
 	$(BUILD)/user/crt0.o \
 	$(BUILD)/user/lib/acpi_user.o \
+	$(BUILD)/user/lib/clipboard.o \
 	$(patsubst user/gui/%.c,$(BUILD)/user/gui/%.o,$(DESKTOP_SRCS))
 
 APPS_SRCS := \
@@ -271,7 +273,7 @@ QEMU_FLAGS := \
 	-drive format=raw,file=$(IMAGE_OUT) \
 	-no-reboot
 
-.PHONY: all clean clean-symbols run run-headless test bootlog-test installer-test shots info fetch-fw fuzz fault-test security-audit tls-test ssh-test acpi-test time-test web-test shell-test commit-stamp
+.PHONY: all clean clean-symbols run run-headless test bootlog-test installer-test shots info fetch-fw fuzz fault-test security-audit tls-test ssh-test acpi-test time-test web-test shell-test clip-test commit-stamp
 
 all: $(IMAGE_OUT)
 
@@ -318,7 +320,7 @@ $(BUILD)/user/shell.o: user/shell.c user/olive.h user/lib/acpi_user.h user/lib/p
 	@mkdir -p $(dir $@)
 	$(CC) $(subst -mno-sse -mno-sse2,,$(USER_CFLAGS)) -c $< -o $@
 
-$(BUILD)/user/lib/%.o: user/lib/%.c user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h user/lib/web_engine.h user/lib/web_sec.h user/lib/web_js.h user/olive.h include/olive/ramfs.h include/olive/acpi.h include/olive/syscall.h include/olive/time_tz.h include/olive/types.h
+$(BUILD)/user/lib/%.o: user/lib/%.c user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h user/lib/web_engine.h user/lib/web_sec.h user/lib/web_js.h user/olive.h include/olive/ramfs.h include/olive/clipboard.h include/olive/acpi.h include/olive/syscall.h include/olive/time_tz.h include/olive/types.h
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
@@ -493,6 +495,13 @@ ssh-test:
 		-o $(BUILD)/tests/test_ssh
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
 		$(BUILD)/tests/test_ssh
+
+clip-test:
+	@mkdir -p $(BUILD)/tests
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-Iinclude tests/test_clipboard.c user/lib/clipboard.c -o $(BUILD)/tests/test_clipboard
+	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
+		$(BUILD)/tests/test_clipboard
 
 security-audit: $(IMAGE_OUT)
 	python3 tools/security_audit.py --sarif $(BUILD)/security-audit.sarif

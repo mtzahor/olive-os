@@ -925,9 +925,46 @@ static void replace_line(char *line, usize *len, const char *replacement) {
     u_print(line);
 }
 
+static OliveClipStore g_sh_clip;
+
+static i64 sh_clip_set(void *ctx, const char *data, usize len, const char *mime, u32 flags) {
+    (void)ctx;
+    return clip_set(&g_sh_clip, data, len, mime, flags, OLIVE_CLIP_SRC_SYSTEM, sys_get_time_ns(), NULL);
+}
+static i64 sh_clip_get(void *ctx, u32 idx, char *out, usize cap, char *mime_out, usize mime_cap, u32 *out_flags, u32 *out_seq) {
+    (void)ctx;
+    return clip_get(&g_sh_clip, idx, out, cap, mime_out, mime_cap, out_flags, out_seq, sys_get_time_ns());
+}
+static i64 sh_clip_clear(void *ctx, bool all_history) {
+    (void)ctx;
+    clip_clear(&g_sh_clip, all_history);
+    return OLIVE_OK;
+}
+static i32 sh_clip_list(void *ctx, OliveClipMeta *out, i32 max_items) {
+    (void)ctx;
+    if (!out || max_items <= 0) return 0;
+    return (i32)clip_list(&g_sh_clip, out, (u32)max_items, sys_get_time_ns());
+}
+static i64 sh_clip_select(void *ctx, u32 idx, u32 action) {
+    (void)ctx;
+    return clip_select(&g_sh_clip, idx, action, sys_get_time_ns());
+}
+static bool sh_clip_info(void *ctx, u32 *out_seq, u32 *out_count, u32 *out_len) {
+    (void)ctx;
+    clip_info(&g_sh_clip, sys_get_time_ns(), out_seq, out_count, out_len);
+    return true;
+}
+
 int main(void) {
+    clip_init(&g_sh_clip);
     PosixShOps ops;
     sh_zero(&ops, sizeof(ops));
+    ops.clip_set = sh_clip_set;
+    ops.clip_get = sh_clip_get;
+    ops.clip_clear = sh_clip_clear;
+    ops.clip_list = sh_clip_list;
+    ops.clip_select = sh_clip_select;
+    ops.clip_info = sh_clip_info;
     ops.write_out = sh_write_out;
     ops.clear_screen = sh_clear;
     ops.fs_list = rfs_list;

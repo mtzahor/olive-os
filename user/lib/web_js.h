@@ -57,6 +57,8 @@ typedef struct {
     void (*navigate_fn)(void *ctx, const char *url);
     u64  (*now_ms_fn)(void *ctx);
     void (*mark_dirty_fn)(void *ctx);
+    i64  (*clip_read_fn)(void *ctx, char *out, usize cap);
+    bool (*clip_write_fn)(void *ctx, const char *data, usize len);
     void *ctx;
 } JsHostCallbacks;
 

@@ -1877,6 +1877,104 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
         break;
     }
 
+    case RPC_CLIP_SET: {
+        if (id != wm_focused_app()) {
+            rep.status = OLIVE_ERR_ACCESS;
+            g_strcpy_lim(rep.err, "clipboard denied: unfocused", sizeof(rep.err));
+            if (req.mode & OLIVE_CLIP_FLAG_SENSITIVE) {
+                clip_scrub_mem(a->shm->rpc_buf, req.len <= OLIVE_RPC_BUF_SZ ? req.len : OLIVE_RPC_BUF_SZ);
+            }
+            break;
+        }
+        if (req.len == 0 || req.len > OLIVE_CLIP_MAX_DATA || req.len > OLIVE_RPC_BUF_SZ) {
+            rep.status = OLIVE_ERR_INVAL;
+            g_strcpy_lim(rep.err, "invalid clipboard size", sizeof(rep.err));
+            break;
+        }
+        req.arg[sizeof(req.arg) - 1] = 0;
+        u32 seq = 0;
+        rep.status = (i32)wm_clip_set((const char *)a->shm->rpc_buf, req.len,
+                                      req.arg, req.mode, (u32)id, &seq);
+        if (req.mode & OLIVE_CLIP_FLAG_SENSITIVE) {
+            clip_scrub_mem(a->shm->rpc_buf, req.len);
+        }
+        if (rep.status == OLIVE_OK) {
+            rep.v0 = seq;
+            rep.len = req.len;
+            wm_request_redraw();
+        }
+        break;
+    }
+
+    case RPC_CLIP_GET: {
+        if (id != wm_focused_app()) {
+            rep.status = OLIVE_ERR_ACCESS;
+            g_strcpy_lim(rep.err, "clipboard denied: unfocused", sizeof(rep.err));
+            break;
+        }
+        char mime[OLIVE_CLIP_MIME_MAX];
+        u32 flags = 0, seq = 0;
+        i64 got = wm_clip_get(req.len, (char *)a->shm->rpc_buf, OLIVE_RPC_BUF_SZ,
+                              mime, sizeof(mime), &flags, &seq);
+        if (got < 0) {
+            rep.status = (i32)got;
+            g_strcpy_lim(rep.err, "clipboard empty", sizeof(rep.err));
+        } else {
+            rep.status = OLIVE_OK;
+            rep.len = (u32)got;
+            rep.v0 = seq;
+            rep.v1 = flags;
+            g_strcpy_lim(rep.err, mime, sizeof(rep.err));
+        }
+        break;
+    }
+
+    case RPC_CLIP_CLEAR:
+        if (id != wm_focused_app()) {
+            rep.status = OLIVE_ERR_ACCESS;
+            g_strcpy_lim(rep.err, "clipboard denied: unfocused", sizeof(rep.err));
+            break;
+        }
+        wm_clip_clear(req.mode != 0U);
+        rep.status = OLIVE_OK;
+        wm_request_redraw();
+        break;
+
+    case RPC_CLIP_LIST: {
+        if (id != wm_focused_app()) {
+            rep.status = OLIVE_ERR_ACCESS;
+            g_strcpy_lim(rep.err, "clipboard denied: unfocused", sizeof(rep.err));
+            break;
+        }
+        u32 max_fit = (u32)(OLIVE_RPC_BUF_SZ / sizeof(OliveClipMeta));
+        if (max_fit > OLIVE_CLIP_HIST_MAX) max_fit = OLIVE_CLIP_HIST_MAX;
+        u32 cnt = wm_clip_list((OliveClipMeta *)a->shm->rpc_buf, max_fit);
+        rep.status = OLIVE_OK;
+        rep.v0 = cnt;
+        rep.len = cnt * (u32)sizeof(OliveClipMeta);
+        break;
+    }
+
+    case RPC_CLIP_SELECT:
+        if (id != wm_focused_app()) {
+            rep.status = OLIVE_ERR_ACCESS;
+            g_strcpy_lim(rep.err, "clipboard denied: unfocused", sizeof(rep.err));
+            break;
+        }
+        rep.status = (i32)wm_clip_select(req.len, req.mode);
+        wm_request_redraw();
+        break;
+
+    case RPC_CLIP_INFO: {
+        u32 seq = 0, cnt = 0, alen = 0;
+        wm_clip_info(&seq, &cnt, &alen);
+        rep.status = OLIVE_OK;
+        rep.v0 = seq;
+        rep.v1 = cnt;
+        rep.len = alen;
+        break;
+    }
+
     default:
         rep.status = OLIVE_ERR_INVAL;
         break;

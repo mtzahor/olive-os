@@ -504,6 +504,20 @@ static bool vi_search_next(ViEditor *ed, bool reverse) {
 
 /* ==================== Yank / Delete / Paste ==================== */
 
+static void vi_sync_yank_to_clip(ViEditor *ed) {
+    if (!ed || !ed->sh || !ed->sh->ops.clip_set || ed->yank_count <= 0) return;
+    PshBuf *b = &ed->sh->cmd_tmp_a;
+    b->len = 0; b->trunc = false; b->data[0] = 0;
+    for (i32 i = 0; i < ed->yank_count; i++) {
+        if (i > 0) psh_buf_putc(b, '\n');
+        psh_buf_puts(b, ed->yank_lines[i]);
+    }
+    if (ed->yank_linewise) psh_buf_putc(b, '\n');
+    if (b->len > 0) {
+        (void)ed->sh->ops.clip_set(ed->sh->ops.ctx, b->data, b->len, "text/plain", 0U);
+    }
+}
+
 static void vi_yank_range(ViEditor *ed, i32 r0, i32 r1, bool linewise) {
     if (r0 < 0) r0 = 0;
     if (r1 >= ed->line_count) r1 = ed->line_count - 1;
@@ -513,6 +527,7 @@ static void vi_yank_range(ViEditor *ed, i32 r0, i32 r1, bool linewise) {
     for (i32 r = r0; r <= r1 && ed->yank_count < VI_YANK_MAX; r++) {
         psh_copy_lim(ed->yank_lines[ed->yank_count++], ed->lines[r], VI_MAX_LINE_LEN);
     }
+    vi_sync_yank_to_clip(ed);
 }
 
 static void vi_delete_lines(ViEditor *ed, i32 r0, i32 count) {
@@ -532,7 +547,31 @@ static void vi_delete_lines(ViEditor *ed, i32 r0, i32 count) {
 }
 
 static void vi_paste(ViEditor *ed, bool before) {
-    if (!vi_check_writable(ed) || ed->yank_count <= 0) return;
+    if (!vi_check_writable(ed)) return;
+    if (ed->yank_count <= 0) {
+        if (!ed->sh || !ed->sh->ops.clip_get) return;
+        PshBuf *b = &ed->sh->cmd_tmp_a;
+        u32 flags = 0U, seq = 0U;
+        char mime[OLIVE_CLIP_MIME_MAX];
+        i64 n = ed->sh->ops.clip_get(ed->sh->ops.ctx, 0U, b->data, sizeof(b->data),
+                                     mime, sizeof(mime), &flags, &seq);
+        if (n <= 0) return;
+        ed->yank_count = 0;
+        ed->yank_linewise = (n > 0 && b->data[n - 1] == '\n');
+        usize p = 0;
+        while (p < (usize)n && ed->yank_count < VI_YANK_MAX) {
+            usize s = p;
+            while (p < (usize)n && b->data[p] != '\n') p++;
+            usize l = p - s;
+            if (l >= VI_MAX_LINE_LEN) l = VI_MAX_LINE_LEN - 1;
+            psh_memcpy(ed->yank_lines[ed->yank_count], b->data + s, l);
+            ed->yank_lines[ed->yank_count][l] = 0;
+            ed->yank_count++;
+            if (p < (usize)n && b->data[p] == '\n') p++;
+        }
+        if (flags & OLIVE_CLIP_FLAG_SENSITIVE) clip_scrub_mem(b->data, (usize)n);
+        if (ed->yank_count <= 0) return;
+    }
     vi_undo_new_group(ed);
     if (ed->yank_linewise) {
         i32 at = before ? ed->cur_row : (ed->cur_row + 1);
@@ -885,6 +924,27 @@ static void handle_insert_key(ViEditor *ed, u32 key, u32 mods) {
         }
         return;
     }
+    if ((mods & OLIVE_MOD_CTRL) && (mods & OLIVE_MOD_SHIFT) && (key == 'v' || key == 'V')) {
+        if (ed->sh && ed->sh->ops.clip_get) {
+            PshBuf *b = &ed->sh->cmd_tmp_a;
+            u32 flags = 0U, seq = 0U;
+            char mime[OLIVE_CLIP_MIME_MAX];
+            i64 n = ed->sh->ops.clip_get(ed->sh->ops.ctx, 0U, b->data, sizeof(b->data),
+                                         mime, sizeof(mime), &flags, &seq);
+            if (n > 0) {
+                for (i64 i = 0; i < n; i++) {
+                    char ch = b->data[i];
+                    if (ch == '\r') continue;
+                    if (ch == '\n') ch = ' ';
+                    if (ch >= 0x20 && ch < 0x7F && vi_ins_char_at(ed, ed->cur_row, ed->cur_col, ch)) {
+                        ed->cur_col++;
+                    }
+                }
+                if (flags & OLIVE_CLIP_FLAG_SENSITIVE) clip_scrub_mem(b->data, (usize)n);
+            }
+        }
+        return;
+    }
     if (key >= 0x20 && key < 0x7F) {
         if (ed->mode == VI_MODE_REPLACE && ed->cur_col < vi_line_len(ed, ed->cur_row)) {
             ed->lines[ed->cur_row][ed->cur_col++] = (char)key;
@@ -957,6 +1017,7 @@ static void handle_visual_op(ViEditor *ed, char op) {
                 ed->yank_lines[ed->yank_count][n] = 0;
                 ed->yank_count++;
             }
+            vi_sync_yank_to_clip(ed);
             vi_set_status(ed, "Selection yanked", false);
         } else if (vi_check_writable(ed)) {
             vi_undo_new_group(ed);
@@ -1114,7 +1175,7 @@ void vi_handle_key(ViEditor *ed, u32 key, u32 mods) {
         if (op == 'y' && key == 'y') { vi_yank_range(ed, ed->cur_row, ed->cur_row + cnt - 1, true); vi_set_status_fmt(ed, "", cnt, " line(s) yanked", false); return; }
         if (op == 'y' && key == '$') {
             psh_copy_lim(ed->yank_lines[0], ed->lines[ed->cur_row] + ed->cur_col, VI_MAX_LINE_LEN);
-            ed->yank_count = 1; ed->yank_linewise = false; return;
+            ed->yank_count = 1; ed->yank_linewise = false; vi_sync_yank_to_clip(ed); return;
         }
         if (op == 'c' && key == 'c') {
             if (!vi_check_writable(ed)) return;

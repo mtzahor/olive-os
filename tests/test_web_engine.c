@@ -466,6 +466,64 @@ static void test_browser_security_and_image_decode(void) {
     printf("  [PASS] Security engine (SOP/CSP/HSTS/Mixed/Tracker/CORS/Cookies/Storage) + BMP decode\n");
 }
 
+static char g_mock_clip[256];
+static usize g_mock_clip_len = 0;
+static bool mock_clip_write(void *ctx, const char *data, usize len) {
+    (void)ctx;
+    if (len >= sizeof(g_mock_clip)) len = sizeof(g_mock_clip) - 1;
+    memcpy(g_mock_clip, data, len);
+    g_mock_clip[len] = 0;
+    g_mock_clip_len = len;
+    return true;
+}
+static i64 mock_clip_read(void *ctx, char *out, usize cap) {
+    (void)ctx;
+    usize n = g_mock_clip_len < cap - 1 ? g_mock_clip_len : cap - 1;
+    memcpy(out, g_mock_clip, n);
+    out[n] = 0;
+    return (i64)n;
+}
+
+static void test_js_navigator_clipboard(void) {
+    WebEngine *e = (WebEngine *)calloc(1, sizeof(WebEngine));
+    WebSecurity *sec = (WebSecurity *)calloc(1, sizeof(WebSecurity));
+    JsVm *vm = (JsVm *)calloc(1, sizeof(JsVm));
+    assert(e && sec && vm);
+    JsHostCallbacks host;
+    memset(&host, 0, sizeof(host));
+    host.clip_read_fn = mock_clip_read;
+    host.clip_write_fn = mock_clip_write;
+
+    /* Secure context (https://) allows writeText / readText */
+    web_engine_reset(e, 800, 600, false);
+    web_strcpy(e->base_href, "https://app.olive.test/", sizeof(e->base_href));
+    web_sec_init(sec);
+    js_vm_init(vm, e, sec, &host);
+    static const char k_ok[] =
+        "let res = '';"
+        "navigator.clipboard.writeText('clip-js-ok');"
+        "navigator.clipboard.readText().then(t => { res = t; });"
+        "res;";
+    JsVal v = js_vm_eval(vm, k_ok, sizeof(k_ok) - 1, "clip");
+    char out[64];
+    js_val_to_cstr(vm, v, out, sizeof(out));
+    assert(strcmp(out, "clip-js-ok") == 0);
+
+    /* Insecure context (http://) rejects clipboard access */
+    web_strcpy(e->base_href, "http://insecure.olive.test/", sizeof(e->base_href));
+    js_vm_reset(vm);
+    static const char k_deny[] =
+        "let denied = false;"
+        "navigator.clipboard.readText().catch(() => { denied = true; });"
+        "denied;";
+    v = js_vm_eval(vm, k_deny, sizeof(k_deny) - 1, "clip_deny");
+    js_val_to_cstr(vm, v, out, sizeof(out));
+    assert(strcmp(out, "true") == 0);
+
+    free(vm); free(sec); free(e);
+    printf("  [PASS] JS navigator.clipboard (HTTPS allowed, HTTP rejected)\n");
+}
+
 int main(void) {
     printf("[WEB-TEST] Running HTML5 + CSS3/CSS4 + JS + Security engine unit tests...\n");
     test_html5_parser_and_entities();
@@ -475,6 +533,7 @@ int main(void) {
     test_js_engine_language();
     test_js_dom_events_canvas_timers();
     test_browser_security_and_image_decode();
+    test_js_navigator_clipboard();
     printf("[WEB-TEST] ALL CHECKS PASSED\n");
     return 0;
 }

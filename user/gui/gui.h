@@ -8,6 +8,7 @@
 #include <olive/syscall.h>
 #include <olive/wp_pak.h>
 #include <olive/wm_proto.h>
+#include <olive/clipboard.h>
 #include <olive/ramfs.h>
 #include "themes_data.h"
 #include "fonts_aa.h"
@@ -192,6 +193,15 @@ void wm_show_toast(const char *msg);
 void wm_open_power_menu(bool open);
 void wm_open_theme_menu(bool open);
 void wm_open_clock_menu(bool open);
+void wm_open_clip_menu(bool open);
+void wm_clip_init(void);
+u32  wm_clip_expire(u64 now_ns);
+i64  wm_clip_set(const char *data, usize len, const char *mime, u32 flags, u32 source_app, u32 *out_seq);
+i64  wm_clip_get(u32 idx, char *out, usize cap, char *mime_out, usize mime_cap, u32 *out_flags, u32 *out_seq);
+u32  wm_clip_list(OliveClipMeta *out, u32 max_items);
+i64  wm_clip_select(u32 idx, u32 action);
+void wm_clip_clear(bool all_history);
+void wm_clip_info(u32 *out_seq, u32 *out_count, u32 *out_len);
 i64  wm_set_timezone(const char *tz_spec);
 i64  wm_set_wall_time(u64 unix_sec);
 NORETURN void wm_shutdown_mode(bool reboot, u64 reboot_mode);

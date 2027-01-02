@@ -88,6 +88,11 @@ TARGETS = {
         ],
         "includes": ["include", "user/lib", "tests/fuzz/mocks"],
     },
+    "clip": {
+        "harness": "tests/fuzz/fuzz_clip.c",
+        "sources": ["user/lib/clipboard.c"],
+        "includes": ["include", "tests/fuzz/mocks"],
+    },
 }
 
 
@@ -271,6 +276,9 @@ def ensure_seeds(name: str) -> Path:
             b"let a=[1,2,3];document.getElementById('x').textContent=String(a.length);"
             b"</script></body></html>"
         )
+    elif name == "clip":
+        (sdir / "set.bin").write_bytes(b"\x00\x05text/plain")
+        (sdir / "list.bin").write_bytes(b"\x02\x10")
     return sdir
 
 

@@ -1744,6 +1744,45 @@ void js_special_obj_set(JsVm *vm, i32 obj_idx, const char *key, usize klen, JsVa
     }
 }
 
+static bool jdom_is_secure_ctx(const JsVm *vm) {
+    if (!vm || !vm->eng) return false;
+    const char *u = vm->eng->base_href;
+    if (!u || web_strlen(u) < 8U) return false;
+    return web_slice_eq_ci2(u, 8, "https://", 8) || web_slice_eq_ci2(u, 8, "olive://", 8);
+}
+
+static JsVal nat_clip_write_text(JsVm *vm, JsVal tv, const JsVal *args, u32 argc) {
+    (void)tv;
+    if (!jdom_is_secure_ctx(vm)) {
+        return js_promise_make(vm, 2, js_error(vm, "SecurityError", "Clipboard requires secure context"));
+    }
+    if (!vm->host.clip_write_fn) {
+        return js_promise_make(vm, 2, js_error(vm, "NotAllowedError", "Clipboard unavailable"));
+    }
+    if (argc < 1) return js_promise_make(vm, 1, js_undef());
+    jdom_str_to_buf(vm, args[0], vm->scratch_b, sizeof(vm->scratch_b));
+    usize len = web_strlen(vm->scratch_b);
+    if (!vm->host.clip_write_fn(vm->host.ctx, vm->scratch_b, len)) {
+        return js_promise_make(vm, 2, js_error(vm, "NotAllowedError", "Clipboard write denied"));
+    }
+    return js_promise_make(vm, 1, js_undef());
+}
+
+static JsVal nat_clip_read_text(JsVm *vm, JsVal tv, const JsVal *args, u32 argc) {
+    (void)tv; (void)args; (void)argc;
+    if (!jdom_is_secure_ctx(vm)) {
+        return js_promise_make(vm, 2, js_error(vm, "SecurityError", "Clipboard requires secure context"));
+    }
+    if (!vm->host.clip_read_fn) {
+        return js_promise_make(vm, 2, js_error(vm, "NotAllowedError", "Clipboard unavailable"));
+    }
+    i64 got = vm->host.clip_read_fn(vm->host.ctx, vm->scratch_b, sizeof(vm->scratch_b));
+    if (got < 0) {
+        return js_promise_make(vm, 2, js_error(vm, "NotAllowedError", "Clipboard read denied"));
+    }
+    return js_promise_make(vm, 1, js_str_make(vm, vm->scratch_b, (usize)got));
+}
+
 /* ==================== Global Web API Installer ==================== */
 
 void js_dom_install(JsVm *vm) {
@@ -1769,6 +1808,14 @@ void js_dom_install(JsVm *vm) {
     js_obj_set_c(vm, vm->navigator_obj, "language", js_str_c(vm, "en-US"));
     js_obj_set_c(vm, vm->navigator_obj, "onLine", js_bool(true));
     js_obj_set_c(vm, vm->navigator_obj, "cookieEnabled", js_bool(true));
+    {
+        i32 clip_obj = js_obj_new(vm, JS_OBJ_PLAIN);
+        if (clip_obj >= 0) {
+            js_obj_set_c(vm, clip_obj, "writeText", js_native_reg(vm, nat_clip_write_text));
+            js_obj_set_c(vm, clip_obj, "readText", js_native_reg(vm, nat_clip_read_text));
+            js_obj_set_c(vm, vm->navigator_obj, "clipboard", (JsVal){ JS_OBJ, 0, 0, 0, (u64)(u32)clip_obj });
+        }
+    }
     js_env_def_c(vm, vm->global_env, "navigator", (JsVal){ JS_OBJ, 0, 0, 0, (u64)(u32)vm->navigator_obj });
 
     vm->history_obj = js_obj_new(vm, JS_OBJ_HISTORY);

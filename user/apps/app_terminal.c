@@ -461,27 +461,34 @@ static void mux_layout_node(TmuxWin *w, i32 node_idx, ARect r) {
 }
 
 static void mux_paste_into_active(void) {
-    if (!g_mux || !g_mux->paste_buf[0]) return;
+    if (!g_mux) return;
+    static char s_clip_paste[1024];
+    u32 flags = 0U, seq = 0U;
+    i64 got = rpc_clip_get(s_clip_paste, sizeof(s_clip_paste), NULL, 0, &flags, &seq);
+    const char *src = (got > 0) ? s_clip_paste : g_mux->paste_buf;
+    if (!src || !src[0]) return;
     TermPane *p = mux_cur_pane();
     if (p && p->ssh_sid >= 0 && g_ssh_va) {
         OliveSshIoMsg *io = &((OliveSshVmo *)g_ssh_va)->io;
         a_memset(io, 0, sizeof(*io));
         io->session_id = p->ssh_sid;
-        usize n = u_strlen(g_mux->paste_buf);
+        usize n = (got > 0) ? (usize)got : u_strlen(src);
         if (n > sizeof(io->tx_data)) n = sizeof(io->tx_data);
-        a_memcpy(io->tx_data, g_mux->paste_buf, n);
+        a_memcpy(io->tx_data, src, n);
         io->tx_len = (u32)n;
         (void)rpc_ssh_io_vmo(g_ssh_vmo);
+        if (got > 0 && (flags & OLIVE_CLIP_FLAG_SENSITIVE)) clip_scrub_mem(s_clip_paste, (usize)got);
         return;
     }
-    for (usize i = 0; g_mux->paste_buf[i] && g_in_len + 1 < sizeof(g_input); i++) {
-        char ch = g_mux->paste_buf[i];
+    for (usize i = 0; src[i] && g_in_len + 1 < sizeof(g_input); i++) {
+        char ch = src[i];
         if (ch < 0x20 || ch >= 0x7F) continue;
         for (usize k = g_in_len; k > g_cursor; k--) g_input[k] = g_input[k - 1];
         g_input[g_cursor++] = ch;
         g_in_len++;
         g_input[g_in_len] = 0;
     }
+    if (got > 0 && (flags & OLIVE_CLIP_FLAG_SENSITIVE)) clip_scrub_mem(s_clip_paste, (usize)got);
 }
 
 static void cmd_tmux(int argc, char **argv) {
@@ -586,6 +593,7 @@ static void cmd_tmux(int argc, char **argv) {
             if (i > 2) a_append(g_mux->paste_buf, &pp, sizeof(g_mux->paste_buf), " ");
             a_append(g_mux->paste_buf, &pp, sizeof(g_mux->paste_buf), argv[i]);
         }
+        if (pp > 0) (void)rpc_clip_set(g_mux->paste_buf, pp, "text/plain", 0U);
     } else if (u_strcmp(sub, "show-buffer") == 0) {
         term_println_c(g_mux->paste_buf, 0);
     } else if (u_strcmp(sub, "paste-buffer") == 0) {
@@ -2842,6 +2850,54 @@ static bool term_has(const char *hay, const char *needle) {
     return false;
 }
 
+static i64 term_sh_clip_set(void *ctx, const char *data, usize len, const char *mime, u32 flags) {
+    (void)ctx; return rpc_clip_set(data, len, mime, flags);
+}
+static i64 term_sh_clip_get(void *ctx, u32 idx, char *out, usize cap, char *mime_out, usize mime_cap, u32 *out_flags, u32 *out_seq) {
+    (void)ctx; return rpc_clip_get_idx(idx, out, cap, mime_out, mime_cap, out_flags, out_seq);
+}
+static i64 term_sh_clip_clear(void *ctx, bool all_history) {
+    (void)ctx; return rpc_clip_clear(all_history);
+}
+static i32 term_sh_clip_list(void *ctx, OliveClipMeta *out, i32 max_items) {
+    (void)ctx; return rpc_clip_list(out, max_items);
+}
+static i64 term_sh_clip_select(void *ctx, u32 idx, u32 action) {
+    (void)ctx; return rpc_clip_select(idx, action);
+}
+static bool term_sh_clip_info(void *ctx, u32 *out_seq, u32 *out_count, u32 *out_len) {
+    (void)ctx; return rpc_clip_info(out_seq, out_count, out_len);
+}
+
+static void term_paste_sys_clip(void) {
+    static char s_pbuf[1024];
+    u32 flags = 0U, seq = 0U;
+    i64 n = rpc_clip_get(s_pbuf, sizeof(s_pbuf), NULL, 0, &flags, &seq);
+    if (n <= 0) return;
+    TermPane *p = mux_cur_pane();
+    if (p && p->ssh_sid >= 0 && g_ssh_va) {
+        OliveSshIoMsg *io = &((OliveSshVmo *)g_ssh_va)->io;
+        a_memset(io, 0, sizeof(*io));
+        io->session_id = p->ssh_sid;
+        usize tx = (usize)n < sizeof(io->tx_data) ? (usize)n : sizeof(io->tx_data);
+        a_memcpy(io->tx_data, s_pbuf, tx);
+        io->tx_len = (u32)tx;
+        (void)rpc_ssh_io_vmo(g_ssh_vmo);
+    } else {
+        for (i64 i = 0; i < n && g_in_len + 1 < sizeof(g_input); i++) {
+            char ch = s_pbuf[i];
+            if (ch == '\r') continue;
+            if (ch == '\n') ch = ' ';
+            if (ch < 0x20 || ch >= 0x7F) continue;
+            for (usize k = g_in_len; k > g_cursor; k--) g_input[k] = g_input[k - 1];
+            g_input[g_cursor++] = ch;
+            g_in_len++;
+            g_input[g_in_len] = 0;
+        }
+    }
+    if (flags & OLIVE_CLIP_FLAG_SENSITIVE) clip_scrub_mem(s_pbuf, (usize)n);
+}
+
 static void term_init(void) {
     g_line_count = 0;
     g_scroll = 0;
@@ -2880,6 +2936,12 @@ static void term_init(void) {
     ops.native_hook = term_native_hook;
     ops.native_cmds = k_term_native_cmds;
     ops.native_complete = term_native_complete;
+    ops.clip_set = term_sh_clip_set;
+    ops.clip_get = term_sh_clip_get;
+    ops.clip_clear = term_sh_clip_clear;
+    ops.clip_list = term_sh_clip_list;
+    ops.clip_select = term_sh_clip_select;
+    ops.clip_info = term_sh_clip_info;
     psh_init(&g_sh, &ops);
     psh_state_save(&g_sh, &g_default_sh_state);
     g_has_default_sh = true;
@@ -3344,7 +3406,9 @@ static void term_key(u32 key, u32 mods) {
         if (key == ' ' || key == '\n' || key == '\r') {
             if (cp->copy_row >= 0 && cp->copy_row < (i32)g_line_count) {
                 a_strcpy(g_mux->paste_buf, g_lines[cp->copy_row].text, sizeof(g_mux->paste_buf));
-                app_toast("Yanked line to tmux buffer");
+                usize clen = u_strlen(g_mux->paste_buf);
+                if (clen > 0) (void)rpc_clip_set(g_mux->paste_buf, clen, "text/plain", 0U);
+                app_toast("Yanked line to clipboard");
             }
             cp->copy_mode = false;
             return;
@@ -3434,6 +3498,27 @@ static void term_key(u32 key, u32 mods) {
                 if (io->closed) { cp->ssh_sid = -1; mux_update_tick(); term_println_c("Connection closed.", 3); }
             }
         }
+        return;
+    }
+    if ((mods & OLIVE_MOD_CTRL) && (mods & OLIVE_MOD_SHIFT) && (key == 'c' || key == 'C')) {
+        static char s_cbuf[TERM_MAX_COLS];
+        if (g_in_len > 0) {
+            redact_wifi_cmd(g_input, s_cbuf, sizeof(s_cbuf));
+        } else if (g_line_count > 0) {
+            i32 r = (i32)g_line_count - 1;
+            while (r > 0 && g_lines[r].text[0] == 0) r--;
+            a_strcpy(s_cbuf, g_lines[r].text, sizeof(s_cbuf));
+        } else {
+            s_cbuf[0] = 0;
+        }
+        usize sl = u_strlen(s_cbuf);
+        if (sl > 0 && rpc_clip_set(s_cbuf, sl, "text/plain", 0U) == OLIVE_OK) {
+            app_toast("Copied to system clipboard");
+        }
+        return;
+    }
+    if ((mods & OLIVE_MOD_CTRL) && (mods & OLIVE_MOD_SHIFT) && (key == 'v' || key == 'V')) {
+        term_paste_sys_clip();
         return;
     }
     if ((mods & OLIVE_MOD_CTRL) && (key == 'l' || key == 'L')) { g_line_count = 0; g_scroll = 0; return; }

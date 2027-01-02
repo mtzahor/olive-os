@@ -650,6 +650,17 @@ void psh_complete(PosixShell *sh, const char *line, usize cursor, PshCompleteRes
         return;
     }
 
+    if (psh_strcmp(ctx.cmd, "clip") == 0 && ctx.arg_idx == 1) {
+        static const char *const k_clip_subs[] = {
+            "get", "set", "list", "select", "pin", "delete", "clear", "info", NULL
+        };
+        for (int i = 0; k_clip_subs[i]; i++) {
+            comp_add_if_prefix(&b, k_clip_subs[i], tok, false, false, true);
+        }
+        comp_finalize(&b, ctx.active_quote);
+        return;
+    }
+
     if (psh_strcmp(ctx.cmd, "timedatectl") == 0 || psh_strcmp(ctx.cmd, "tz") == 0) {
         if (ctx.arg_idx == 1) {
             static const char *const k_td_subs[] = {

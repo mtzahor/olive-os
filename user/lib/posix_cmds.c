@@ -2031,6 +2031,7 @@ static const char *const k_psh_builtins[] = {
     "strings", "seq", "yes", "xargs", "awk", "base64",
     "uname", "hostname", "whoami", "id", "nproc", "free", "uptime", "date", "timedatectl", "tz",
     "dmesg", "reboot", "poweroff", "shutdown",
+    "clip", "pbcopy", "pbpaste",
     "man", "apropos", "whatis", "vi", "view", "ex", "cc", "occ",
     NULL
 };
@@ -2492,6 +2493,186 @@ i32 psh_dispatch_cmd(PosixShell *sh, const char *raw_cmd, int argc, char **argv,
         psh_buf_puts(out, "Shutting down...\n");
         if (sh->ops.power_action) sh->ops.power_action(sh->ops.ctx, PSH_PWR_POWEROFF);
         return 0;
+    }
+
+    if (psh_strcmp(c, "pbcopy") == 0) {
+        if (!sh->ops.clip_set) { psh_buf_puts(err, "pbcopy: clipboard unavailable\n"); return 1; }
+        u32 flags = 0U;
+        const char *mime = "text/plain";
+        bool do_clear = false;
+        int ai = 1;
+        while (ai < argc && argv[ai][0] == '-') {
+            if (psh_strcmp(argv[ai], "-s") == 0) { flags |= OLIVE_CLIP_FLAG_SENSITIVE; ai++; }
+            else if (psh_strcmp(argv[ai], "-c") == 0) { do_clear = true; ai++; }
+            else if (psh_strcmp(argv[ai], "-m") == 0 && ai + 1 < argc) { mime = argv[++ai]; ai++; }
+            else if (psh_strcmp(argv[ai], "--") == 0) { ai++; break; }
+            else break;
+        }
+        if (do_clear) {
+            i64 crc = sh->ops.clip_clear ? sh->ops.clip_clear(sh->ops.ctx, true) : OLIVE_ERR_INVAL;
+            if (crc == OLIVE_ERR_ACCESS) { psh_buf_puts(err, "pbcopy: permission denied (window not focused)\n"); return 1; }
+            return crc == OLIVE_OK ? 0 : 1;
+        }
+        PshBuf *src = &sh->cmd_tmp_a;
+        src->len = 0; src->trunc = false; src->data[0] = 0;
+        if (ai < argc) {
+            for (int i = ai; i < argc; i++) {
+                if (i > ai) psh_buf_putc(src, ' ');
+                psh_buf_puts(src, argv[i]);
+            }
+        } else if (in && in->len > 0) {
+            psh_buf_putn(src, in->data, in->len);
+        }
+        if (src->len == 0) {
+            psh_buf_puts(err, "pbcopy: empty input\n");
+            return 1;
+        }
+        i64 rc = sh->ops.clip_set(sh->ops.ctx, src->data, src->len, mime, flags);
+        if (flags & OLIVE_CLIP_FLAG_SENSITIVE) clip_scrub_mem(src->data, src->len);
+        if (rc == OLIVE_ERR_ACCESS) {
+            psh_buf_puts(err, "pbcopy: permission denied (window not focused)\n");
+            return 1;
+        }
+        if (rc != OLIVE_OK) { psh_buf_puts(err, "pbcopy: failed\n"); return 1; }
+        return 0;
+    }
+    if (psh_strcmp(c, "pbpaste") == 0) {
+        if (!sh->ops.clip_get) { psh_buf_puts(err, "pbpaste: clipboard unavailable\n"); return 1; }
+        u32 idx = 0U;
+        if (argc > 1) {
+            i64 parsed = 0;
+            if (!psh_parse_i64(argv[1], &parsed) || parsed < 0) {
+                psh_buf_puts(err, "pbpaste: invalid index\n");
+                return 1;
+            }
+            idx = (u32)parsed;
+        }
+        u32 flags = 0U, seq = 0U;
+        char mime[OLIVE_CLIP_MIME_MAX];
+        i64 n = sh->ops.clip_get(sh->ops.ctx, idx, sh->cmd_tmp_a.data, sizeof(sh->cmd_tmp_a.data),
+                                 mime, sizeof(mime), &flags, &seq);
+        if (n == OLIVE_ERR_ACCESS) {
+            psh_buf_puts(err, "pbpaste: permission denied (window not focused)\n");
+            return 1;
+        }
+        if (n < 0) {
+            psh_buf_puts(err, "pbpaste: clipboard empty\n");
+            return 1;
+        }
+        psh_buf_putn(out, sh->cmd_tmp_a.data, (usize)n);
+        if (flags & OLIVE_CLIP_FLAG_SENSITIVE) clip_scrub_mem(sh->cmd_tmp_a.data, (usize)n);
+        return 0;
+    }
+    if (psh_strcmp(c, "clip") == 0) {
+        const char *sub = (argc > 1) ? argv[1] : "list";
+        if (psh_strcmp(sub, "info") == 0) {
+            if (!sh->ops.clip_info) { psh_buf_puts(err, "clip: unavailable\n"); return 1; }
+            u32 seq = 0U, cnt = 0U, alen = 0U;
+            if (!sh->ops.clip_info(sh->ops.ctx, &seq, &cnt, &alen)) {
+                psh_buf_puts(err, "clip: info failed\n"); return 1;
+            }
+            psh_buf_puts(out, "seq="); psh_buf_put_u64(out, seq);
+            psh_buf_puts(out, " entries="); psh_buf_put_u64(out, cnt);
+            psh_buf_puts(out, " active_bytes="); psh_buf_put_u64(out, alen);
+            psh_buf_putc(out, '\n');
+            return 0;
+        }
+        if (psh_strcmp(sub, "list") == 0) {
+            if (!sh->ops.clip_list) { psh_buf_puts(err, "clip: unavailable\n"); return 1; }
+            OliveClipMeta items[OLIVE_CLIP_HIST_MAX];
+            i32 cnt = sh->ops.clip_list(sh->ops.ctx, items, (i32)OLIVE_CLIP_HIST_MAX);
+            if (cnt == OLIVE_ERR_ACCESS) {
+                psh_buf_puts(err, "clip: permission denied (window not focused)\n");
+                return 1;
+            }
+            if (cnt < 0) { psh_buf_puts(err, "clip: list failed\n"); return 1; }
+            if (cnt == 0) { psh_buf_puts(out, "(clipboard empty)\n"); return 0; }
+            for (i32 i = 0; i < cnt; i++) {
+                const OliveClipMeta *m = &items[i];
+                psh_buf_put_u64(out, (u64)i);
+                psh_buf_puts(out, (m->flags & OLIVE_CLIP_FLAG_PINNED) ? "* " : "  ");
+                psh_buf_puts(out, m->mime);
+                psh_buf_putc(out, ' ');
+                psh_buf_put_u64(out, m->len);
+                psh_buf_puts(out, "B ");
+                if (m->flags & OLIVE_CLIP_FLAG_SENSITIVE) {
+                    psh_buf_puts(out, "[ttl ");
+                    psh_buf_put_u64(out, m->ttl_left_sec);
+                    psh_buf_puts(out, "s] ");
+                }
+                psh_buf_puts(out, m->preview);
+                psh_buf_putc(out, '\n');
+            }
+            return 0;
+        }
+        if (psh_strcmp(sub, "get") == 0) {
+            if (!sh->ops.clip_get) { psh_buf_puts(err, "clip: unavailable\n"); return 1; }
+            u32 idx = 0U;
+            if (argc > 2) {
+                i64 parsed = 0;
+                if (!psh_parse_i64(argv[2], &parsed) || parsed < 0) { psh_buf_puts(err, "clip: invalid index\n"); return 1; }
+                idx = (u32)parsed;
+            }
+            u32 flags = 0U, seq = 0U;
+            char mime[OLIVE_CLIP_MIME_MAX];
+            i64 n = sh->ops.clip_get(sh->ops.ctx, idx, sh->cmd_tmp_a.data, sizeof(sh->cmd_tmp_a.data),
+                                     mime, sizeof(mime), &flags, &seq);
+            if (n == OLIVE_ERR_ACCESS) { psh_buf_puts(err, "clip: permission denied (window not focused)\n"); return 1; }
+            if (n < 0) { psh_buf_puts(err, "clip: empty\n"); return 1; }
+            psh_buf_putn(out, sh->cmd_tmp_a.data, (usize)n);
+            if (flags & OLIVE_CLIP_FLAG_SENSITIVE) clip_scrub_mem(sh->cmd_tmp_a.data, (usize)n);
+            return 0;
+        }
+        if (psh_strcmp(sub, "set") == 0) {
+            if (!sh->ops.clip_set) { psh_buf_puts(err, "clip: unavailable\n"); return 1; }
+            u32 flags = 0U;
+            const char *mime = "text/plain";
+            int ai = 2;
+            while (ai < argc && argv[ai][0] == '-') {
+                if (psh_strcmp(argv[ai], "-s") == 0) { flags |= OLIVE_CLIP_FLAG_SENSITIVE; ai++; }
+                else if (psh_strcmp(argv[ai], "-m") == 0 && ai + 1 < argc) { mime = argv[++ai]; ai++; }
+                else if (psh_strcmp(argv[ai], "--") == 0) { ai++; break; }
+                else break;
+            }
+            PshBuf *src = &sh->cmd_tmp_a;
+            src->len = 0; src->trunc = false; src->data[0] = 0;
+            if (ai < argc) {
+                for (int i = ai; i < argc; i++) {
+                    if (i > ai) psh_buf_putc(src, ' ');
+                    psh_buf_puts(src, argv[i]);
+                }
+            } else if (in && in->len > 0) {
+                psh_buf_putn(src, in->data, in->len);
+            }
+            if (src->len == 0) { psh_buf_puts(err, "clip set: empty input\n"); return 1; }
+            i64 rc = sh->ops.clip_set(sh->ops.ctx, src->data, src->len, mime, flags);
+            if (flags & OLIVE_CLIP_FLAG_SENSITIVE) clip_scrub_mem(src->data, src->len);
+            if (rc == OLIVE_ERR_ACCESS) { psh_buf_puts(err, "clip: permission denied (window not focused)\n"); return 1; }
+            return rc == OLIVE_OK ? 0 : 1;
+        }
+        if (psh_strcmp(sub, "select") == 0 || psh_strcmp(sub, "pin") == 0 || psh_strcmp(sub, "delete") == 0) {
+            if (!sh->ops.clip_select) { psh_buf_puts(err, "clip: unavailable\n"); return 1; }
+            i64 idx = 0;
+            if (argc < 3 || !psh_parse_i64(argv[2], &idx) || idx < 0) {
+                psh_buf_puts(err, "clip: usage: clip "); psh_buf_puts(err, sub); psh_buf_puts(err, " <idx>\n");
+                return 1;
+            }
+            u32 act = psh_strcmp(sub, "pin") == 0 ? OLIVE_CLIP_SEL_PIN
+                    : (psh_strcmp(sub, "delete") == 0 ? OLIVE_CLIP_SEL_DELETE : OLIVE_CLIP_SEL_PROMOTE);
+            i64 rc = sh->ops.clip_select(sh->ops.ctx, (u32)idx, act);
+            if (rc == OLIVE_ERR_ACCESS) { psh_buf_puts(err, "clip: permission denied (window not focused)\n"); return 1; }
+            if (rc != OLIVE_OK) { psh_buf_puts(err, "clip: operation failed\n"); return 1; }
+            return 0;
+        }
+        if (psh_strcmp(sub, "clear") == 0) {
+            if (!sh->ops.clip_clear) { psh_buf_puts(err, "clip: unavailable\n"); return 1; }
+            bool all = (argc > 2 && (psh_strcmp(argv[2], "-a") == 0 || psh_strcmp(argv[2], "--all") == 0));
+            i64 rc = sh->ops.clip_clear(sh->ops.ctx, all);
+            if (rc == OLIVE_ERR_ACCESS) { psh_buf_puts(err, "clip: permission denied (window not focused)\n"); return 1; }
+            return rc == OLIVE_OK ? 0 : 1;
+        }
+        psh_buf_puts(err, "usage: clip [list|info|get [idx]|set [-s] [-m mime] [text...]|select <idx>|pin <idx>|delete <idx>|clear [-a]]\n");
+        return 1;
     }
 
     if (psh_strcmp(c, "man") == 0) return man_cmd_man(sh, argc, argv, out, err);

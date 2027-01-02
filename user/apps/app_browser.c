@@ -409,11 +409,30 @@ static bool br_ext_js_loader(void *ctx, const char *src, char *out, usize cap, u
     return true;
 }
 
+static i64 br_host_clip_read(void *ctx, char *out, usize cap) {
+    (void)ctx;
+    u32 flags = 0U, seq = 0U;
+    i64 n = rpc_clip_get(out, cap, NULL, 0, &flags, &seq);
+    if (n >= 0 && (flags & OLIVE_CLIP_FLAG_SENSITIVE)) {
+        clip_scrub_mem(out, (usize)n);
+        if (g_sec) web_sec_console_add(g_sec, WEB_CON_WARN, "Blocked JS read of sensitive clipboard entry");
+        return OLIVE_ERR_ACCESS;
+    }
+    return n;
+}
+
+static bool br_host_clip_write(void *ctx, const char *data, usize len) {
+    (void)ctx;
+    return rpc_clip_set(data, len, "text/plain", 0U) == OLIVE_OK;
+}
+
 static const JsHostCallbacks k_js_host = {
     .fetch_fn = br_host_fetch,
     .navigate_fn = br_host_navigate,
     .now_ms_fn = br_host_now_ms,
     .mark_dirty_fn = br_host_mark_dirty,
+    .clip_read_fn = br_host_clip_read,
+    .clip_write_fn = br_host_clip_write,
     .ctx = NULL,
 };
 
@@ -1497,6 +1516,27 @@ static void br_key(u32 key, u32 mods) {
     }
 
     if (g_url_focus) {
+        if (mods & OLIVE_MOD_CTRL) {
+            if (key == 'c' || key == 'C' || key == 'x' || key == 'X') {
+                if (g_edit_len > 0 && rpc_clip_set(g_edit, g_edit_len, "text/plain", 0U) == OLIVE_OK) {
+                    app_toast(key == 'x' || key == 'X' ? "Cut URL" : "Copied URL");
+                }
+                if (key == 'x' || key == 'X') { g_edit[0] = 0; g_edit_len = 0; }
+                return;
+            }
+            if (key == 'v' || key == 'V') {
+                char pbuf[256]; u32 fl = 0, sq = 0;
+                i64 n = rpc_clip_get(pbuf, sizeof(pbuf), NULL, 0, &fl, &sq);
+                if (n > 0) {
+                    for (i64 i = 0; i < n && g_edit_len + 1 < sizeof(g_edit); i++) {
+                        char ch = pbuf[i];
+                        if (ch >= 0x20 && ch < 0x7F) { g_edit[g_edit_len++] = ch; g_edit[g_edit_len] = 0; }
+                    }
+                    if (fl & OLIVE_CLIP_FLAG_SENSITIVE) clip_scrub_mem(pbuf, (usize)n);
+                }
+                return;
+            }
+        }
         if (key == '\n' || key == '\r') { g_url_focus = false; navigate_internal(g_edit, true); }
         else if (key == '\b' || key == 127) { if (g_edit_len > 0) g_edit[--g_edit_len] = 0; }
         else if (key >= 0x20 && key < 0x7F && g_edit_len + 1 < sizeof(g_edit)) {
@@ -1506,6 +1546,27 @@ static void br_key(u32 key, u32 mods) {
     }
 
     if (g_dev_open && g_repl_focus && g_js && g_sec) {
+        if (mods & OLIVE_MOD_CTRL) {
+            if (key == 'c' || key == 'C' || key == 'x' || key == 'X') {
+                if (g_repl_len > 0) (void)rpc_clip_set(g_repl, g_repl_len, "text/plain", 0U);
+                if (key == 'x' || key == 'X') { g_repl[0] = 0; g_repl_len = 0; }
+                return;
+            }
+            if (key == 'v' || key == 'V') {
+                char pbuf[224]; u32 fl = 0, sq = 0;
+                i64 n = rpc_clip_get(pbuf, sizeof(pbuf), NULL, 0, &fl, &sq);
+                if (n > 0) {
+                    for (i64 i = 0; i < n && g_repl_len + 1 < sizeof(g_repl); i++) {
+                        char ch = pbuf[i];
+                        if (ch == '\r') continue;
+                        if (ch == '\n') ch = ' ';
+                        if (ch >= 0x20 && ch < 0x7F) { g_repl[g_repl_len++] = ch; g_repl[g_repl_len] = 0; }
+                    }
+                    if (fl & OLIVE_CLIP_FLAG_SENSITIVE) clip_scrub_mem(pbuf, (usize)n);
+                }
+                return;
+            }
+        }
         if (key == OLIVE_KEY_UP && g_repl_hcnt > 0) {
             if (g_repl_hpos < 0) g_repl_hpos = g_repl_hcnt - 1;
             else if (g_repl_hpos > 0) g_repl_hpos--;
@@ -1565,6 +1626,46 @@ static void br_key(u32 key, u32 mods) {
             a_memcpy(buf, cur, len);
         }
         buf[len] = 0;
+        if (mods & OLIVE_MOD_CTRL) {
+            bool is_pw = false;
+            for (u32 ci = 0; ci < g_eng->control_cnt; ci++) {
+                if (g_eng->controls[ci].node_idx == g_focus_ctrl_node &&
+                    g_eng->controls[ci].kind == WEB_CTRL_PASSWORD) {
+                    is_pw = true;
+                    break;
+                }
+            }
+            if (key == 'c' || key == 'C' || key == 'x' || key == 'X') {
+                if (is_pw) {
+                    app_toast("Cannot copy password field");
+                    return;
+                }
+                if (len > 0) (void)rpc_clip_set(buf, len, "text/plain", 0U);
+                if (key == 'x' || key == 'X') {
+                    buf[0] = 0; len = 0;
+                    web_dom_set_attr(g_eng, g_focus_ctrl_node, "value", buf);
+                    if (g_js) { js_vm_dispatch_event(g_js, g_focus_ctrl_node, "input", key); if (g_js->dom_dirty) g_js->dom_dirty = false; }
+                    br_relayout_live();
+                }
+                return;
+            }
+            if (key == 'v' || key == 'V') {
+                char pbuf[192]; u32 fl = 0, sq = 0;
+                i64 n = rpc_clip_get(pbuf, sizeof(pbuf), NULL, 0, &fl, &sq);
+                if (n > 0) {
+                    for (i64 i = 0; i < n && len + 1 < sizeof(buf); i++) {
+                        char ch = pbuf[i];
+                        if (ch >= 0x20 && ch < 0x7F) { buf[len++] = ch; buf[len] = 0; }
+                    }
+                    clip_scrub_mem(pbuf, sizeof(pbuf));
+                    web_dom_set_attr(g_eng, g_focus_ctrl_node, "value", buf);
+                    if (g_js) { js_vm_dispatch_event(g_js, g_focus_ctrl_node, "input", key); if (g_js->dom_dirty) g_js->dom_dirty = false; }
+                    br_relayout_live();
+                }
+                return;
+            }
+            return;
+        }
         if (key == '\b' || key == 127) {
             if (len > 0) buf[--len] = 0;
         } else if (key >= 0x20 && key < 0x7F && len + 1 < sizeof(buf)) {
