@@ -23,6 +23,23 @@ void cpu_init(void) {
         g_cpu.has_hypervisor = (c & (1U << 31)) != 0;
         g_cpu.has_tsc_deadline = (c & (1U << 24)) != 0;
         g_cpu.has_avx = (c & (1U << 28)) != 0;
+        bool has_mon = (c & (1U << 3)) != 0;
+        if (has_mon && !g_cpu.has_hypervisor && g_cpu.max_leaf >= 5) {
+            u32 ma = 0, mb = 0, mc = 0, md = 0;
+            cpuid(5, 0, &ma, &mb, &mc, &md);
+            if ((mc & 1U) != 0) {
+                g_cpu.has_mwait = true;
+                u32 hint = 0;
+                for (int k = 7; k >= 1; k--) {
+                    u32 nsub = (md >> (u32)(k * 4)) & 0xFU;
+                    if (nsub != 0) {
+                        hint = (u32)(k - 1) << 4;
+                        break;
+                    }
+                }
+                g_cpu.mwait_cstate_hint = hint;
+            }
+        }
     }
 
     if (g_cpu.max_leaf >= 7) {

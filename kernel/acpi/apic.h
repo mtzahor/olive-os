@@ -24,6 +24,7 @@ u32  apic_read(u32 reg);
 void apic_write(u32 reg, u32 val);
 void apic_eoi(void);
 void apic_start_timer_periodic(u8 vector, u32 init_count, u32 div_config);
+void apic_mask_timer(bool mask);
 void apic_send_init(u32 dest_apic_id);
 void apic_send_sipi(u32 dest_apic_id, u8 vector);
 void apic_broadcast_ipi(u8 vector);

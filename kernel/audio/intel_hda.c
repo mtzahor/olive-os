@@ -119,6 +119,8 @@ static struct {
     bool present;
     bool playing;
     bool muted;
+    bool pm_saved_muted;
+    bool pm_suspended;
     bool dsp_bypassed;
     bool eapd_set;
     u32  volume_pct;
@@ -1226,4 +1228,29 @@ bool intel_hda_selftest(void) {
     }
     if (v.active || peak < 8000) return false;
     return true;
+}
+
+void intel_hda_suspend(void) {
+    u64 flags = spin_lock_irqsave(&g_hda.lock);
+    if (!g_hda.present || g_hda.pm_suspended) {
+        spin_unlock_irqrestore(&g_hda.lock, flags);
+        return;
+    }
+    g_hda.pm_saved_muted = g_hda.muted;
+    g_hda.pm_suspended = true;
+    g_hda.muted = true;
+    hda_apply_hw_volume();
+    spin_unlock_irqrestore(&g_hda.lock, flags);
+}
+
+void intel_hda_resume(void) {
+    u64 flags = spin_lock_irqsave(&g_hda.lock);
+    if (!g_hda.present || !g_hda.pm_suspended) {
+        spin_unlock_irqrestore(&g_hda.lock, flags);
+        return;
+    }
+    g_hda.muted = g_hda.pm_saved_muted;
+    g_hda.pm_suspended = false;
+    hda_apply_hw_volume();
+    spin_unlock_irqrestore(&g_hda.lock, flags);
 }

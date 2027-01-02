@@ -1372,33 +1372,37 @@ static void probe_root_port(XhciCtrl *c, u8 port_num) {
     enumerate_device(c, port_num, 0, speed, 0, 0, 0);
 }
 
-static void xhci_poll_thread(void *arg) {
-    (void)arg;
-    for (;;) {
-        for (u32 ci = 0; ci < g_ctrl_count; ci++) {
-            XhciCtrl *c = &g_ctrls[ci];
-            if (!c->present) continue;
-            if (!xhci_io_try_acquire(c)) continue;
-            XhciTrb ev;
-            while (poll_event(c, &ev)) {
-                u32 type = (ev.control >> 10) & 0x3F;
-                if (type == TRB_TRANSFER_EVENT) {
-                    handle_transfer_event(c, &ev);
-                } else if (type == TRB_PORT_STATUS_CHANGE) {
-                    u8 port_id = (u8)((ev.param >> 24) & 0xFF);
-                    if (port_id >= 1 && port_id <= c->max_ports && port_id <= MAX_ROOT_PORTS) {
-                        u32 portsc = mmio_r32(c->op, XHCI_OP_PORTSC + (u32)(port_id - 1) * 0x10);
-                        if (!(portsc & 1U)) {
-                            c->port_probed[port_id - 1] = false;
-                        } else if (!c->port_probed[port_id - 1]) {
-                            timer_busy_wait_us(50000);
-                            probe_root_port(c, port_id);
-                        }
+void xhci_poll_once(void) {
+    for (u32 ci = 0; ci < g_ctrl_count; ci++) {
+        XhciCtrl *c = &g_ctrls[ci];
+        if (!c->present) continue;
+        if (!xhci_io_try_acquire(c)) continue;
+        XhciTrb ev;
+        while (poll_event(c, &ev)) {
+            u32 type = (ev.control >> 10) & 0x3F;
+            if (type == TRB_TRANSFER_EVENT) {
+                handle_transfer_event(c, &ev);
+            } else if (type == TRB_PORT_STATUS_CHANGE) {
+                u8 port_id = (u8)((ev.param >> 24) & 0xFF);
+                if (port_id >= 1 && port_id <= c->max_ports && port_id <= MAX_ROOT_PORTS) {
+                    u32 portsc = mmio_r32(c->op, XHCI_OP_PORTSC + (u32)(port_id - 1) * 0x10);
+                    if (!(portsc & 1U)) {
+                        c->port_probed[port_id - 1] = false;
+                    } else if (!c->port_probed[port_id - 1]) {
+                        timer_busy_wait_us(50000);
+                        probe_root_port(c, port_id);
                     }
                 }
             }
-            xhci_io_release(c);
         }
+        xhci_io_release(c);
+    }
+}
+
+static void xhci_poll_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        xhci_poll_once();
         sched_sleep_ms(10);
     }
 }

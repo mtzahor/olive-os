@@ -259,6 +259,10 @@ static void init_bat_map_once(UAcpiAmlSummary *out) {
     out->bat_map.volt_hi = -1;
     out->bat_map.rate_lo = -1;
     out->bat_map.rate_hi = -1;
+    out->lid_map.lid_bit = -1;
+    out->lid_map.inverted = 0;
+    out->lid_map.from_method = 0;
+    out->lid_map.dev_name[0] = 0;
     out->bat_map_init = 1;
 }
 
@@ -300,7 +304,12 @@ static void record_special_hid(UAcpiAmlSummary *out, u32 kind, const char *hid, 
     if (kind == UACPI_DEV_BATTERY) out->has_battery = 1;
     else if (kind == UACPI_DEV_AC) out->has_ac = 1;
     else if (kind == UACPI_DEV_EC) out->has_ec = 1;
-    else if (kind == UACPI_DEV_LID) out->has_lid = 1;
+    else if (kind == UACPI_DEV_LID) {
+        out->has_lid = 1;
+        if (out->lid_map.dev_name[0] == 0 && fallback_name && fallback_name[0]) {
+            ua_strcpy(out->lid_map.dev_name, fallback_name, sizeof(out->lid_map.dev_name));
+        }
+    }
     else return;
 
     /* Ensure important ACPI devices are preserved even if dev_count hit UACPI_MAX_DEVS */
@@ -454,6 +463,9 @@ static void record_hid_on_scope(UAcpiAmlSummary *out, const AmlScope *stk, int s
     if (didx >= 0 && didx < (i32)out->dev_count && out->devs[didx].hid[0] == 0) {
         ua_strcpy(out->devs[didx].hid, hid, sizeof(out->devs[didx].hid));
         out->devs[didx].kind = classify_hid(hid, out->devs[didx].is_thermal_zone != 0);
+        if (out->devs[didx].kind == UACPI_DEV_LID && out->lid_map.dev_name[0] == 0) {
+            ua_strcpy(out->lid_map.dev_name, out->devs[didx].name, sizeof(out->lid_map.dev_name));
+        }
     }
     record_special_hid(out, kind, hid, fallback_name);
 }
@@ -472,9 +484,185 @@ static void scan_hid_method(const u8 *aml, usize m_start, usize m_end,
     }
 }
 
+static void scan_lid_method(const u8 *aml, usize m_start, usize m_end, UAcpiAmlSummary *out) {
+    if (out->lid_map.lid_bit >= 0 || out->ec_field_count == 0) return;
+    i16 loc_field[8];
+    u8  loc_inv[8];
+    for (int k = 0; k < 8; k++) { loc_field[k] = -1; loc_inv[k] = 0; }
+    i16 fallback = -1;
+    u8  saw_inv_branch = 0;
+    u32 ops = 0;
+
+    for (usize i = m_start; i < m_end && ops < 2048U; i++, ops++) {
+        u8 op = aml[i];
+        /* ReturnOp (0xA4) */
+        if (op == 0xA4) {
+            usize q = i + 1;
+            u8 inv = 0;
+            if (q < m_end && aml[q] == 0x92) { /* LNotOp */
+                inv = 1;
+                q++;
+            }
+            if (q < m_end && aml[q] >= 0x60 && aml[q] <= 0x67) {
+                u8 li = (u8)(aml[q] - 0x60);
+                if (loc_field[li] >= 0) {
+                    out->lid_map.lid_bit = loc_field[li];
+                    out->lid_map.inverted = (u8)((loc_inv[li] ^ inv) & 1U);
+                    out->lid_map.from_method = 1;
+                    return;
+                }
+            } else {
+                char nm[16], seg[5];
+                if (read_name_string(aml, m_end, &q, nm, seg)) {
+                    i32 fi = find_ec_field(out, seg);
+                    if (fi >= 0 && !is_ec_guard_field(seg)) {
+                        out->lid_map.lid_bit = (i16)fi;
+                        out->lid_map.inverted = inv;
+                        out->lid_map.from_method = 1;
+                        return;
+                    }
+                }
+            }
+        }
+        /* StoreOp (0x70) (<field> | LNot(<field>) | XOr(<field>, One)) LocalN */
+        if (op == 0x70) {
+            usize p = i + 1;
+            u8 inv = 0;
+            i16 fi = -1;
+            if (p < m_end && aml[p] == 0x92) { /* LNotOp */
+                inv = 1;
+                p++;
+                char nm[16], seg[5];
+                if (read_name_string(aml, m_end, &p, nm, seg)) {
+                    i32 idx = find_ec_field(out, seg);
+                    if (idx >= 0 && !is_ec_guard_field(seg)) fi = (i16)idx;
+                }
+            } else if (p < m_end && aml[p] == 0x7F) { /* XOrOp */
+                p++;
+                char nm[16], seg[5];
+                if (read_name_string(aml, m_end, &p, nm, seg)) {
+                    i32 idx = find_ec_field(out, seg);
+                    u64 mask = 0;
+                    if (idx >= 0 && !is_ec_guard_field(seg) &&
+                        read_aml_int(aml, m_end, &p, &mask) && mask == 1ULL) {
+                        fi = (i16)idx;
+                        inv = 1;
+                        /* Skip optional XOr target LocalN if followed by Return/Zero */
+                        if (p < m_end && aml[p] >= 0x60 && aml[p] <= 0x67) {
+                            u8 dst_l = (u8)(aml[p] - 0x60);
+                            loc_field[dst_l] = fi;
+                            loc_inv[dst_l] = inv;
+                            if (fallback < 0) fallback = fi;
+                            i = p;
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                i16 fhi = -1;
+                if (match_ec_expr(aml, m_end, &p, out, &fi, &fhi) &&
+                    fi >= 0 && is_ec_guard_field(out->ec_fields[fi].name)) {
+                    fi = -1;
+                }
+            }
+            if (fi >= 0 && p < m_end && aml[p] >= 0x60 && aml[p] <= 0x67) {
+                u8 li = (u8)(aml[p] - 0x60);
+                loc_field[li] = fi;
+                loc_inv[li] = inv;
+                if (fallback < 0) fallback = fi;
+                i = p;
+                continue;
+            }
+        }
+        /* Standalone XOrOp (0x7F) <field|LocalM> One LocalN */
+        if (op == 0x7F) {
+            usize p = i + 1;
+            i16 fi = -1;
+            u8 prev_inv = 0;
+            if (p < m_end && aml[p] >= 0x60 && aml[p] <= 0x67) {
+                u8 src_l = (u8)(aml[p] - 0x60);
+                if (loc_field[src_l] >= 0) {
+                    fi = loc_field[src_l];
+                    prev_inv = loc_inv[src_l];
+                    p++;
+                }
+            } else {
+                char nm[16], seg[5];
+                if (read_name_string(aml, m_end, &p, nm, seg)) {
+                    i32 idx = find_ec_field(out, seg);
+                    if (idx >= 0 && !is_ec_guard_field(seg)) fi = (i16)idx;
+                }
+            }
+            u64 mask = 0;
+            if (fi >= 0 && read_aml_int(aml, m_end, &p, &mask) && mask == 1ULL &&
+                p < m_end && aml[p] >= 0x60 && aml[p] <= 0x67) {
+                u8 dst_l = (u8)(aml[p] - 0x60);
+                loc_field[dst_l] = fi;
+                loc_inv[dst_l] = (u8)(prev_inv ^ 1U);
+                if (fallback < 0) fallback = fi;
+                i = p;
+                continue;
+            }
+        }
+        /* Detect inverted If (LEqual(f, Zero)) Return(One) or If (f) Return(Zero) */
+        if (op == 0xA0) { /* IfOp */
+            usize p = i + 1;
+            usize pkg_start = p;
+            usize pkg_len = 0;
+            if (read_pkg_length(aml, m_end, &p, &pkg_len) && pkg_len <= m_end - pkg_start) {
+                usize if_end = pkg_start + pkg_len;
+                bool eq_zero = false;
+                if (p < if_end && aml[p] == 0x93) { /* LEqualOp */
+                    p++;
+                    char nm[16], seg[5];
+                    if (read_name_string(aml, if_end, &p, nm, seg)) {
+                        i32 idx = find_ec_field(out, seg);
+                        u64 cmp = 99;
+                        if (idx >= 0 && !is_ec_guard_field(seg) &&
+                            read_aml_int(aml, if_end, &p, &cmp) && cmp == 0ULL) {
+                            if (fallback < 0) fallback = (i16)idx;
+                            eq_zero = true;
+                        }
+                    }
+                } else {
+                    char nm[16], seg[5];
+                    if (read_name_string(aml, if_end, &p, nm, seg)) {
+                        i32 idx = find_ec_field(out, seg);
+                        if (idx >= 0 && !is_ec_guard_field(seg) && fallback < 0) {
+                            fallback = (i16)idx;
+                        }
+                    }
+                }
+                if (p + 1 < if_end && aml[p] == 0xA4) {
+                    if ((eq_zero && aml[p + 1] == 0x01) || (!eq_zero && aml[p + 1] == 0x00)) {
+                        saw_inv_branch = 1;
+                    }
+                }
+            }
+        }
+        /* Track first non-guard EC field reference as fallback */
+        if (fallback < 0 && i + 4 <= m_end && is_name_lead_char(op)) {
+            char seg[5];
+            usize q = i;
+            if (read_name_seg(aml, m_end, &q, seg)) {
+                i32 fi = find_ec_field(out, seg);
+                if (fi >= 0 && !is_ec_guard_field(seg)) {
+                    fallback = (i16)fi;
+                }
+            }
+        }
+    }
+
+    if (fallback >= 0) {
+        out->lid_map.lid_bit = fallback;
+        out->lid_map.inverted = saw_inv_branch;
+        out->lid_map.from_method = 1;
+    }
+}
+
 static void scan_battery_method(const char last_seg[5], const u8 *aml, usize m_start, usize m_end,
                                 UAcpiAmlSummary *out) {
-    int kind = 0; /* 1=BST, 2=BIF, 3=BIX, 4=PSR */
+    int kind = 0; /* 1=BST, 2=BIF, 3=BIX, 4=PSR, 5=LID */
     if (ua_eq4(last_seg, "_BST") || ua_eq4(last_seg, "FBST") ||
         ua_eq4(last_seg, "UPBS") || ua_eq4(last_seg, "GBST")) {
         kind = 1;
@@ -485,6 +673,11 @@ static void scan_battery_method(const char last_seg[5], const u8 *aml, usize m_s
         kind = 3;
     } else if (ua_eq4(last_seg, "_PSR")) {
         kind = 4;
+    } else if (ua_eq4(last_seg, "_LID") || ua_eq4(last_seg, "GLID") ||
+               ua_eq4(last_seg, "RLID") || ua_eq4(last_seg, "LIDV") ||
+               ua_eq4(last_seg, "CLID")) {
+        scan_lid_method(aml, m_start, m_end, out);
+        return;
     } else {
         return;
     }
@@ -1014,6 +1207,27 @@ void uacpi_resolve_bat_map(UAcpiAmlSummary *aml) {
     }
     if (bm->ac_bit < 0) bm->ac_bit = pick_first_field(aml, k_ac, sizeof(k_ac) / sizeof(k_ac[0]));
     if (bm->rate_lo < 0) bm->rate_lo = pick_first_field(aml, k_rate, sizeof(k_rate) / sizeof(k_rate[0]));
+
+    if (aml->lid_map.lid_bit < 0 && aml->has_lid && aml->ec_field_count > 0) {
+        static const char *const k_lid_pos[] = {
+            "LIDS", "LID0", "LID1", "LIDF", "LSTE", "LIDB", "SLID",
+            "PLID", "ELID", "ALID", "LID_", "LIDP", "GLID"
+        };
+        static const char *const k_lid_inv[] = { "LIDC", "CLID" };
+        i16 li = pick_first_field(aml, k_lid_pos, sizeof(k_lid_pos) / sizeof(k_lid_pos[0]));
+        if (li >= 0) {
+            aml->lid_map.lid_bit = li;
+            aml->lid_map.inverted = 0;
+            aml->lid_map.from_method = 0;
+        } else {
+            li = pick_first_field(aml, k_lid_inv, sizeof(k_lid_inv) / sizeof(k_lid_inv[0]));
+            if (li >= 0) {
+                aml->lid_map.lid_bit = li;
+                aml->lid_map.inverted = 1;
+                aml->lid_map.from_method = 0;
+            }
+        }
+    }
 }
 
 /* ==================== User-Space PECM / RAMB / ECW1 AML Discovery ==================== */
@@ -1768,18 +1982,94 @@ bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
     return true;
 }
 
-bool uacpi_poll_power_button(u32 sysinfo_cap, OliveAcpiTelemetry *out_tel) {
+u32 uacpi_poll_buttons(u32 sysinfo_cap, OliveAcpiTelemetry *out_tel) {
     OliveAcpiTelemetry tel;
     ua_memset(&tel, 0, sizeof(tel));
     if (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_TELEMETRY, (u64)&tel, 0) != OLIVE_OK) {
-        return false;
+        return 0U;
     }
     if (out_tel) *out_tel = tel;
+    u32 hit = 0U;
+    u16 clr = 0U;
     if (tel.pm1_valid && (tel.pm1_sts & OLIVE_ACPI_PM1_PWRBTN_STS)) {
-        (void)sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_CLEAR_PM1_STS, OLIVE_ACPI_PM1_PWRBTN_STS, 0);
-        return true;
+        hit |= OLIVE_WAKE_PWRBTN;
+        clr |= (u16)OLIVE_ACPI_PM1_PWRBTN_STS;
     }
-    return false;
+    if (tel.pm1_valid && (tel.pm1_sts & OLIVE_ACPI_PM1_SLPBTN_STS)) {
+        hit |= OLIVE_WAKE_SLPBTN;
+        clr |= (u16)OLIVE_ACPI_PM1_SLPBTN_STS;
+    }
+    if (clr != 0U) {
+        (void)sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_CLEAR_PM1_STS, (u64)clr, 0);
+    }
+    return hit;
+}
+
+bool uacpi_poll_power_button(u32 sysinfo_cap, OliveAcpiTelemetry *out_tel) {
+    return (uacpi_poll_buttons(sysinfo_cap, out_tel) & OLIVE_WAKE_PWRBTN) != 0U;
+}
+
+bool uacpi_sync_lid_map_to_kernel(u32 sysinfo_cap, const UAcpiState *st) {
+    if (sysinfo_cap == 0 || !st || !st->info.valid) return false;
+    OliveAcpiLidMap req;
+    ua_memset(&req, 0, sizeof(req));
+    i16 idx = st->aml.lid_map.lid_bit;
+    if (idx < 0 || (u32)idx >= st->aml.ec_field_count) {
+        req.source = OLIVE_LID_SRC_NONE;
+        return sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_LID_SET_MAP, (u64)&req, 0) == OLIVE_OK;
+    }
+    const UAcpiEcField *f = &st->aml.ec_fields[idx];
+    if (f->is_mmio) {
+        if (!st->info.ec_mmio_present || f->byte_off >= st->info.ec_mmio_len) return false;
+        req.source = OLIVE_LID_SRC_EC_MMIO;
+    } else {
+        if (!st->info.ec_present || f->byte_off >= 256U) return false;
+        req.source = OLIVE_LID_SRC_EC_IO;
+    }
+    req.byte_off = (u8)f->byte_off;
+    req.bit_off = f->bit_off < 8U ? f->bit_off : 0U;
+    u8 bl = f->bit_len ? f->bit_len : 1U;
+    if ((u32)req.bit_off + (u32)bl > 8U) bl = (u8)(8U - req.bit_off);
+    req.bit_len = bl;
+    req.inverted = st->aml.lid_map.inverted ? 1U : 0U;
+    req.from_method = st->aml.lid_map.from_method ? 1U : 0U;
+    return sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_LID_SET_MAP, (u64)&req, 0) == OLIVE_OK;
+}
+
+bool uacpi_pm_get_info(u32 sysinfo_cap, OlivePmInfo *out) {
+    if (!out) return false;
+    ua_memset(out, 0, sizeof(*out));
+    return sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_PM_INFO, (u64)out, 0) == OLIVE_OK;
+}
+
+const char *uacpi_lid_state_name(u8 state) {
+    switch (state) {
+    case OLIVE_LID_OPEN:   return "Open";
+    case OLIVE_LID_CLOSED: return "Closed";
+    default:               return "Unknown";
+    }
+}
+
+const char *uacpi_lid_policy_name(u8 policy) {
+    switch (policy) {
+    case OLIVE_LID_ACT_SUSPEND:  return "suspend";
+    case OLIVE_LID_ACT_BLANK:    return "blank";
+    case OLIVE_LID_ACT_IGNORE:   return "ignore";
+    case OLIVE_LID_ACT_POWEROFF: return "poweroff";
+    default:                     return "unknown";
+    }
+}
+
+const char *uacpi_wake_reason_name(u32 reason) {
+    switch (reason) {
+    case OLIVE_WAKE_PWRBTN:   return "power-button";
+    case OLIVE_WAKE_SLPBTN:   return "sleep-button";
+    case OLIVE_WAKE_LID_OPEN: return "lid-open";
+    case OLIVE_WAKE_INPUT:    return "input";
+    case OLIVE_WAKE_CONSOLE:  return "console";
+    case OLIVE_WAKE_TIMER:    return "timer";
+    default:                  return "none";
+    }
 }
 
 static bool ec_read_u8(u32 sysinfo_cap, u8 reg, u8 *out_val) {
@@ -2212,6 +2502,13 @@ usize uacpi_fmt_summary(const UAcpiState *st, char *buf, usize cap) {
         ua_append(buf, &p, cap, ") ");
     } else if (in->has_s5) {
         ua_append(buf, &p, cap, "(S5 ready)");
+    }
+    if (in->low_power_s0_idle) {
+        ua_append(buf, &p, cap, "  S0ix=yes");
+    }
+    if (st->aml.has_lid) {
+        ua_append(buf, &p, cap, "  Lid=");
+        ua_append(buf, &p, cap, st->aml.lid_map.dev_name[0] ? st->aml.lid_map.dev_name : "PNP0C0D");
     }
     ua_append(buf, &p, cap, "\n  AML:      ");
     ua_append_u64(buf, &p, cap, st->aml.tables_parsed);
@@ -3419,4 +3716,107 @@ void uacpi_batdebug(u32 sysinfo_cap, const UAcpiState *st, UAcpiEmitFn emit, voi
     }
 
     emit(ctx, "[BATDEBUG] END (run 'savelog' to save full report to \\LOG.TXT)");
+}
+
+usize uacpi_fmt_pm(const OlivePmInfo *pm, const UAcpiState *st, char *buf, usize cap) {
+    usize p = 0;
+    if (!cap) return 0;
+    buf[0] = 0;
+    if (!pm) return 0;
+    ua_append(buf, &p, cap, "Power Management & Laptop Lid:\n");
+    ua_append(buf, &p, cap, "  Sleep:    s2idle=");
+    ua_append(buf, &p, cap, pm->s2idle_supported ? "yes" : "no");
+    ua_append(buf, &p, cap, "  S3=");
+    ua_append(buf, &p, cap, pm->s3_present ? "yes" : "no");
+    ua_append(buf, &p, cap, "  S0ix=");
+    ua_append(buf, &p, cap, pm->low_power_s0_idle ? "yes" : "no");
+    ua_append(buf, &p, cap, "  MWAIT=");
+    ua_append(buf, &p, cap, pm->mwait_supported ? "yes" : "no");
+    if (pm->mwait_supported) {
+        ua_append(buf, &p, cap, "(0x");
+        ua_append_hex(buf, &p, cap, pm->mwait_hint, 2);
+        ua_append(buf, &p, cap, ")");
+    }
+    ua_append(buf, &p, cap, "\n  Lid:      state=");
+    ua_append(buf, &p, cap, uacpi_lid_state_name(pm->lid_state));
+    if (pm->lid_simulated) ua_append(buf, &p, cap, "(sim)");
+    ua_append(buf, &p, cap, "  policy=");
+    ua_append(buf, &p, cap, uacpi_lid_policy_name(pm->lid_policy));
+    ua_append(buf, &p, cap, "  display_blanked=");
+    ua_append(buf, &p, cap, pm->display_blanked ? "yes" : "no");
+    ua_append(buf, &p, cap, "  events=");
+    ua_append_u64(buf, &p, cap, pm->lid_events);
+    ua_append(buf, &p, cap, "\n  LidMap:   src=");
+    if (pm->lid_map.source == OLIVE_LID_SRC_EC_IO) ua_append(buf, &p, cap, "ec-io");
+    else if (pm->lid_map.source == OLIVE_LID_SRC_EC_MMIO) ua_append(buf, &p, cap, "ec-mmio");
+    else ua_append(buf, &p, cap, "none");
+    if (pm->lid_map.source != OLIVE_LID_SRC_NONE) {
+        ua_append(buf, &p, cap, " off=0x");
+        ua_append_hex(buf, &p, cap, pm->lid_map.byte_off, 2);
+        ua_append(buf, &p, cap, " bit=");
+        ua_append_u64(buf, &p, cap, pm->lid_map.bit_off);
+        ua_append_ch(buf, &p, cap, ':');
+        ua_append_u64(buf, &p, cap, pm->lid_map.bit_len);
+        ua_append(buf, &p, cap, " inv=");
+        ua_append_u64(buf, &p, cap, pm->lid_map.inverted);
+        ua_append(buf, &p, cap, pm->lid_map.from_method ? " (_LID)" : " (heuristic)");
+    } else if (st && st->aml.has_lid) {
+        ua_append(buf, &p, cap, " (PNP0C0D found, unmapped)");
+    }
+    ua_append(buf, &p, cap, "\n  History:  suspends=");
+    ua_append_u64(buf, &p, cap, pm->suspend_count);
+    ua_append(buf, &p, cap, "  last_wake=");
+    ua_append(buf, &p, cap, uacpi_wake_reason_name(pm->last_wake_reason));
+    ua_append(buf, &p, cap, "  last_ms=");
+    ua_append_u64(buf, &p, cap, pm->last_sleep_ms);
+    ua_append(buf, &p, cap, "  total_ms=");
+    ua_append_u64(buf, &p, cap, pm->total_sleep_ms);
+    ua_append(buf, &p, cap, "\n");
+    return p;
+}
+
+void uacpi_liddebug(u32 sysinfo_cap, const UAcpiState *st, UAcpiEmitFn emit, void *ctx) {
+    if (!emit || !st) return;
+    OlivePmInfo pm;
+    (void)uacpi_pm_get_info(sysinfo_cap, &pm);
+    char line[192];
+    usize p = 0;
+    emit(ctx, "[LIDDEBUG] BEGIN");
+    ua_append(line, &p, sizeof(line), "  PNP0C0D present=");
+    ua_append(line, &p, sizeof(line), st->aml.has_lid ? "yes" : "no");
+    ua_append(line, &p, sizeof(line), " dev=");
+    ua_append(line, &p, sizeof(line), st->aml.lid_map.dev_name[0] ? st->aml.lid_map.dev_name : "none");
+    ua_append(line, &p, sizeof(line), " ec_fields=");
+    ua_append_u64(line, &p, sizeof(line), st->aml.ec_field_count);
+    emit(ctx, line);
+    p = 0; line[0] = 0;
+    if (st->aml.lid_map.lid_bit >= 0 && (u32)st->aml.lid_map.lid_bit < st->aml.ec_field_count) {
+        const UAcpiEcField *f = &st->aml.ec_fields[st->aml.lid_map.lid_bit];
+        ua_append(line, &p, sizeof(line), "  AML lid field=");
+        ua_append(line, &p, sizeof(line), f->name);
+        ua_append(line, &p, sizeof(line), f->is_mmio ? " (EC MMIO)" : " (EC I/O)");
+        ua_append(line, &p, sizeof(line), " off=0x");
+        ua_append_hex(line, &p, sizeof(line), f->byte_off, 2);
+        ua_append(line, &p, sizeof(line), " bit=");
+        ua_append_u64(line, &p, sizeof(line), f->bit_off);
+        ua_append_ch(line, &p, sizeof(line), ':');
+        ua_append_u64(line, &p, sizeof(line), f->bit_len);
+        ua_append(line, &p, sizeof(line), " inv=");
+        ua_append_u64(line, &p, sizeof(line), st->aml.lid_map.inverted);
+        ua_append(line, &p, sizeof(line), st->aml.lid_map.from_method ? " src=_LID" : " src=heuristic");
+    } else {
+        ua_append(line, &p, sizeof(line), "  AML lid field=unmapped");
+    }
+    emit(ctx, line);
+    p = 0; line[0] = 0;
+    ua_append(line, &p, sizeof(line), "  Kernel state=");
+    ua_append(line, &p, sizeof(line), uacpi_lid_state_name(pm.lid_state));
+    ua_append(line, &p, sizeof(line), " policy=");
+    ua_append(line, &p, sizeof(line), uacpi_lid_policy_name(pm.lid_policy));
+    ua_append(line, &p, sizeof(line), " sim=");
+    ua_append(line, &p, sizeof(line), pm.lid_simulated ? "yes" : "no");
+    ua_append(line, &p, sizeof(line), " suspends=");
+    ua_append_u64(line, &p, sizeof(line), pm.suspend_count);
+    emit(ctx, line);
+    emit(ctx, "[LIDDEBUG] END");
 }

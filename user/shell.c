@@ -552,6 +552,15 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
         if (uacpi_query(INIT_CAP_SYSINFO, &s_ac)) {
             if (argc >= 2 && u_strcmp(argv[1], "batdebug") == 0) {
                 uacpi_batdebug(INIT_CAP_SYSINFO, &s_ac, shell_batdebug_emit, NULL);
+            } else if (argc >= 2 && u_strcmp(argv[1], "liddebug") == 0) {
+                uacpi_liddebug(INIT_CAP_SYSINFO, &s_ac, shell_batdebug_emit, NULL);
+            } else if (argc >= 2 && u_strcmp(argv[1], "lid") == 0) {
+                OlivePmInfo pm;
+                if (uacpi_pm_get_info(INIT_CAP_SYSINFO, &pm)) {
+                    sout("Lid Switch: state="); sout(uacpi_lid_state_name(pm.lid_state));
+                    sout("  policy="); sout(uacpi_lid_policy_name(pm.lid_policy));
+                    sout("  PNP0C0D="); sout(s_ac.aml.has_lid ? "yes\n" : "no\n");
+                } else sout("  PM unavailable\n");
             } else if (argc >= 2 && u_strcmp(argv[1], "battery") == 0) {
                 UAcpiBattery bat;
                 uacpi_read_battery(INIT_CAP_SYSINFO, &s_ac, &bat);
@@ -569,6 +578,53 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
             }
         } else {
             sout("  ACPI unavailable\n");
+        }
+    } else if (u_strcmp(c, "pm") == 0) {
+        static UAcpiState s_ac;
+        OlivePmInfo pm;
+        (void)uacpi_query(INIT_CAP_SYSINFO, &s_ac);
+        if (uacpi_pm_get_info(INIT_CAP_SYSINFO, &pm)) {
+            uacpi_fmt_pm(&pm, &s_ac, g_diag, sizeof(g_diag) - 1);
+            sout(g_diag);
+        } else {
+            sout("  PM unavailable\n");
+        }
+    } else if (u_strcmp(c, "suspend") == 0) {
+        u32 wake_ms = 0U;
+        bool arg_ok = true;
+        if (argc >= 2) {
+            u64 val = 0ULL;
+            if (!argv[1][0]) arg_ok = false;
+            for (usize i = 0; arg_ok && argv[1][i]; i++) {
+                char ch = argv[1][i];
+                if (ch < '0' || ch > '9') { arg_ok = false; break; }
+                val = val * 10ULL + (u64)(ch - '0');
+                if (val > 86400000ULL) { arg_ok = false; break; }
+            }
+            if (arg_ok) wake_ms = (u32)val;
+        }
+        if (!arg_ok) {
+            sout("  usage: suspend [wake_ms]\n");
+        } else {
+            OlivePmSuspendReq req;
+            OlivePmResult res;
+            sh_zero(&req, sizeof(req));
+            sh_zero(&res, sizeof(res));
+            req.mode = OLIVE_PM_MODE_S2IDLE;
+            req.wake_after_ms = wake_ms;
+            req.wake_mask = OLIVE_WAKE_DEFAULT;
+            i64 rc = sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_PM_SUSPEND,
+                                  (u64)(uintptr_t)&req, (u64)(uintptr_t)&res);
+            if (rc == OLIVE_OK) {
+                sout("Resumed from s2idle: wake=");
+                sout(uacpi_wake_reason_name(res.wake_reason));
+                sout(" slept="); sout_u64(res.slept_ms);
+                sout("ms aps="); sout_u64(res.aps_parked);
+                sout("/"); sout_u64(res.aps_total);
+                sout(" rtc="); sout(res.rtc_resynced ? "resynced\n" : "kept\n");
+            } else {
+                sout("  suspend: unavailable or busy\n");
+            }
         }
     } else if (u_strcmp(c, "sysinfo") == 0) cmd_sysinfo();
     else if (u_strcmp(c, "mem") == 0) {
@@ -885,7 +941,7 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
 }
 
 static const char *const k_shell_native_cmds[] = {
-    "help", "acpi", "sysinfo", "mem", "cpus", "lspci", "usb", "caps", "ps",
+    "help", "acpi", "pm", "suspend", "sysinfo", "mem", "cpus", "lspci", "usb", "caps", "ps",
     "klog", "ramprobe", "bootlog", "lsblk", "sync", "partls", "stortest",
     "storguardtest", "savelog", "write", "ipcbench", "fputest", "ecsectest",
     "ssh", "ssh-keygen",
@@ -899,7 +955,7 @@ static bool shell_native_complete(void *ctx, const char *cmd, int arg_idx,
     (void)ctx; (void)prev_arg;
     usize plen = u_strlen(prefix);
     if (u_strcmp(cmd, "acpi") == 0 && arg_idx == 1) {
-        static const char *const k_acpi[] = { "info", "tables", "devices", "battery", "batdebug", NULL };
+        static const char *const k_acpi[] = { "info", "tables", "devices", "battery", "batdebug", "lid", "liddebug", NULL };
         for (int i = 0; k_acpi[i]; i++) {
             if (plen == 0 || psh_strncmp(k_acpi[i], prefix, plen) == 0) {
                 add_item(add_ctx, k_acpi[i], false, true);
@@ -957,6 +1013,12 @@ static bool sh_clip_info(void *ctx, u32 *out_seq, u32 *out_count, u32 *out_len) 
 
 int main(void) {
     clip_init(&g_sh_clip);
+    {
+        static UAcpiState s_boot_ac;
+        if (uacpi_query(INIT_CAP_SYSINFO, &s_boot_ac)) {
+            (void)uacpi_sync_lid_map_to_kernel(INIT_CAP_SYSINFO, &s_boot_ac);
+        }
+    }
     PosixShOps ops;
     sh_zero(&ops, sizeof(ops));
     ops.clip_set = sh_clip_set;

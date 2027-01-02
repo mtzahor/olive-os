@@ -13,6 +13,7 @@
 #include "mm/heap.h"
 #include "acpi/acpi.h"
 #include "acpi/apic.h"
+#include "acpi/pm.h"
 #include "pci/pci.h"
 #include "gpu/intel_xe.h"
 #include "audio/intel_hda.h"
@@ -113,6 +114,10 @@ static void kernel_selftest(void) {
     kassert(acpi_selftest());
     kprintf("[TEST] ACPI self-tests: PASS\n");
 
+    /* PM / lid switch self-test */
+    kassert(pm_selftest());
+    kprintf("[TEST] PM/Lid self-tests: PASS\n");
+
     /* IPC channel self-send rejection, deep chain destroy, and IOAPIC GSI bounds
      * (uses stack Process cap tables so init keeps pid=1 and selftest-pf keeps pid=2) */
     {
@@ -202,6 +207,11 @@ static void halt_ipi_handler(InterruptFrame *frame) {
     }
 }
 
+static void wake_ipi_handler(InterruptFrame *frame) {
+    (void)frame;
+    apic_eoi();
+}
+
 static void serial_rx_thread(void *arg) {
     (void)arg;
     int esc_state = 0;
@@ -283,6 +293,7 @@ NORETURN void kmain(const OliveBootInfo *bi) {
 
     idt_init();
     idt_register_handler(IRQ_VEC_HALT, halt_ipi_handler);
+    idt_register_handler(IRQ_VEC_WAKE, wake_ipi_handler);
     vmm_init_tlb_shootdown();
     syscall_init();
     kprintf("[ARCH] IDT (256 vectors), PAT(WC), SYSCALL/SYSRET ready\n");
@@ -306,13 +317,15 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     bootsplash_stage(1);
 
     acpi_init(bi->rsdp_phys);
+    pm_init();
     const AcpiInfo *ac = acpi_info();
     kprintf("[ACPI] valid=%u  MADT CPUs=%u  IOAPICs=%u  HPET=%u  MCFG=%u\n",
             ac->valid ? 1U : 0U, ac->cpu_count, ac->ioapic_count,
             ac->has_hpet ? 1U : 0U, ac->mcfg_count);
-    kprintf("[ACPI] FADT=%u  8042=%u  HWRed=%u  S5=%u(%u,%u)  PM1a=0x%lx(%s)\n",
+    kprintf("[ACPI] FADT=%u  8042=%u  HWRed=%u  S3=%u S0ix=%u S5=%u(%u,%u)  PM1a=0x%lx(%s)\n",
             ac->has_fadt ? 1U : 0U, ac->has_8042 ? 1U : 0U,
-            ac->hw_reduced ? 1U : 0U, ac->has_s5 ? 1U : 0U,
+            ac->hw_reduced ? 1U : 0U, ac->has_s3 ? 1U : 0U,
+            ac->low_power_s0_idle ? 1U : 0U, ac->has_s5 ? 1U : 0U,
             (u32)ac->s5_typa, (u32)ac->s5_typb,
             ac->pm1a_cnt_addr, ac->pm1a_cnt_mmio ? "MMIO" : "IO");
     if (ac->mcfg_count > 0) {

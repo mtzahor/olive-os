@@ -153,13 +153,16 @@ void app_send_action(u32 action, i32 val, const char *text) {
     send_wm_msg(APP_MSG_ACTION, &ap, sizeof(ap), 0);
 }
 
-static bool rpc_call_mode(u32 op, const char *arg, u32 len, u32 mode, u32 cap0, WmRpcRepPayload *rep) {
+static bool rpc_call_raw(u32 op, const void *arg_bytes, usize arg_len, u32 len, u32 mode, u32 cap0, WmRpcRepPayload *rep) {
     AppRpcReqPayload req;
     a_memset(&req, 0, sizeof(req));
     req.op = op;
     req.len = len;
     req.mode = mode;
-    if (arg) a_strcpy(req.arg, arg, sizeof(req.arg));
+    if (arg_bytes && arg_len > 0) {
+        if (arg_len > sizeof(req.arg)) arg_len = sizeof(req.arg);
+        a_memcpy(req.arg, arg_bytes, arg_len);
+    }
     if (send_wm_msg(APP_MSG_RPC_REQ, &req, sizeof(req), cap0) != OLIVE_OK) return false;
 
     for (;;) {
@@ -188,6 +191,13 @@ static bool rpc_call_mode(u32 op, const char *arg, u32 len, u32 mode, u32 cap0, 
         }
         ev_push(&m);
     }
+}
+
+static bool rpc_call_mode(u32 op, const char *arg, u32 len, u32 mode, u32 cap0, WmRpcRepPayload *rep) {
+    char tmp[sizeof(((AppRpcReqPayload *)0)->arg)];
+    a_memset(tmp, 0, sizeof(tmp));
+    if (arg) a_strcpy(tmp, arg, sizeof(tmp));
+    return rpc_call_raw(op, arg ? tmp : NULL, arg ? sizeof(tmp) : 0, len, mode, cap0, rep);
 }
 
 static bool rpc_call(u32 op, const char *arg, u32 len, u32 cap0, WmRpcRepPayload *rep) {
@@ -555,6 +565,35 @@ bool rpc_clip_info(u32 *out_seq, u32 *out_count, u32 *out_len) {
     if (out_count) *out_count = rep.v1;
     if (out_len) *out_len = rep.len;
     return true;
+}
+
+static i64 rpc_pm_ctl_raw(u32 sub, u32 arg0, u32 arg1, WmRpcRepPayload *rep) {
+    u8 pack[4];
+    pack[0] = (u8)(arg1 & 0xFFU);
+    pack[1] = (u8)((arg1 >> 8) & 0xFFU);
+    pack[2] = (u8)((arg1 >> 16) & 0xFFU);
+    pack[3] = (u8)((arg1 >> 24) & 0xFFU);
+    if (!rpc_call_raw(RPC_PM_CTL, pack, sizeof(pack), arg0, sub, 0, rep)) return OLIVE_ERR_CLOSED;
+    return rep->status;
+}
+
+i64 rpc_pm_suspend(u32 wake_after_ms, u32 flags, OlivePmResult *out) {
+    WmRpcRepPayload rep;
+    i64 rc = rpc_pm_ctl_raw(0U, wake_after_ms, flags, &rep);
+    if (rc == OLIVE_OK && out && rep.len >= sizeof(*out)) {
+        a_memcpy(out, g_shm->rpc_buf, sizeof(*out));
+    }
+    return rc;
+}
+
+i64 rpc_pm_set_lid_cfg(u32 policy, u32 sim_mode) {
+    WmRpcRepPayload rep;
+    return rpc_pm_ctl_raw(1U, policy, sim_mode, &rep);
+}
+
+i64 rpc_pm_display_blank(bool blank) {
+    WmRpcRepPayload rep;
+    return rpc_pm_ctl_raw(2U, blank ? 1U : 0U, 0U, &rep);
 }
 
 i64 rpc_stor_init_gpt(const OliveInitGptReq *req) {

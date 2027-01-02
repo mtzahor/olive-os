@@ -1975,6 +1975,35 @@ static void handle_rpc_req(AppId id, HostedApp *a, const OliveMsg *msg) {
         break;
     }
 
+    case RPC_PM_CTL: {
+        if (!meta->needs_sysinfo) {
+            rep.status = OLIVE_ERR_ACCESS;
+            break;
+        }
+        u32 arg1 = (u32)(u8)req.arg[0] |
+                   ((u32)(u8)req.arg[1] << 8) |
+                   ((u32)(u8)req.arg[2] << 16) |
+                   ((u32)(u8)req.arg[3] << 24);
+        if (req.mode == 0U) { /* suspend */
+            OlivePmResult res;
+            g_memset(&res, 0, sizeof(res));
+            rep.status = (i32)wm_suspend(req.len, arg1, &res);
+            if (rep.status == OLIVE_OK) {
+                g_memcpy(a->shm->rpc_buf, &res, sizeof(res));
+                rep.len = (u32)sizeof(res);
+                rep.v0 = res.wake_reason;
+            }
+        } else if (req.mode == 1U) { /* set lid cfg */
+            rep.status = (i32)wm_set_lid_cfg(req.len, arg1);
+        } else if (req.mode == 2U) { /* display blank */
+            wm_set_display_blank(req.len != 0U);
+            rep.status = OLIVE_OK;
+        } else {
+            rep.status = OLIVE_ERR_INVAL;
+        }
+        break;
+    }
+
     default:
         rep.status = OLIVE_ERR_INVAL;
         break;
@@ -3208,6 +3237,11 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
     case ACT_POWEROFF:
         if (meta->needs_sysinfo) {
             wm_shutdown(false);
+        }
+        break;
+    case ACT_SUSPEND:
+        if (meta->needs_sysinfo) {
+            (void)wm_suspend(act->val > 0 ? (u32)act->val : 0U, 0U, NULL);
         }
         break;
     case ACT_SAVELOG:

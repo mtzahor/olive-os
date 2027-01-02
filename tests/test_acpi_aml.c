@@ -19,6 +19,8 @@ static OliveAcpiEcIndexReq g_last_idx_req;
 static u32 g_map_calls = 0;
 static OliveAcpiEcMapReq g_last_map_req;
 static i64 g_mock_map_rc = OLIVE_OK;
+static u32 g_lid_set_calls = 0;
+static OliveAcpiLidMap g_last_lid_map;
 static int g_pass = 0;
 static int g_fail = 0;
 
@@ -91,6 +93,22 @@ i64 sys_acpi_ctl(u32 cap, u32 op, u64 a1, u64 a2) {
         memcpy(&g_last_map_req, (const void *)(uintptr_t)a1, sizeof(g_last_map_req));
         if (g_mock_map_rc == OLIVE_OK) g_mock_mapped = 1;
         return g_mock_map_rc;
+    }
+    if (op == OLIVE_ACPI_OP_LID_SET_MAP) {
+        if (!a1) return OLIVE_ERR_INVAL;
+        g_lid_set_calls++;
+        memcpy(&g_last_lid_map, (const void *)(uintptr_t)a1, sizeof(g_last_lid_map));
+        return OLIVE_OK;
+    }
+    if (op == OLIVE_ACPI_OP_PM_INFO) {
+        if (!a1) return OLIVE_ERR_INVAL;
+        OlivePmInfo *pm = (OlivePmInfo *)(uintptr_t)a1;
+        memset(pm, 0, sizeof(*pm));
+        pm->s2idle_supported = 1;
+        pm->lid_state = OLIVE_LID_OPEN;
+        pm->lid_policy = OLIVE_LID_ACT_SUSPEND;
+        pm->lid_map = g_last_lid_map;
+        return OLIVE_OK;
     }
     return OLIVE_ERR_NOTFOUND;
 }
@@ -937,6 +955,111 @@ static void test_userspace_pecm_discovery(void) {
     mock_ec_reset();
 }
 
+static void emit_noop(void *ctx, const char *line) {
+    int *cnt = (int *)ctx;
+    if (cnt && line && line[0]) (*cnt)++;
+}
+
+static void test_lid_aml_discovery(void) {
+    UAcpiAmlSummary s;
+
+    /* 1. Direct Return(LIDS) inside _LID method */
+    static const u8 k_lid_direct[] = {
+        /* OperationRegion(EC0_, EmbeddedControl, 0, 0x100) */
+        0x5B, 0x80, 'E', 'C', '0', '_', 0x03, 0x00, 0x0B, 0x00, 0x01,
+        /* Field(EC0_, ByteAcc) { Reserve(8), LIDS, 1 } -> pkg_len = 13 (0x0D) */
+        0x5B, 0x81, 0x0D, 'E', 'C', '0', '_', 0x01,
+        0x00, 0x08,
+        'L', 'I', 'D', 'S', 0x01,
+        /* Device(LID0) { Name(_HID, "PNP0C0D"), Method(_LID, 0) { Return(LIDS) } } */
+        0x5B, 0x82, 0x1E, 'L', 'I', 'D', '0',
+        0x08, '_', 'H', 'I', 'D', 0x0D, 'P', 'N', 'P', '0', 'C', '0', 'D', 0x00,
+        0x14, 0x0B, '_', 'L', 'I', 'D', 0x00, 0xA4, 'L', 'I', 'D', 'S'
+    };
+    memset(&s, 0, sizeof(s));
+    uacpi_aml_parse(k_lid_direct, sizeof(k_lid_direct), &s);
+    check(s.has_lid == 1, "lid direct: has_lid=1");
+    check(s.lid_map.lid_bit >= 0 && s.lid_map.from_method == 1 && s.lid_map.inverted == 0,
+          "lid direct: resolved from _LID non-inverted");
+
+    /* 2. Guarded Store(LIDS, Local0); Return(Local0) */
+    static const u8 k_lid_local[] = {
+        0x5B, 0x80, 'E', 'C', '0', '_', 0x03, 0x00, 0x0B, 0x00, 0x01,
+        0x5B, 0x81, 0x10, 'E', 'C', '0', '_', 0x01,
+        'E', 'C', 'O', 'K', 0x08, 'L', 'I', 'D', 'S', 0x01,
+        0x14, 0x0E, '_', 'L', 'I', 'D', 0x00,
+        0x70, 'L', 'I', 'D', 'S', 0x60,
+        0xA4, 0x60
+    };
+    memset(&s, 0, sizeof(s));
+    uacpi_aml_parse(k_lid_local, sizeof(k_lid_local), &s);
+    check(s.lid_map.lid_bit >= 0 && strcmp(s.ec_fields[s.lid_map.lid_bit].name, "LIDS") == 0,
+          "lid local: picked LIDS not ECOK");
+    check(s.lid_map.inverted == 0 && s.lid_map.from_method == 1,
+          "lid local: non-inverted _LID");
+
+    /* 3. Inverted Return(LNot(LIDC)) */
+    static const u8 k_lid_lnot[] = {
+        0x5B, 0x80, 'E', 'C', '0', '_', 0x03, 0x00, 0x0B, 0x00, 0x01,
+        0x5B, 0x81, 0x0B, 'E', 'C', '0', '_', 0x01,
+        'L', 'I', 'D', 'C', 0x01,
+        0x14, 0x0C, '_', 'L', 'I', 'D', 0x00, 0xA4, 0x92, 'L', 'I', 'D', 'C'
+    };
+    memset(&s, 0, sizeof(s));
+    uacpi_aml_parse(k_lid_lnot, sizeof(k_lid_lnot), &s);
+    check(s.lid_map.lid_bit >= 0 && s.lid_map.inverted == 1 && s.lid_map.from_method == 1,
+          "lid LNot: inverted _LID detected");
+
+    /* 4. Inverted XOr(LIDB, One, Local0); Return(Local0) */
+    static const u8 k_lid_xor[] = {
+        0x5B, 0x80, 'E', 'C', '0', '_', 0x03, 0x00, 0x0B, 0x00, 0x01,
+        0x5B, 0x81, 0x0B, 'E', 'C', '0', '_', 0x01,
+        'L', 'I', 'D', 'B', 0x01,
+        0x14, 0x0F, '_', 'L', 'I', 'D', 0x00,
+        0x7F, 'L', 'I', 'D', 'B', 0x01, 0x60,
+        0xA4, 0x60
+    };
+    memset(&s, 0, sizeof(s));
+    uacpi_aml_parse(k_lid_xor, sizeof(k_lid_xor), &s);
+    check(s.lid_map.lid_bit >= 0 && s.lid_map.inverted == 1 && s.lid_map.from_method == 1,
+          "lid XOr: inverted _LID detected");
+
+    /* 5. EC MMIO (ECW1) lid field + sync to kernel + formatter + liddebug */
+    memset(&s, 0, sizeof(s));
+    uacpi_aml_register_mmio_region(&s, "ECW1");
+    static const u8 k_lid_mmio[] = {
+        0x5B, 0x81, 0x0D, 'E', 'C', 'W', '1', 0x01,
+        0x00, 0x10, 'L', 'I', 'D', '0', 0x01,
+        0x5B, 0x82, 0x12, 'L', 'I', 'D', 'X',
+        0x08, '_', 'H', 'I', 'D', 0x0D, 'P', 'N', 'P', '0', 'C', '0', 'D', 0x00
+    };
+    uacpi_aml_parse(k_lid_mmio, sizeof(k_lid_mmio), &s);
+    uacpi_resolve_bat_map(&s);
+    check(s.has_lid == 1 && s.lid_map.lid_bit >= 0 && s.lid_map.from_method == 0,
+          "lid heuristic fallback resolved LID0");
+    check(s.ec_fields[s.lid_map.lid_bit].is_mmio == 1, "lid ECW1 marked is_mmio=1");
+
+    UAcpiState st;
+    memset(&st, 0, sizeof(st));
+    st.info.valid = 1;
+    st.info.ec_mmio_present = 1;
+    st.info.ec_mmio_len = 0x100;
+    st.aml = s;
+    g_lid_set_calls = 0;
+    check(uacpi_sync_lid_map_to_kernel(1, &st) && g_lid_set_calls == 1 &&
+          g_last_lid_map.source == OLIVE_LID_SRC_EC_MMIO, "sync lid map EC MMIO to kernel");
+
+    OlivePmInfo pm;
+    memset(&pm, 0, sizeof(pm));
+    check(uacpi_pm_get_info(1, &pm) && pm.s2idle_supported == 1, "pm_get_info ok");
+    char pbuf[512];
+    usize n = uacpi_fmt_pm(&pm, &st, pbuf, sizeof(pbuf));
+    check(n > 0 && strstr(pbuf, "s2idle=yes") && strstr(pbuf, "ec-mmio"), "fmt_pm output");
+    int emitted = 0;
+    uacpi_liddebug(1, &st, emit_noop, &emitted);
+    check(emitted >= 4, "liddebug emitted lines");
+}
+
 int main(void) {
     test_many_devs_and_scope();
     test_named_ec_fields_cap();
@@ -952,6 +1075,7 @@ int main(void) {
     test_asus_ecw1_mmio_and_sbs();
     test_batdebug_excludes_vsec_keeps_ecw1_pecm();
     test_userspace_pecm_discovery();
+    test_lid_aml_discovery();
     printf("[ACPI-TEST] %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

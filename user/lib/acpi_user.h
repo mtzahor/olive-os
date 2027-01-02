@@ -56,6 +56,13 @@ typedef struct {
 } UAcpiBatMap;
 
 typedef struct {
+    i16  lid_bit;
+    u8   inverted;
+    u8   from_method;
+    char dev_name[16];
+} UAcpiLidMap;
+
+typedef struct {
     u8 present;
     u8 typa;
     u8 typb;
@@ -79,6 +86,7 @@ typedef struct {
     UAcpiEcField    ec_fields[UACPI_MAX_EC_FIELDS];
     u32             ec_field_count;
     UAcpiBatMap     bat_map;
+    UAcpiLidMap     lid_map;
     u8              bat_map_init;
     u8              pad_aml[3];
     UAcpiSleepState sleep[6]; /* S0..S5 */
@@ -139,14 +147,22 @@ bool        uacpi_find_mcfg_base(u32 sysinfo_cap, const OliveAcpiInfo *info, u64
 void        uacpi_resolve_bat_map(UAcpiAmlSummary *aml);
 bool        uacpi_query(u32 sysinfo_cap, UAcpiState *out);
 bool        uacpi_poll_power_button(u32 sysinfo_cap, OliveAcpiTelemetry *out_tel);
+u32         uacpi_poll_buttons(u32 sysinfo_cap, OliveAcpiTelemetry *out_tel);
+bool        uacpi_sync_lid_map_to_kernel(u32 sysinfo_cap, const UAcpiState *st);
+bool        uacpi_pm_get_info(u32 sysinfo_cap, OlivePmInfo *out);
 void        uacpi_read_battery(u32 sysinfo_cap, const UAcpiState *st, UAcpiBattery *out);
 void        uacpi_batdebug_aml(const u8 *aml, usize len, u32 table_idx,
                                const char *table_label, UAcpiEmitFn emit, void *ctx);
 void        uacpi_batdebug(u32 sysinfo_cap, const UAcpiState *st, UAcpiEmitFn emit, void *ctx);
+void        uacpi_liddebug(u32 sysinfo_cap, const UAcpiState *st, UAcpiEmitFn emit, void *ctx);
 const char *uacpi_profile_name(u8 profile);
 const char *uacpi_dev_kind_name(u32 kind);
+const char *uacpi_lid_state_name(u8 state);
+const char *uacpi_lid_policy_name(u8 policy);
+const char *uacpi_wake_reason_name(u32 reason);
 
 usize uacpi_fmt_summary(const UAcpiState *st, char *buf, usize cap);
+usize uacpi_fmt_pm(const OlivePmInfo *pm, const UAcpiState *st, char *buf, usize cap);
 usize uacpi_fmt_tables(const OliveAcpiInfo *info, char *buf, usize cap);
 usize uacpi_fmt_devices(const UAcpiAmlSummary *aml, char *buf, usize cap);
 usize uacpi_fmt_thermal(const UAcpiState *st, char *buf, usize cap);

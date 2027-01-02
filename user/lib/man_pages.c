@@ -217,6 +217,33 @@ static const ManPage g_man_pages[] = {
         "tmux(1), vi(1)"
     },
     {
+        "suspend", "pm lid", 1,
+        "suspend Olive OS (s2idle) and configure laptop lid switch policy",
+        "suspend [wake_after_ms]\n"
+        "pm [status|suspend [ms]|lid [suspend|blank|ignore|poweroff|sim <open|closed|real>]|blank <on|off>]\n"
+        "acpi [lid|liddebug|suspend [ms]]",
+        "Enters ACPI s2idle (Modern Standby / S0ix) low-power sleep after flushing\n"
+        "all writable FAT32 volumes and drive caches, blanking display/backlight,\n"
+        "muting Intel HDA audio, pausing watchdogs, and parking secondary CPU cores\n"
+        "in deep idle (MWAIT when bare-metal supported, HLT otherwise). On wake,\n"
+        "resyncs wall-clock time from CMOS RTC and restores display, audio, APs,\n"
+        "and watchdogs.\n"
+        "\n"
+        "Laptop lid state is discovered from ACPI PNP0C0D / _LID AML in userspace\n"
+        "and monitored by the kernel against already-registered EC I/O or MMIO.",
+        "suspend [ms]    Enter s2idle; optional auto-wake timer in milliseconds\n"
+        "pm status       Show sleep modes, MWAIT hint, lid state, policy, and stats\n"
+        "pm lid <pol>    Set close action: suspend, blank, ignore, or poweroff\n"
+        "pm lid sim <m>  Test lid transitions: open, closed, or real\n"
+        "pm blank on|off Manually blank or restore display output\n"
+        "acpi liddebug   Print PNP0C0D / _LID AML field discovery diagnostics",
+        "pm status\n"
+        "suspend 2000\n"
+        "pm lid blank\n"
+        "acpi liddebug",
+        "acpi(1), timedatectl(1)"
+    },
+    {
         "cat", NULL, 1,
         "concatenate and print files",
         "cat [-nbEs] [file...]",

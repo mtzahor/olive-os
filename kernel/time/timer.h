@@ -8,7 +8,9 @@
 
 void timer_init(void);
 void timer_init_ap(void);
+void timer_set_slow_tick(bool slow);
 void timer_init_wall_clock(const OliveBootInfo *bi);
+bool timer_resync_wall_clock(void);
 bool timer_has_hpet(void);
 u64  timer_ticks(void);
 u64  timer_freq_hz(void);

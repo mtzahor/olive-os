@@ -66,3 +66,24 @@ Olive OS includes a 5-step GUI Dual-Boot Installer (`Install Olive OS`, shortcut
 - Ring 0 (`kernel/storage/gpt.c`) unconditionally returns `OLIVE_ERR_ACCESS` for delete/format on any partition that is not explicitly classified as `OLIVE_PART_OLIVE_DATA`, and refuses to initialize any non-blank disk.
 - Ring 0 (`kernel/storage/blk.c`) restricts ESP writes strictly to `/EFI/OLIVE/*`, `/loader/entries/olive-os.conf`, and `/EFI/BOOT/BOOTX64.EFI` **only** when absent or verified to be an Olive OS bootloader (checks both ASCII and UTF-16LE markers).
 - All mutating `SYS_STORAGE_CTL` operations require `CAP_SYSINFO` with `RIGHT_WRITE`, and partition/install RPCs are restricted exclusively to `APP_INSTALLER`.
+
+---
+
+# Suspend, Resume & Laptop Lid Test (ASUS Vivobook N150)
+
+Olive OS implements `s2idle` (Modern Standby / S0ix) suspend and resume with storage cache flushing before sleep, display/backlight blanking, Intel HDA audio muting, watchdog pausing, secondary CPU core parking (`MWAIT` when supported on bare metal, `HLT` otherwise), and CMOS RTC wall-clock resync on wake. Laptop lid state is discovered from ACPI `PNP0C0D` / `_LID` AML in userspace and monitored by the kernel against already-registered EC I/O or MMIO.
+
+## Laptop Test Steps
+
+1. Check sleep capabilities and discovered lid switch mapping:
+   - `pm status`
+   - `acpi liddebug`
+2. Test timed auto-wake suspend (2 seconds):
+   - `suspend 2000`
+   - Verify the screen blanks, then wakes cleanly with `Resumed from s2idle: wake=timer ...`.
+3. Test physical lid close/open (if `acpi liddebug` reports a mapped EC field):
+   - Close the lid for 2 seconds and open it again to verify suspend/resume (or switch policies via `pm lid blank`, `pm lid ignore`, `pm lid poweroff`, or the Battery & Power menubar panel).
+   - If `_LID` is unmapped on your firmware, run `savelog` after `acpi liddebug` and share `\LOG.TXT` from your Mac.
+4. You can simulate lid transitions without closing the lid:
+   - `pm lid blank`
+   - `pm lid sim open` -> `pm lid sim closed` -> `pm lid sim open` -> `pm lid sim real` -> `pm lid suspend`

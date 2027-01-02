@@ -370,3 +370,10 @@ void input_event_counts(u64 *moves, u64 *scrolls, u64 *btns) {
     if (btns) *btns = g_btn_events;
     spin_unlock_irqrestore(&g_in_lock, flags);
 }
+
+u64 input_wake_event_count(void) {
+    u64 flags = spin_lock_irqsave(&g_in_lock);
+    u64 v = g_key_events + g_btn_events;
+    spin_unlock_irqrestore(&g_in_lock, flags);
+    return v;
+}

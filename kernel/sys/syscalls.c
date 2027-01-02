@@ -10,6 +10,7 @@
 #include "cap/irq.h"
 #include "acpi/acpi.h"
 #include "acpi/apic.h"
+#include "acpi/pm.h"
 #include "proc/process.h"
 #include "proc/elf_load.h"
 #include "sched/thread.h"
@@ -1509,7 +1510,11 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
             op == OLIVE_ACPI_OP_EC_LOCK) {
             req_rights = RIGHT_EC_CONFIG;
         } else if (op == OLIVE_ACPI_OP_CLEAR_PM1_STS ||
-                   op == OLIVE_ACPI_OP_POWER_ACTION) {
+                   op == OLIVE_ACPI_OP_POWER_ACTION ||
+                   op == OLIVE_ACPI_OP_PM_SUSPEND ||
+                   op == OLIVE_ACPI_OP_LID_SET_MAP ||
+                   op == OLIVE_ACPI_OP_LID_SET_CFG ||
+                   op == OLIVE_ACPI_OP_DISPLAY_BLANK) {
             req_rights = RIGHT_WRITE;
         } else {
             req_rights = RIGHT_READ;
@@ -1594,6 +1599,30 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
             if (a2 == OLIVE_ACPI_ACT_REBOOT) do_acpi_reboot();
             if (a2 == OLIVE_ACPI_ACT_ENABLE_SCI) return acpi_enable_sci();
             return OLIVE_ERR_INVAL;
+        case OLIVE_ACPI_OP_PM_INFO: {
+            OlivePmInfo info;
+            pm_get_info(&info);
+            return copy_to_user(proc, a2, &info, sizeof(info)) ? OLIVE_OK : OLIVE_ERR_FAULT;
+        }
+        case OLIVE_ACPI_OP_PM_SUSPEND: {
+            OlivePmSuspendReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            OlivePmResult res;
+            i64 prc = pm_suspend(&req, &res);
+            if (prc != OLIVE_OK) return prc;
+            if (a3 != 0 && !copy_to_user(proc, a3, &res, sizeof(res))) return OLIVE_ERR_FAULT;
+            return OLIVE_OK;
+        }
+        case OLIVE_ACPI_OP_LID_SET_MAP: {
+            OliveAcpiLidMap map;
+            if (!copy_from_user(proc, &map, a2, sizeof(map))) return OLIVE_ERR_FAULT;
+            return pm_set_lid_map(&map);
+        }
+        case OLIVE_ACPI_OP_LID_SET_CFG:
+            return pm_set_lid_cfg((u32)a2, (u32)a3);
+        case OLIVE_ACPI_OP_DISPLAY_BLANK:
+            pm_set_display_blank(a2 != 0);
+            return OLIVE_OK;
         default:
             return OLIVE_ERR_INVAL;
         }

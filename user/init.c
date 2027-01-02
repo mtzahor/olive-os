@@ -244,6 +244,24 @@ int main(void) {
         check(syscall4(SYS_REBOOT, (u32)ro_sys, 0, 0, 0) == OLIVE_ERR_ACCESS,
               "RO sysinfo denied reboot");
         {
+            OlivePmInfo pm_ro;
+            OlivePmSuspendReq sreq_ro;
+            OliveAcpiLidMap lmap_ro;
+            for (usize zi = 0; zi < sizeof(pm_ro); zi++) ((u8 *)&pm_ro)[zi] = 0;
+            for (usize zi = 0; zi < sizeof(sreq_ro); zi++) ((u8 *)&sreq_ro)[zi] = 0;
+            for (usize zi = 0; zi < sizeof(lmap_ro); zi++) ((u8 *)&lmap_ro)[zi] = 0;
+            check(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_PM_INFO, (u64)(uintptr_t)&pm_ro, 0) == OLIVE_OK,
+                  "RO sysinfo allowed PM_INFO");
+            check(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_PM_SUSPEND, (u64)(uintptr_t)&sreq_ro, 0) == OLIVE_ERR_ACCESS,
+                  "RO sysinfo denied PM_SUSPEND");
+            check(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_LID_SET_MAP, (u64)(uintptr_t)&lmap_ro, 0) == OLIVE_ERR_ACCESS,
+                  "RO sysinfo denied LID_SET_MAP");
+            check(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_LID_SET_CFG, 0, 0) == OLIVE_ERR_ACCESS,
+                  "RO sysinfo denied LID_SET_CFG");
+            check(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_DISPLAY_BLANK, 1, 0) == OLIVE_ERR_ACCESS,
+                  "RO sysinfo denied DISPLAY_BLANK");
+        }
+        {
             OliveGpuSurfReg dummy_sr;
             OliveGpuBlitBatch dummy_bb;
             OliveGpuPlaneReq dummy_pl;

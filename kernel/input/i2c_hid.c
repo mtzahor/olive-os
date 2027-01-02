@@ -466,12 +466,16 @@ static void poll_one_dev(I2cHidDev *d) {
     }
 }
 
+void i2c_hid_poll_once(void) {
+    for (u32 i = 0; i < g_dev_count; i++) {
+        if (g_devs[i].active) poll_one_dev(&g_devs[i]);
+    }
+}
+
 static void i2c_hid_poll_thread(void *arg) {
     (void)arg;
     for (;;) {
-        for (u32 i = 0; i < g_dev_count; i++) {
-            if (g_devs[i].active) poll_one_dev(&g_devs[i]);
-        }
+        i2c_hid_poll_once();
         sched_sleep_ms(4);
     }
 }

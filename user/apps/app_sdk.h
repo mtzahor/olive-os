@@ -141,6 +141,9 @@ i64  rpc_clip_clear(bool all_history);
 i32  rpc_clip_list(OliveClipMeta *out, i32 max_items);
 i64  rpc_clip_select(u32 idx, u32 action);
 bool rpc_clip_info(u32 *out_seq, u32 *out_count, u32 *out_len);
+i64  rpc_pm_suspend(u32 wake_after_ms, u32 flags, OlivePmResult *out);
+i64  rpc_pm_set_lid_cfg(u32 policy, u32 sim_mode);
+i64  rpc_pm_display_blank(bool blank);
 
 /* App callback accessors */
 const AppCallbacks *app_terminal_cb(void);

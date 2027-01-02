@@ -5,6 +5,7 @@
 #include <olive/input.h>
 #include <olive/net.h>
 #include <olive/gpu.h>
+#include <olive/acpi.h>
 #include <olive/syscall.h>
 #include <olive/wp_pak.h>
 #include <olive/wm_proto.h>
@@ -206,6 +207,9 @@ i64  wm_set_timezone(const char *tz_spec);
 i64  wm_set_wall_time(u64 unix_sec);
 NORETURN void wm_shutdown_mode(bool reboot, u64 reboot_mode);
 NORETURN void wm_shutdown(bool reboot);
+i64  wm_suspend(u32 wake_after_ms, u32 flags, OlivePmResult *out);
+i64  wm_set_lid_cfg(u32 policy, u32 sim_mode);
+void wm_set_display_blank(bool blank);
 void wm_set_brightness(u32 pct);
 void wm_set_night_light(u32 pct);
 u32  wm_get_night_light(void);

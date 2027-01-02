@@ -119,6 +119,14 @@ typedef struct {
     bool has_s5;
     u8   s5_typa;
     u8   s5_typb;
+    bool has_s3;
+    u8   s3_typa;
+    u8   s3_typb;
+    bool low_power_s0_idle;
+    bool has_facs;
+    u64  facs_phys;
+    u64  gpe0_addr;
+    u8   gpe0_len;
 
     bool ec_present;
     u16  ec_cmd_port;
@@ -149,6 +157,8 @@ const AcpiInfo *acpi_info(void);
 void acpi_get_user_info(OliveAcpiInfo *out);
 i64  acpi_read_table_bytes(u32 idx, u32 offset, u8 *dst, u32 max_len);
 void acpi_get_telemetry(OliveAcpiTelemetry *out);
+bool acpi_read_pm1_sts(u16 *out_sts);
+void acpi_set_pm1_en(u16 mask);
 i64  acpi_clear_pm1_sts(u16 mask);
 i64  acpi_ec_read_byte(u8 reg, u8 *out_val);
 i64  acpi_ec_mem_read_byte(u32 offset, u8 *out_val);

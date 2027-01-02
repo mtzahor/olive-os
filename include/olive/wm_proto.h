@@ -152,6 +152,7 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define ACT_SET_WALL_TIME   16U
 #define ACT_SET_NIGHT_LIGHT 17U
 #define ACT_SET_GPU_OPT     18U /* bit0=live_blur, bit1=hw_plane2 */
+#define ACT_SUSPEND         19U /* async s2idle suspend request */
 
 /* RPC ops for APP_MSG_RPC_REQ (brokered by desktop compositor to ramfs/netd) */
 #define RPC_FS_LIST    1U
@@ -194,6 +195,8 @@ _Static_assert(sizeof(OliveAppShm) <= OLIVE_SHM_PIXEL_OFF, "OliveAppShm exceeds 
 #define RPC_CLIP_LIST        36U  /* reply OliveClipMeta[] in rpc_buf, v0=count */
 #define RPC_CLIP_SELECT      37U  /* index in len, OLIVE_CLIP_SEL_* in mode */
 #define RPC_CLIP_INFO        38U  /* reply v0=seq, v1=count, len=active_len (allowed unfocused) */
+/* Power management & lid control (sysinfo-only apps) */
+#define RPC_PM_CTL           39U  /* mode=sub (0=suspend,1=lid_cfg,2=blank), len=arg0, arg[0..3]=LE arg1; reply OlivePmResult in rpc_buf for sub=0 */
 
 typedef struct {
     u32 vol_id;

@@ -111,6 +111,7 @@ KERNEL_C_SRCS := \
 	kernel/mm/heap.c \
 	kernel/acpi/acpi.c \
 	kernel/acpi/apic.c \
+	kernel/acpi/pm.c \
 	kernel/pci/pci.c \
 	kernel/gpu/intel_xe.c \
 	kernel/gpu/intel_xe_bcs.c \

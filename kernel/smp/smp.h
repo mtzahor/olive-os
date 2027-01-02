@@ -16,6 +16,7 @@ typedef struct CpuLocal {
     bool is_bsp;
     volatile bool ap_entered;
     volatile bool online;
+    volatile bool parked;
 
     struct Thread *current;
     struct Thread *idle;

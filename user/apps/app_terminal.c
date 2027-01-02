@@ -1499,6 +1499,124 @@ static void term_batdebug_emit(void *ctx, const char *line) {
     }
 }
 
+static void cmd_suspend(const char *arg) {
+    if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
+    u32 wake_ms = 0U;
+    const char *s = skip_ws(arg);
+    if (*s) {
+        if (!parse_u32_hex_or_dec(s, &wake_ms) || wake_ms > 86400000U) {
+            term_println_c("  usage: suspend [wake_after_ms]", 4);
+            return;
+        }
+    }
+    OlivePmResult res;
+    a_memset(&res, 0, sizeof(res));
+    i64 rc = rpc_pm_suspend(wake_ms, 0U, &res);
+    if (rc != OLIVE_OK) {
+        term_println_c("  suspend failed or busy", 5);
+        return;
+    }
+    char line[160]; usize p = 0;
+    a_append(line, &p, sizeof(line), "Resumed from s2idle: wake=");
+    a_append(line, &p, sizeof(line), uacpi_wake_reason_name(res.wake_reason));
+    a_append(line, &p, sizeof(line), " slept=");
+    p += a_fmt_u64(line + p, sizeof(line) - p, res.slept_ms);
+    a_append(line, &p, sizeof(line), "ms aps=");
+    p += a_fmt_u64(line + p, sizeof(line) - p, res.aps_parked);
+    a_append(line, &p, sizeof(line), "/");
+    p += a_fmt_u64(line + p, sizeof(line) - p, res.aps_total);
+    a_append(line, &p, sizeof(line), " rtc=");
+    a_append(line, &p, sizeof(line), res.rtc_resynced ? "resynced" : "kept");
+    term_println_c(line, 1);
+}
+
+static bool parse_lid_policy_tok(const char *s, u32 *out) {
+    if (u_strcmp(s, "suspend") == 0)  { *out = OLIVE_LID_ACT_SUSPEND; return true; }
+    if (u_strcmp(s, "blank") == 0)    { *out = OLIVE_LID_ACT_BLANK; return true; }
+    if (u_strcmp(s, "ignore") == 0)   { *out = OLIVE_LID_ACT_IGNORE; return true; }
+    if (u_strcmp(s, "poweroff") == 0) { *out = OLIVE_LID_ACT_POWEROFF; return true; }
+    return false;
+}
+
+static void cmd_pm(int argc, char **argv) {
+    if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
+    const char *sub = (argc >= 2) ? argv[1] : "status";
+    if (u_strcmp(sub, "status") == 0) {
+        static UAcpiState s_st;
+        OlivePmInfo pm;
+        (void)uacpi_query(APP_CAP_SYSINFO, &s_st);
+        if (!uacpi_pm_get_info(APP_CAP_SYSINFO, &pm)) {
+            term_println_c("  PM unavailable", 5);
+            return;
+        }
+        static char s_buf[1024];
+        uacpi_fmt_pm(&pm, &s_st, s_buf, sizeof(s_buf));
+        term_println_c(s_buf, 0);
+        return;
+    }
+    if (u_strcmp(sub, "suspend") == 0) {
+        cmd_suspend(argc >= 3 ? argv[2] : "");
+        return;
+    }
+    if (u_strcmp(sub, "blank") == 0) {
+        if (argc >= 3 && u_strcmp(argv[2], "on") == 0) {
+            (void)rpc_pm_display_blank(true);
+            term_println_c("Display blanked", 1);
+        } else if (argc >= 3 && u_strcmp(argv[2], "off") == 0) {
+            (void)rpc_pm_display_blank(false);
+            term_println_c("Display restored", 1);
+        } else {
+            term_println_c("  usage: pm blank <on|off>", 4);
+        }
+        return;
+    }
+    if (u_strcmp(sub, "lid") == 0) {
+        OlivePmInfo pm;
+        if (!uacpi_pm_get_info(APP_CAP_SYSINFO, &pm)) {
+            term_println_c("  PM unavailable", 5);
+            return;
+        }
+        if (argc < 3) {
+            char line[96]; usize p = 0;
+            a_append(line, &p, sizeof(line), "Lid Switch: ");
+            a_append(line, &p, sizeof(line), uacpi_lid_state_name(pm.lid_state));
+            if (pm.lid_simulated) a_append(line, &p, sizeof(line), " (sim)");
+            a_append(line, &p, sizeof(line), "  policy=");
+            a_append(line, &p, sizeof(line), uacpi_lid_policy_name(pm.lid_policy));
+            term_println_c(line, 1);
+            return;
+        }
+        u32 pol = pm.lid_policy;
+        if (u_strcmp(argv[2], "sim") == 0 && argc >= 4) {
+            u32 sim = OLIVE_LID_SIM_KEEP;
+            if (u_strcmp(argv[3], "open") == 0) sim = OLIVE_LID_SIM_OPEN;
+            else if (u_strcmp(argv[3], "closed") == 0) sim = OLIVE_LID_SIM_CLOSED;
+            else if (u_strcmp(argv[3], "real") == 0) sim = OLIVE_LID_SIM_REAL;
+            else { term_println_c("  usage: pm lid sim <open|closed|real>", 4); return; }
+            if (rpc_pm_set_lid_cfg(pol, sim) == OLIVE_OK) {
+                term_println_c("Lid simulation updated", 1);
+            } else {
+                term_println_c("  failed to update lid sim", 5);
+            }
+            return;
+        }
+        if (parse_lid_policy_tok(argv[2], &pol)) {
+            if (rpc_pm_set_lid_cfg(pol, OLIVE_LID_SIM_KEEP) == OLIVE_OK) {
+                char line[64]; usize p = 0;
+                a_append(line, &p, sizeof(line), "Lid policy: ");
+                a_append(line, &p, sizeof(line), uacpi_lid_policy_name((u8)pol));
+                term_println_c(line, 1);
+            } else {
+                term_println_c("  failed to update lid policy", 5);
+            }
+            return;
+        }
+        term_println_c("  usage: pm lid [suspend|blank|ignore|poweroff|sim <open|closed|real>]", 4);
+        return;
+    }
+    term_println_c("  usage: pm [status|suspend [ms]|lid [suspend|blank|ignore|poweroff|sim ...]|blank <on|off>]", 4);
+}
+
 static void cmd_acpi(const char *arg) {
     if (!g_shm->has_sysinfo) { term_println_c("  (no sysinfo cap)", 4); return; }
     const char *sub = skip_ws(arg);
@@ -1511,6 +1629,10 @@ static void cmd_acpi(const char *arg) {
     if (u_strcmp(sub, "reboot") == 0) {
         term_println_c("ACPI reset...", 4);
         app_send_action(ACT_REBOOT, 0, NULL);
+        return;
+    }
+    if (starts_with(sub, "suspend")) {
+        cmd_suspend(skip_ws(sub + 7));
         return;
     }
 
@@ -1540,6 +1662,23 @@ static void cmd_acpi(const char *arg) {
         term_println_c(s_out, 0);
     } else if (u_strcmp(sub, "batdebug") == 0) {
         uacpi_batdebug(APP_CAP_SYSINFO, &s_acpi, term_batdebug_emit, NULL);
+    } else if (u_strcmp(sub, "lid") == 0) {
+        OlivePmInfo pm;
+        if (uacpi_pm_get_info(APP_CAP_SYSINFO, &pm)) {
+            char line[128]; usize p = 0;
+            a_append(line, &p, sizeof(line), "Lid Switch: state=");
+            a_append(line, &p, sizeof(line), uacpi_lid_state_name(pm.lid_state));
+            if (pm.lid_simulated) a_append(line, &p, sizeof(line), " (sim)");
+            a_append(line, &p, sizeof(line), "  policy=");
+            a_append(line, &p, sizeof(line), uacpi_lid_policy_name(pm.lid_policy));
+            a_append(line, &p, sizeof(line), "  PNP0C0D=");
+            a_append(line, &p, sizeof(line), s_acpi.aml.has_lid ? "yes" : "no");
+            term_println_c(line, 1);
+        } else {
+            term_println_c("  PM unavailable", 5);
+        }
+    } else if (u_strcmp(sub, "liddebug") == 0) {
+        uacpi_liddebug(APP_CAP_SYSINFO, &s_acpi, term_batdebug_emit, NULL);
     } else if (starts_with(sub, "ec")) {
         const char *rest = skip_ws(sub + 2);
         if (!*rest) {
@@ -1603,7 +1742,7 @@ static void cmd_acpi(const char *arg) {
         uacpi_fmt_hex_dump(raw, (usize)got, 0, s_out, sizeof(s_out));
         term_println_c(s_out, 0);
     } else {
-        term_println_c("  usage: acpi [info|tables|devices|thermal|battery|batdebug|ec [reg]|dump <SIG>|poweroff|reboot]", 4);
+        term_println_c("  usage: acpi [info|tables|devices|thermal|battery|batdebug|lid|liddebug|suspend [ms]|ec [reg]|dump <SIG>|poweroff|reboot]", 4);
     }
 }
 
@@ -1846,6 +1985,19 @@ static void cmd_sectest(void) {
                        "RO sysinfo rejects acpi_ctl ec_mem_map", &fails);
             sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_EC_LOCK, 0, 0) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects acpi_ctl ec_lock", &fails);
+            OlivePmInfo pm_ro; a_memset(&pm_ro, 0, sizeof(pm_ro));
+            OlivePmSuspendReq sreq_ro; a_memset(&sreq_ro, 0, sizeof(sreq_ro));
+            OliveAcpiLidMap lmap_ro; a_memset(&lmap_ro, 0, sizeof(lmap_ro));
+            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_PM_INFO, (u64)(uintptr_t)&pm_ro, 0) == OLIVE_OK,
+                       "RO sysinfo allows acpi_ctl pm_info", &fails);
+            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_PM_SUSPEND, (u64)(uintptr_t)&sreq_ro, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects acpi_ctl pm_suspend", &fails);
+            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_LID_SET_MAP, (u64)(uintptr_t)&lmap_ro, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects acpi_ctl lid_set_map", &fails);
+            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_LID_SET_CFG, 0, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects acpi_ctl lid_set_cfg", &fails);
+            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_DISPLAY_BLANK, 1, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects acpi_ctl display_blank", &fails);
             OliveFbMapInfo fb_dummy; a_memset(&fb_dummy, 0, sizeof(fb_dummy));
             sec_expect(sys_fb_map((u32)ro_sys, &fb_dummy) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects fb_map", &fails);
@@ -2164,7 +2316,7 @@ static const char *const k_term_native_cmds[] = {
     "caps", "klog", "ramprobe", "bootlog", "savelog", "stortest", "storguardtest",
     "ipcbench", "fputest", "sectest", "ecsectest", "faultstorm", "net", "ping",
     "nslookup", "curl", "open", "kill", "crash", "theme", "wallpaper", "bootsplash",
-    "fps", "tmux", "ssh", "ssh-keygen", NULL
+    "fps", "tmux", "ssh", "ssh-keygen", "suspend", "pm", NULL
 };
 
 static void tc_add_list(const char *const *list, const char *prefix,
@@ -2199,7 +2351,7 @@ static bool term_native_complete(void *ctx, const char *cmd, int arg_idx,
         if (arg_idx == 1) {
             static const char *const k_acpi[] = {
                 "info", "tables", "devices", "thermal", "battery", "batdebug",
-                "ec", "dump", "poweroff", "reboot", NULL
+                "lid", "liddebug", "suspend", "ec", "dump", "poweroff", "reboot", NULL
             };
             tc_add_list(k_acpi, prefix, add_item, add_ctx);
             return true;
@@ -2209,6 +2361,29 @@ static bool term_native_complete(void *ctx, const char *cmd, int arg_idx,
                 "FACP", "DSDT", "APIC", "MCFG", "HPET", "SSDT", "FACS", "XSDT", "RSDT", NULL
             };
             tc_add_list(k_tbls, prefix, add_item, add_ctx);
+            return true;
+        }
+        return false;
+    }
+    if (u_strcmp(cmd, "pm") == 0) {
+        if (arg_idx == 1) {
+            static const char *const k_pm[] = { "status", "suspend", "lid", "blank", NULL };
+            tc_add_list(k_pm, prefix, add_item, add_ctx);
+            return true;
+        }
+        if (arg_idx == 2 && u_strcmp(prev_arg, "lid") == 0) {
+            static const char *const k_lid[] = { "suspend", "blank", "ignore", "poweroff", "sim", NULL };
+            tc_add_list(k_lid, prefix, add_item, add_ctx);
+            return true;
+        }
+        if (arg_idx == 2 && u_strcmp(prev_arg, "blank") == 0) {
+            static const char *const k_bl[] = { "on", "off", NULL };
+            tc_add_list(k_bl, prefix, add_item, add_ctx);
+            return true;
+        }
+        if (arg_idx == 3 && u_strcmp(prev_arg, "sim") == 0) {
+            static const char *const k_sim[] = { "open", "closed", "real", NULL };
+            tc_add_list(k_sim, prefix, add_item, add_ctx);
             return true;
         }
         return false;
@@ -2702,6 +2877,8 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
         app_send_action(ACT_STOR_GUARD_TEST, dev_id | corrupt, NULL);
     }
     else if (u_strcmp(c, "ipcbench") == 0) cmd_ipcbench();
+    else if (u_strcmp(c, "suspend") == 0) cmd_suspend(argc >= 2 ? argv[1] : "");
+    else if (u_strcmp(c, "pm") == 0) cmd_pm(argc, argv);
     else if (u_strcmp(c, "fputest") == 0) cmd_fputest();
     else if (u_strcmp(c, "sectest") == 0) cmd_sectest();
     else if (u_strcmp(c, "ecsectest") == 0) (void)cmd_ecsectest();

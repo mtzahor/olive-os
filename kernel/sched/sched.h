@@ -23,6 +23,8 @@ void    sched_reap_thread(Thread *target);
 u32     sched_reap_deferred(void);
 u32     sched_collect_children(u32 parent_pid, Process **out, u32 max_out);
 u32     sched_shutdown_reap_all(const char *reason);
+u32     sched_suspend_quiesce(u32 *out_total_aps);
+void    sched_suspend_resume(void);
 void    sched_kill_process_others(Process *p, i64 exit_code);
 bool    sched_process_has_live_threads(Process *p, Thread *exclude);
 void    sched_set_zombie_and_exit(i64 code) NORETURN;

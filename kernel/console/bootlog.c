@@ -431,9 +431,27 @@ void bootlog_watchdog_enable(u64 timeout_ticks) {
     __atomic_store_n(&g_wd_enabled, timeout_ticks > 0 ? 1U : 0U, __ATOMIC_SEQ_CST);
 }
 
+static volatile u32 g_wd_saved_enabled = 0;
+static volatile u32 g_wd_saved_desktop_enabled = 0;
+
 void bootlog_watchdog_disable(void) {
     __atomic_store_n(&g_wd_enabled, 0U, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_wd_desktop_enabled, 0U, __ATOMIC_SEQ_CST);
+}
+
+void bootlog_watchdog_suspend(void) {
+    g_wd_saved_enabled = __atomic_exchange_n(&g_wd_enabled, 0U, __ATOMIC_SEQ_CST);
+    g_wd_saved_desktop_enabled = __atomic_exchange_n(&g_wd_desktop_enabled, 0U, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_wd_missed_ticks, 0ULL, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_wd_desktop_missed_ticks, 0ULL, __ATOMIC_SEQ_CST);
+}
+
+void bootlog_watchdog_resume(void) {
+    __atomic_store_n(&g_wd_missed_ticks, 0ULL, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_wd_desktop_missed_ticks, 0ULL, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_wd_fired, 0U, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_wd_enabled, g_wd_saved_enabled, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_wd_desktop_enabled, g_wd_saved_desktop_enabled, __ATOMIC_SEQ_CST);
 }
 
 void bootlog_watchdog_pet(void) {

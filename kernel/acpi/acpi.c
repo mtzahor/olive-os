@@ -394,7 +394,7 @@ static void scan_aml_for_ec(const u8 *aml, u32 aml_len) {
     }
 }
 
-static void parse_dsdt_s5(u64 dsdt_phys) {
+static void parse_dsdt_sleep_states(u64 dsdt_phys) {
     if (dsdt_phys == 0) return;
     const SdtHeader *hdr_tmp = (const SdtHeader *)acpi_map_table_ro(dsdt_phys, sizeof(SdtHeader));
     if (!hdr_tmp || memcmp(hdr_tmp->signature, "DSDT", 4) != 0 ||
@@ -411,7 +411,9 @@ static void parse_dsdt_s5(u64 dsdt_phys) {
     scan_aml_for_ec(aml, aml_len);
 
     for (u32 i = 1; i + 5 < aml_len; i++) {
-        if (memcmp(aml + i, "_S5_", 4) != 0) continue;
+        bool is_s5 = (memcmp(aml + i, "_S5_", 4) == 0);
+        bool is_s3 = (memcmp(aml + i, "_S3_", 4) == 0);
+        if (!is_s5 && !is_s3) continue;
         u8 prev = aml[i - 1];
         if (prev != 0x08 && prev != '\\' && prev != '^') continue;
         u32 p = i + 4;
@@ -424,10 +426,16 @@ static void parse_dsdt_s5(u64 dsdt_phys) {
         u8 typa = 0, typb = 0;
         if (!decode_aml_int(aml, aml_len, &p, &typa)) continue;
         if (!decode_aml_int(aml, aml_len, &p, &typb)) continue;
-        g_acpi.s5_typa = typa & 0x07U;
-        g_acpi.s5_typb = typb & 0x07U;
-        g_acpi.has_s5 = true;
-        return;
+        if (is_s5 && !g_acpi.has_s5) {
+            g_acpi.s5_typa = typa & 0x07U;
+            g_acpi.s5_typb = typb & 0x07U;
+            g_acpi.has_s5 = true;
+        } else if (is_s3 && !g_acpi.has_s3) {
+            g_acpi.s3_typa = typa & 0x07U;
+            g_acpi.s3_typb = typb & 0x07U;
+            g_acpi.has_s3 = true;
+        }
+        if (g_acpi.has_s3 && g_acpi.has_s5) return;
     }
 }
 
@@ -454,7 +462,24 @@ static void parse_fadt(const SdtHeader *hdr) {
     g_acpi.acpi_enable = f->acpi_enable;
     g_acpi.pm1_evt_len = f->pm1_evt_len ? f->pm1_evt_len : 4;
     g_acpi.hw_reduced = (f->flags & (1U << 20)) != 0;
+    g_acpi.low_power_s0_idle = (f->flags & (1U << 21)) != 0;
     g_acpi.pm_tmr_32 = (f->flags & (1U << 8)) != 0;
+    g_acpi.gpe0_len = f->gpe0_len;
+    if (hdr->length >= 232 && f->x_gpe0_blk.address != 0) {
+        g_acpi.gpe0_addr = f->x_gpe0_blk.address;
+    } else if (f->gpe0_blk != 0) {
+        g_acpi.gpe0_addr = f->gpe0_blk;
+    }
+    u64 facs_p = (hdr->length >= 140 && f->x_firmware_ctrl != 0)
+                     ? f->x_firmware_ctrl
+                     : (u64)f->firmware_ctrl;
+    if (facs_p != 0) {
+        const u8 *facs = acpi_map_table_ro(facs_p, 64);
+        if (facs && memcmp(facs, "FACS", 4) == 0) {
+            g_acpi.has_facs = true;
+            g_acpi.facs_phys = facs_p;
+        }
+    }
     g_acpi.pm1a_cnt_blk = f->pm1a_cnt_blk;
     /* IAPC_BOOT_ARCH bit 1 = 8042 present (valid on ACPI rev >= 2) */
     g_acpi.has_8042 = (hdr->revision >= 2) ? ((f->iapc_boot_arch & (1U << 1)) != 0) : true;
@@ -523,7 +548,7 @@ static void parse_fadt(const SdtHeader *hdr) {
     }
 
     u64 dsdt_phys = (hdr->length >= 148 && f->x_dsdt != 0) ? f->x_dsdt : (u64)f->dsdt;
-    parse_dsdt_s5(dsdt_phys);
+    parse_dsdt_sleep_states(dsdt_phys);
 }
 
 static void inspect_table(u64 phys) {
@@ -764,6 +789,9 @@ void acpi_get_user_info(OliveAcpiInfo *out) {
     if (g_acpi.has_reset_reg)  flags |= OLIVE_ACPI_FLAG_RESET;
     if (g_acpi.hw_reduced)     flags |= OLIVE_ACPI_FLAG_HW_RED;
     if (g_acpi.has_legacy_pic) flags |= OLIVE_ACPI_FLAG_LEGACY_PIC;
+    if (g_acpi.has_s3)         flags |= OLIVE_ACPI_FLAG_S3;
+    if (g_acpi.low_power_s0_idle) flags |= OLIVE_ACPI_FLAG_S0IX;
+    if (g_acpi.has_facs)       flags |= OLIVE_ACPI_FLAG_FACS;
     out->flags = flags;
 
     out->table_count = g_acpi.table_count;
@@ -795,6 +823,14 @@ void acpi_get_user_info(OliveAcpiInfo *out) {
     out->ec_index_edat_off = g_acpi.ec_index_edat_off;
     out->ec_config_locked = g_acpi.ec_config_locked ? 1U : 0U;
     out->ec_index_base = g_acpi.ec_index_base;
+    out->has_s3 = g_acpi.has_s3 ? 1U : 0U;
+    out->s3_typa = g_acpi.s3_typa;
+    out->s3_typb = g_acpi.s3_typb;
+    out->low_power_s0_idle = g_acpi.low_power_s0_idle ? 1U : 0U;
+    out->has_facs = g_acpi.has_facs ? 1U : 0U;
+    out->gpe0_len = g_acpi.gpe0_len;
+    out->facs_phys = g_acpi.facs_phys;
+    out->gpe0_addr = g_acpi.gpe0_addr;
 
     for (u32 i = 0; i < g_acpi.table_count && i < OLIVE_ACPI_MAX_TABLES; i++) {
         const AcpiTableEntry *src = &g_acpi.tables[i];
@@ -903,6 +939,29 @@ void acpi_get_telemetry(OliveAcpiTelemetry *out) {
             out->ec_present = 1U;
             out->ec_status = st;
         }
+    }
+}
+
+bool acpi_read_pm1_sts(u16 *out_sts) {
+    if (!out_sts || g_acpi.pm1a_evt_addr == 0) return false;
+    if (g_acpi.pm1a_evt_mmio && g_acpi.pm1a_evt_ptr) {
+        *out_sts = *(volatile u16 *)g_acpi.pm1a_evt_ptr;
+        return true;
+    }
+    if (!g_acpi.pm1a_evt_mmio && g_acpi.pm1a_evt_addr <= 0xFFFFULL) {
+        *out_sts = inw((u16)g_acpi.pm1a_evt_addr);
+        return true;
+    }
+    return false;
+}
+
+void acpi_set_pm1_en(u16 mask) {
+    if (g_acpi.pm1a_evt_addr == 0) return;
+    u16 en_off = (u16)(g_acpi.pm1_evt_len >= 4 ? (g_acpi.pm1_evt_len / 2) : 2);
+    if (g_acpi.pm1a_evt_mmio && g_acpi.pm1a_evt_ptr) {
+        *(volatile u16 *)(g_acpi.pm1a_evt_ptr + en_off) = mask;
+    } else if (!g_acpi.pm1a_evt_mmio && g_acpi.pm1a_evt_addr + en_off <= 0xFFFFULL) {
+        outw((u16)(g_acpi.pm1a_evt_addr + en_off), mask);
     }
 }
 
@@ -1142,7 +1201,11 @@ u32 acpi_status_text(char *buf, usize max_len) {
     p = ac_u64(buf, p, max_len, g_acpi.table_count);
     p = ac_str(buf, p, max_len, "  SCI=");
     p = ac_u64(buf, p, max_len, g_acpi.sci_int);
-    p = ac_str(buf, p, max_len, "\n  S5=");
+    p = ac_str(buf, p, max_len, "\n  S3=");
+    p = ac_str(buf, p, max_len, g_acpi.has_s3 ? "yes" : "no");
+    p = ac_str(buf, p, max_len, "  S0ix=");
+    p = ac_str(buf, p, max_len, g_acpi.low_power_s0_idle ? "yes" : "no");
+    p = ac_str(buf, p, max_len, "  S5=");
     p = ac_str(buf, p, max_len, g_acpi.has_s5 ? "yes" : "no");
     p = ac_str(buf, p, max_len, "  HWRed=");
     p = ac_str(buf, p, max_len, g_acpi.hw_reduced ? "yes" : "no");

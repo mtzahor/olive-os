@@ -112,6 +112,11 @@ static OliveAudioInfo g_audio_info;
 static OliveAcpiTelemetry g_acpi_tel;
 static UAcpiState g_acpi_state;
 static UAcpiBattery g_battery;
+static OlivePmInfo g_pm_info;
+static u8     g_lid_last_state = OLIVE_LID_UNKNOWN;
+static u8     g_lid_close_debounce = 0;
+static u64    g_last_lid_poll_ns = 0;
+static bool   g_lid_blanked = false;
 static OliveWifiCtl g_wifi_status;
 static u64    g_perf_win_ns = 0;
 static u32    g_perf_frames_sec = 0;
@@ -254,8 +259,8 @@ static Rect menubar_gpu_pill_rect(void) {
     Rect np = menubar_net_pill_rect();
     return (Rect){ np.x - 122, np.y, 114, np.h };
 }
-static Rect battery_menu_rect(void) { return (Rect){ (i32)g_fb_w - 310, MENUBAR_H + 6, 298, 296 }; }
-static Rect power_menu_rect(void) { return (Rect){ (i32)g_fb_w - 180, MENUBAR_H + 6, 170, 12 + 2 * 36 }; }
+static Rect battery_menu_rect(void) { return (Rect){ (i32)g_fb_w - 310, MENUBAR_H + 6, 298, 344 }; }
+static Rect power_menu_rect(void) { return (Rect){ (i32)g_fb_w - 180, MENUBAR_H + 6, 170, 12 + 3 * 36 }; }
 static Rect theme_menu_rect(void) {
     i32 extra = ((g_gpu_info.flags & OLIVE_GPU_FLAG_BACKLIGHT) ? 44 : 0) +
                 ((g_audio_info.flags & OLIVE_AUDIO_FLAG_PRESENT) ? 44 : 0);
@@ -342,6 +347,7 @@ void wm_open_battery_menu(bool open) {
         (void)sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_TELEMETRY, (u64)&g_acpi_tel, 0);
         g_acpi_state.tel = g_acpi_tel;
         uacpi_read_battery(INIT_CAP_SYSINFO, &g_acpi_state, &g_battery);
+        (void)uacpi_pm_get_info(INIT_CAP_SYSINFO, &g_pm_info);
     }
     g_dirty_all = true;
 }
@@ -743,6 +749,97 @@ NORETURN void wm_shutdown(bool reboot) {
     wm_shutdown_mode(reboot, OLIVE_REBOOT_NORMAL);
 }
 
+static void wm_draw_blank_overlay(const char *msg) {
+    Rect full = { 0, 0, (i32)g_fb_w, (i32)g_fb_h };
+    gfx_set_clip(full);
+    gfx_fill_rect(0, 0, (i32)g_fb_w, (i32)g_fb_h, RGB(0, 0, 0));
+    if (msg && msg[0]) {
+        gfx_draw_text_center(&g_font_ui15b, full, msg, RGB(196, 206, 188));
+    }
+    gfx_present_frame(full);
+}
+
+void wm_set_display_blank(bool blank) {
+    (void)sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_DISPLAY_BLANK, blank ? 1ULL : 0ULL, 0);
+    g_lid_blanked = blank;
+    g_pm_info.display_blanked = blank ? 1U : 0U;
+    if (blank) {
+        wm_set_hw_cursor_visible(false);
+        wm_draw_blank_overlay("");
+    } else {
+        wm_set_hw_cursor_visible(true);
+        g_dirty_all = true;
+        wm_render();
+    }
+}
+
+i64 wm_set_lid_cfg(u32 policy, u32 sim_mode) {
+    i64 rc = sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_LID_SET_CFG, (u64)policy, (u64)sim_mode);
+    if (rc == OLIVE_OK) {
+        (void)uacpi_pm_get_info(INIT_CAP_SYSINFO, &g_pm_info);
+        if (g_battery_menu) wm_request_redraw_rect(battery_menu_rect());
+    }
+    return rc;
+}
+
+static void wm_refresh_audio(void);
+
+i64 wm_suspend(u32 wake_after_ms, u32 flags, OlivePmResult *out) {
+    g_power_menu = false;
+    g_theme_menu = false;
+    g_battery_menu = false;
+    g_clock_menu = false;
+    g_clip_menu = false;
+    g_ctx_menu = false;
+    g_launcher_open = false;
+
+    wm_set_hw_cursor_visible(false);
+    wm_draw_blank_overlay("Suspending Olive OS...");
+
+    OlivePmSuspendReq req;
+    g_memset(&req, 0, sizeof(req));
+    req.mode = OLIVE_PM_MODE_S2IDLE;
+    req.wake_after_ms = wake_after_ms;
+    req.wake_mask = OLIVE_WAKE_DEFAULT;
+    req.flags = flags;
+
+    OlivePmResult res;
+    g_memset(&res, 0, sizeof(res));
+    i64 rc = sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_PM_SUSPEND,
+                          (u64)(uintptr_t)&req, (u64)(uintptr_t)&res);
+
+    (void)sys_watchdog_pet(INIT_CAP_SYSINFO, 0);
+    g_last_tick_ns = sys_get_time_ns();
+    g_lid_blanked = false;
+    wm_set_hw_cursor_visible(true);
+    sys_gpu_info(INIT_CAP_SYSINFO, &g_gpu_info);
+    wm_refresh_audio();
+    (void)sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_TELEMETRY, (u64)&g_acpi_tel, 0);
+    g_acpi_state.tel = g_acpi_tel;
+    uacpi_read_battery(INIT_CAP_SYSINFO, &g_acpi_state, &g_battery);
+    (void)uacpi_pm_get_info(INIT_CAP_SYSINFO, &g_pm_info);
+    g_lid_last_state = g_pm_info.lid_state;
+    g_lid_close_debounce = 0;
+
+    g_dirty_all = true;
+    wm_render();
+
+    if (rc == OLIVE_OK) {
+        if (out) g_memcpy(out, &res, sizeof(res));
+        char msg[64]; usize mp = 0;
+        g_append(msg, &mp, sizeof(msg), "Resumed (");
+        g_append(msg, &mp, sizeof(msg), uacpi_wake_reason_name(res.wake_reason));
+        g_append(msg, &mp, sizeof(msg), ", ");
+        mp += g_fmt_u64(msg + mp, sizeof(msg) - mp, res.slept_ms);
+        g_append(msg, &mp, sizeof(msg), "ms)");
+        wm_show_toast(msg);
+    } else {
+        wm_show_toast("Suspend unavailable or busy");
+    }
+    g_dirty_all = true;
+    return rc;
+}
+
 void wm_close_app(AppId id) {
     if (id >= APP_COUNT) return;
     host_close(id);
@@ -929,6 +1026,10 @@ void wm_init(void) {
     (void)uacpi_query(INIT_CAP_SYSINFO, &g_acpi_state);
     g_acpi_tel = g_acpi_state.tel;
     uacpi_read_battery(INIT_CAP_SYSINFO, &g_acpi_state, &g_battery);
+    (void)uacpi_sync_lid_map_to_kernel(INIT_CAP_SYSINFO, &g_acpi_state);
+    (void)uacpi_pm_get_info(INIT_CAP_SYSINFO, &g_pm_info);
+    g_lid_last_state = g_pm_info.lid_state;
+    g_last_lid_poll_ns = g_last_tick_ns;
 
     apply_wallpaper_immediate((int)g_th->default_wp);
     layout_default_windows();
@@ -1127,10 +1228,13 @@ void wm_handle_event(const OliveInputEvent *ev) {
             Rect br = battery_menu_rect();
             i32 ry = ev->y - br.y;
             i32 rx = ev->x - br.x;
-            if (ry >= 246 && ry < 280) {
-                if (rx >= 12 && rx < 100) hmi = 0;
-                else if (rx >= 106 && rx < 194) hmi = 1;
-                else if (rx >= 200 && rx < 286) hmi = 2;
+            if (ry >= 246 && ry < 280 && rx >= 134 && rx < 286) {
+                hmi = 10;
+            } else if (ry >= 294 && ry < 328) {
+                if (rx >= 12 && rx < 76) hmi = 0;
+                else if (rx >= 82 && rx < 146) hmi = 1;
+                else if (rx >= 152 && rx < 216) hmi = 2;
+                else if (rx >= 222 && rx < 286) hmi = 3;
             }
         } else if (g_clock_menu && pt_in_rect(ev->x, ev->y, clock_menu_rect())) {
             Rect cr = clock_menu_rect();
@@ -1257,13 +1361,21 @@ void wm_handle_event(const OliveInputEvent *ev) {
             if (pt_in_rect(ev->x, ev->y, br)) {
                 i32 ry = ev->y - br.y;
                 i32 rx = ev->x - br.x;
-                if (ry >= 246 && ry < 280) {
+                if (ry >= 246 && ry < 280 && rx >= 134 && rx < 286) {
+                    u32 next_pol = (g_pm_info.lid_policy + 1U) % 4U;
+                    (void)wm_set_lid_cfg(next_pol, OLIVE_LID_SIM_KEEP);
+                    wm_request_redraw_rect(br);
+                    return;
+                }
+                if (ry >= 294 && ry < 328) {
                     g_battery_menu = false;
-                    if (rx >= 12 && rx < 100) {
+                    if (rx >= 12 && rx < 76) {
+                        (void)wm_suspend(0U, 0U, NULL);
+                    } else if (rx >= 82 && rx < 146) {
                         wm_open_app(APP_MONITOR);
-                    } else if (rx >= 106 && rx < 194) {
+                    } else if (rx >= 152 && rx < 216) {
                         wm_shutdown(true);
-                    } else if (rx >= 200 && rx < 286) {
+                    } else if (rx >= 222 && rx < 286) {
                         wm_shutdown(false);
                     }
                     g_dirty_all = true;
@@ -1278,8 +1390,9 @@ void wm_handle_event(const OliveInputEvent *ev) {
             if (pt_in_rect(ev->x, ev->y, pr)) {
                 int idx = (ev->y - pr.y - 6) / 36;
                 g_power_menu = false;
-                if (idx == 0) { wm_shutdown(true); }
-                else if (idx == 1) { wm_shutdown(false); }
+                if (idx == 0) { (void)wm_suspend(0U, 0U, NULL); }
+                else if (idx == 1) { wm_shutdown(true); }
+                else if (idx == 2) { wm_shutdown(false); }
                 g_dirty_all = true;
                 return;
             }
@@ -1577,12 +1690,50 @@ void wm_tick(u64 now_ns) {
     if (dt < 0.001f) dt = 0.001f;
     if (dt > 0.08f) dt = 0.08f;
 
+    if (now_ns - g_last_lid_poll_ns >= 250000000ULL) {
+        g_last_lid_poll_ns = now_ns;
+        if (uacpi_pm_get_info(INIT_CAP_SYSINFO, &g_pm_info)) {
+            u8 cur_lid = g_pm_info.lid_state;
+            if (cur_lid == OLIVE_LID_CLOSED) {
+                if (g_lid_last_state == OLIVE_LID_OPEN) {
+                    g_lid_close_debounce++;
+                    if (g_lid_close_debounce >= 2 || g_pm_info.lid_simulated) {
+                        g_lid_close_debounce = 0;
+                        g_lid_last_state = OLIVE_LID_CLOSED;
+                        if (g_pm_info.lid_policy == OLIVE_LID_ACT_SUSPEND) {
+                            (void)wm_suspend(0U, OLIVE_PM_SUSP_LID_CLOSED, NULL);
+                        } else if (g_pm_info.lid_policy == OLIVE_LID_ACT_BLANK) {
+                            wm_set_display_blank(true);
+                        } else if (g_pm_info.lid_policy == OLIVE_LID_ACT_POWEROFF) {
+                            wm_shutdown(false);
+                        } else {
+                            wm_show_toast("Lid closed (ignored)");
+                        }
+                    }
+                } else {
+                    g_lid_last_state = OLIVE_LID_CLOSED;
+                    g_lid_close_debounce = 0;
+                }
+            } else if (cur_lid == OLIVE_LID_OPEN) {
+                g_lid_close_debounce = 0;
+                if (g_lid_last_state == OLIVE_LID_CLOSED && g_lid_blanked) {
+                    wm_set_display_blank(false);
+                    wm_show_toast("Lid opened - display restored");
+                }
+                g_lid_last_state = OLIVE_LID_OPEN;
+            }
+        }
+    }
+
     u64 sec = (now_ns - g_boot_ns) / 1000000000ULL;
     if (sec != g_last_sec) {
         g_last_sec = sec;
         sys_sysinfo(INIT_CAP_SYSINFO, &g_sysinfo);
-        if (uacpi_poll_power_button(INIT_CAP_SYSINFO, &g_acpi_tel)) {
+        u32 btn_ev = uacpi_poll_buttons(INIT_CAP_SYSINFO, &g_acpi_tel);
+        if (btn_ev & OLIVE_WAKE_PWRBTN) {
             wm_shutdown(false);
+        } else if (btn_ev & OLIVE_WAKE_SLPBTN) {
+            (void)wm_suspend(0U, 0U, NULL);
         }
         g_acpi_state.tel = g_acpi_tel;
         if (sec % 3 == 0) {
@@ -2489,19 +2640,42 @@ static void draw_menus(void) {
         i32 dw = gfx_text_w(&g_font_ui12, devs);
         gfx_draw_text(&g_font_ui12, hx + hw - dw - 12, sy + 13, devs, g_th->text_secondary);
 
+        /* Laptop Lid Switch & Close Policy Row */
+        i32 ly = r.y + 246, lh = 34;
+        gfx_fill_rrect(hx, ly, hw, lh, 8, g_th->card_bg_alt);
+        gfx_stroke_rrect(hx, ly, hw, lh, 8, g_th->border_subtle);
+        char ltxt[32]; usize ltp = 0;
+        g_append(ltxt, &ltp, sizeof(ltxt), "Lid: ");
+        g_append(ltxt, &ltp, sizeof(ltxt),
+                 g_pm_info.lid_state == OLIVE_LID_OPEN ? "Open" :
+                 (g_pm_info.lid_state == OLIVE_LID_CLOSED ? "Closed" : "n/a"));
+        gfx_draw_text(&g_font_ui12, hx + 10, ly + 10, ltxt, g_th->text_secondary);
+        Rect lpol = { r.x + 134, ly + 4, 152, 26 };
+        gfx_fill_rrect(lpol.x, lpol.y, lpol.w, lpol.h, 6,
+                       g_hover_menu_idx == 10 ? g_th->sel_bg : g_th->pill_bg);
+        char ptxt[32]; usize ptp = 0;
+        g_append(ptxt, &ptp, sizeof(ptxt), "Close: ");
+        g_append(ptxt, &ptp, sizeof(ptxt), uacpi_lid_policy_name(g_pm_info.lid_policy));
+        gfx_draw_text_center(&g_font_ui12, lpol, ptxt,
+                             g_hover_menu_idx == 10 ? g_th->accent_text : g_th->text_primary);
+
         /* Action Buttons Row */
-        static const char *btns[3] = { "Monitor", "Restart", "Shut Down" };
-        for (int k = 0; k < 3; k++) {
-            Rect br = { hx + k * 94, r.y + 246, 86, 34 };
+        static const char *btns[4] = { "Sleep", "Monitor", "Restart", "Shut Down" };
+        for (int k = 0; k < 4; k++) {
+            Rect br = { hx + k * 70, r.y + 294, 64, 34 };
             bool hov = (g_hover_menu_idx == k);
-            u32 bg = (k == 2)
+            u32 bg = (k == 3)
                 ? (hov ? ARGB(220, 224, 82, 76) : ARGB(42, 239, 98, 92))
-                : (hov ? g_th->sel_bg : g_th->pill_bg);
-            u32 fg = (k == 2)
+                : (k == 0
+                    ? (hov ? g_th->accent : g_th->accent_soft)
+                    : (hov ? g_th->sel_bg : g_th->pill_bg));
+            u32 fg = (k == 3)
                 ? (hov ? RGB(255, 255, 255) : g_th->danger)
-                : (hov ? g_th->accent_text : g_th->text_primary);
+                : (k == 0
+                    ? (hov ? g_th->accent_text : g_th->accent)
+                    : (hov ? g_th->accent_text : g_th->text_primary));
             gfx_fill_rrect(br.x, br.y, br.w, br.h, 8, bg);
-            if (!hov && k != 2) gfx_stroke_rrect(br.x, br.y, br.w, br.h, 8, g_th->border_subtle);
+            if (!hov && k != 3 && k != 0) gfx_stroke_rrect(br.x, br.y, br.w, br.h, 8, g_th->border_subtle);
             gfx_draw_text_center(&g_font_ui12, br, btns[k], fg);
         }
     }
@@ -2560,12 +2734,12 @@ static void draw_menus(void) {
         Rect r = power_menu_rect();
         gfx_draw_shadow_ex(r.x, r.y, r.w, r.h, 12, 18, g_th->is_light ? 56 : 112, 8);
         gfx_draw_frost_panel(r.x, r.y, r.w, r.h, 12, menu_tint);
-        static const char *items[2] = { "Restart Olive", "Shut Down..." };
-        for (int i = 0; i < 2; i++) {
+        static const char *items[3] = { "Sleep (Suspend)", "Restart Olive", "Shut Down..." };
+        for (int i = 0; i < 3; i++) {
             Rect ir = { r.x + 6, r.y + 6 + i * 36, r.w - 12, 34 };
             bool hov = (g_hover_menu_idx == i);
-            if (hov) gfx_fill_rrect(ir.x, ir.y, ir.w, ir.h, 7, i == 1 ? ARGB(220, 224, 82, 76) : g_th->sel_bg);
-            u32 fg = hov ? (i == 1 ? RGB(255, 255, 255) : g_th->accent_text) : (i == 1 ? g_th->danger : g_th->text_primary);
+            if (hov) gfx_fill_rrect(ir.x, ir.y, ir.w, ir.h, 7, i == 2 ? ARGB(220, 224, 82, 76) : g_th->sel_bg);
+            u32 fg = hov ? (i == 2 ? RGB(255, 255, 255) : g_th->accent_text) : (i == 2 ? g_th->danger : g_th->text_primary);
             gfx_draw_text(&g_font_ui14, ir.x + 12, ir.y + (ir.h - g_font_ui14.line_height) / 2, items[i], fg);
         }
     }
@@ -2688,6 +2862,12 @@ static void restore_cursor_under(void) {
 }
 
 void wm_render(void) {
+    if (g_lid_blanked) {
+        g_dirty_all = false;
+        g_dirty_rect = (Rect){ 0, 0, 0, 0 };
+        g_dirty_cursor_only = false;
+        return;
+    }
     bool full_scene = g_dirty_all;
     bool partial_scene = (!full_scene && g_dirty_rect.w > 0 && g_dirty_rect.h > 0);
     if (!full_scene && !partial_scene && !g_dirty_cursor_only) return;

@@ -60,6 +60,17 @@ void timer_init_ap(void) {
     apic_start_timer_periodic(IRQ_VEC_TIMER, g_lapic_ticks_per_irq, 0x3);
 }
 
+void timer_set_slow_tick(bool slow) {
+    if (slow) {
+        u64 scaled = (u64)g_lapic_ticks_per_irq * 25ULL; /* ~10 Hz (100 ms) */
+        if (scaled > 0x7FFFFFFFULL) scaled = 0x7FFFFFFFULL;
+        if (scaled < 10000ULL) scaled = 10000ULL;
+        apic_start_timer_periodic(IRQ_VEC_TIMER, (u32)scaled, 0x3);
+    } else {
+        apic_start_timer_periodic(IRQ_VEC_TIMER, g_lapic_ticks_per_irq, 0x3);
+    }
+}
+
 void timer_init(void) {
     const AcpiInfo *ac = acpi_info();
     const CpuFeatures *cf = cpu_features();
@@ -360,4 +371,19 @@ i64 timer_set_wall_unix_sec(u64 unix_sec) {
 
 const char *timer_wall_clock_source(void) {
     return g_wall_src;
+}
+
+bool timer_resync_wall_clock(void) {
+    u64 rtc_sec = 0;
+    if (!cmos_read_unix(&rtc_sec) || rtc_sec < WALL_MIN_VALID_EPOCH) {
+        return false;
+    }
+    u64 flags = spin_lock_irqsave(&g_wall_lock);
+    g_wall_boot_sec = rtc_sec;
+    g_wall_base_ns  = timer_now_ns();
+    if (!g_wall_src || g_wall_src[0] == 'U') {
+        if (g_wall_src && g_wall_src[1] == 'N') g_wall_src = "CMOS";
+    }
+    spin_unlock_irqrestore(&g_wall_lock, flags);
+    return true;
 }

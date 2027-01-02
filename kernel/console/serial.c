@@ -62,3 +62,7 @@ int serial_try_getc(void) {
     if (c == 0x7F) c = '\b';
     return (int)c;
 }
+
+bool serial_has_rx(void) {
+    return g_serial_ok && (inb(COM1_PORT + 5) & 0x01U) != 0U;
+}

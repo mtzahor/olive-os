@@ -1,7 +1,9 @@
 #include "sched.h"
 #include "smp/smp.h"
+#include "acpi/apic.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/gdt.h"
+#include "arch/x86_64/idt.h"
 #include "mm/vmm.h"
 #include "mm/heap.h"
 #include "time/timer.h"
@@ -15,6 +17,9 @@ static Thread *g_ready_head = NULL;
 static Thread *g_ready_tail = NULL;
 static volatile bool g_sched_go = false;
 static volatile u64 g_reaped_threads = 0;
+static volatile u32 g_sched_suspended __attribute__((aligned(64))) = 0;
+static volatile u32 g_suspend_owner_cpu = 0xFFFFFFFFU;
+static Thread *g_sched_suspend_owner = NULL;
 
 static bool is_running_on_any_cpu_locked(Thread *t) {
     u32 ncpus = smp_cpu_count();
@@ -32,6 +37,20 @@ static void idle_thread_fn(void *arg) {
         smp_mark_ap_online(cpu);
     }
     for (;;) {
+        if (__atomic_load_n(&g_sched_suspended, __ATOMIC_ACQUIRE) &&
+            cpu && cpu->index != __atomic_load_n(&g_suspend_owner_cpu, __ATOMIC_ACQUIRE)) {
+            cli();
+            apic_mask_timer(true);
+            __atomic_store_n(&cpu->parked, true, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&g_sched_suspended, __ATOMIC_ACQUIRE)) {
+                cpu_deep_idle(&g_sched_suspended);
+                cli();
+            }
+            __atomic_store_n(&cpu->parked, false, __ATOMIC_RELEASE);
+            timer_init_ap();
+            sti();
+            continue;
+        }
         sti();
         hlt();
     }
@@ -103,6 +122,23 @@ static void reschedule_locked(bool requeue_current) {
     CpuLocal *cpu = smp_current();
     Thread *prev = cpu->current;
     if (!prev) {
+        spin_unlock(&g_sched_lock);
+        return;
+    }
+
+    if (__atomic_load_n(&g_sched_suspended, __ATOMIC_ACQUIRE)) {
+        if (cpu->index == __atomic_load_n(&g_suspend_owner_cpu, __ATOMIC_ACQUIRE) &&
+            prev == g_sched_suspend_owner) {
+            spin_unlock(&g_sched_lock);
+            return;
+        }
+        if (requeue_current && prev->state == THREAD_RUNNING && prev != cpu->idle) {
+            enqueue_ready_locked(prev);
+        }
+        if (prev != cpu->idle) {
+            switch_to_locked(cpu, prev, cpu->idle);
+            return;
+        }
         spin_unlock(&g_sched_lock);
         return;
     }
@@ -457,6 +493,69 @@ u32 sched_shutdown_reap_all(const char *reason) {
     kprintf("[PWR] Reaped %u user thread(s) (%u remaining) before %s\n",
             reaped, rem, reason ? reason : "poweroff");
     return reaped;
+}
+
+u32 sched_suspend_quiesce(u32 *out_total_aps) {
+    u64 flags = spin_lock_irqsave(&g_sched_lock);
+    CpuLocal *me = smp_current();
+    u32 my_idx = me ? me->index : 0U;
+    __atomic_store_n(&g_suspend_owner_cpu, my_idx, __ATOMIC_RELEASE);
+    g_sched_suspend_owner = me ? me->current : NULL;
+    __atomic_store_n(&g_sched_suspended, 1U, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+
+    apic_broadcast_ipi(IRQ_VEC_WAKE);
+
+    u32 ncpus = smp_cpu_count();
+    u32 total_aps = 0;
+    for (u32 i = 0; i < ncpus; i++) {
+        CpuLocal *c = smp_cpu(i);
+        if (c && i != my_idx && __atomic_load_n(&c->online, __ATOMIC_ACQUIRE)) {
+            total_aps++;
+        }
+    }
+
+    u32 parked = 0;
+    for (u32 w = 0; w < 500; w++) {
+        parked = 0;
+        for (u32 i = 0; i < ncpus; i++) {
+            CpuLocal *c = smp_cpu(i);
+            if (c && i != my_idx && __atomic_load_n(&c->online, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&c->parked, __ATOMIC_ACQUIRE)) {
+                parked++;
+            }
+        }
+        if (parked >= total_aps) break;
+        if ((w % 20U) == 19U) apic_broadcast_ipi(IRQ_VEC_WAKE);
+        timer_busy_wait_us(500);
+    }
+    if (out_total_aps) *out_total_aps = total_aps;
+    return parked;
+}
+
+void sched_suspend_resume(void) {
+    u64 flags = spin_lock_irqsave(&g_sched_lock);
+    __atomic_store_n(&g_sched_suspended, 0U, __ATOMIC_RELEASE);
+    g_sched_suspend_owner = NULL;
+    __atomic_store_n(&g_suspend_owner_cpu, 0xFFFFFFFFU, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+
+    apic_broadcast_ipi(IRQ_VEC_WAKE);
+
+    u32 ncpus = smp_cpu_count();
+    for (u32 w = 0; w < 200; w++) {
+        bool any_parked = false;
+        for (u32 i = 0; i < ncpus; i++) {
+            CpuLocal *c = smp_cpu(i);
+            if (c && __atomic_load_n(&c->parked, __ATOMIC_ACQUIRE)) {
+                any_parked = true;
+                break;
+            }
+        }
+        if (!any_parked) break;
+        if ((w % 20U) == 19U) apic_broadcast_ipi(IRQ_VEC_WAKE);
+        timer_busy_wait_us(500);
+    }
 }
 
 NORETURN void sched_set_zombie_and_exit(i64 code) {

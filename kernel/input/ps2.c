@@ -129,6 +129,11 @@ static void ps2_irq_handler(InterruptFrame *frame) {
     apic_eoi();
 }
 
+void ps2_poll_once(void) {
+    if (!g_ps2_ok) return;
+    ps2_drain();
+}
+
 static void ps2_poll_thread(void *arg) {
     (void)arg;
     for (;;) {

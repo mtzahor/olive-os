@@ -59,6 +59,13 @@ void apic_start_timer_periodic(u8 vector, u32 init_count, u32 div_config) {
     apic_write(LAPIC_REG_TIMER_INIT, init_count);
 }
 
+void apic_mask_timer(bool mask) {
+    u32 v = apic_read(LAPIC_REG_LVT_TIMER);
+    if (mask) v |= (1U << 16);
+    else      v &= ~(1U << 16);
+    apic_write(LAPIC_REG_LVT_TIMER, v);
+}
+
 static void apic_wait_icr_idle(void) {
     if (g_x2apic) return;
     while (apic_read(LAPIC_REG_ICR_LO) & (1U << 12)) {

@@ -397,6 +397,10 @@ typedef struct {
     u32   blc_base;
     u32   blc_freq;
     bool  blc_inverted;
+    bool  display_blanked;
+    u32   blc_saved_ctl;
+    u32   blc_saved_duty;
+    bool  cur_saved_enabled;
 
     /* Last observed hardware frame counter */
     u32   last_hw_frmcnt;
@@ -1613,11 +1617,62 @@ i64 intel_xe_set_brightness(u32 pct) {
     if (pct > 100U) pct = 100U;
     u64 flags = spin_lock_irqsave(&g_xe.lock);
     u32 duty = xe_calc_backlight_duty(g_xe.blc_freq, pct, g_xe.blc_inverted);
-    xe_w32(g_xe.blc_base + XE_BLC_OFF_DUTY, duty);
-    (void)xe_r32(g_xe.blc_base + XE_BLC_OFF_DUTY);
+    g_xe.blc_saved_duty = duty;
+    if (!g_xe.display_blanked) {
+        xe_w32(g_xe.blc_base + XE_BLC_OFF_DUTY, duty);
+        (void)xe_r32(g_xe.blc_base + XE_BLC_OFF_DUTY);
+    }
     g_xe.info.brightness_pct = pct;
     spin_unlock_irqrestore(&g_xe.lock, flags);
     return OLIVE_OK;
+}
+
+void intel_xe_set_display_blank(bool blank) {
+    u64 flags = spin_lock_irqsave(&g_xe.lock);
+    if (blank == g_xe.display_blanked) {
+        spin_unlock_irqrestore(&g_xe.lock, flags);
+        return;
+    }
+    g_xe.display_blanked = blank;
+    if (!g_xe.mmio) {
+        spin_unlock_irqrestore(&g_xe.lock, flags);
+        return;
+    }
+    if (blank) {
+        if (g_xe.info.flags & OLIVE_GPU_FLAG_BACKLIGHT) {
+            g_xe.blc_saved_ctl = xe_r32(g_xe.blc_base + XE_BLC_OFF_CTL);
+            g_xe.blc_saved_duty = xe_r32(g_xe.blc_base + XE_BLC_OFF_DUTY);
+            xe_w32(g_xe.blc_base + XE_BLC_OFF_DUTY, g_xe.blc_inverted ? g_xe.blc_freq : 0U);
+            xe_w32(g_xe.blc_base + XE_BLC_OFF_CTL, g_xe.blc_saved_ctl & ~XE_BLC_PWM_ENABLE);
+            (void)xe_r32(g_xe.blc_base + XE_BLC_OFF_CTL);
+        }
+        if (g_xe.info.flags & OLIVE_GPU_FLAG_HW_CURSOR) {
+            g_xe.cur_saved_enabled = g_xe.cur_enabled;
+            if (g_xe.cur_enabled) {
+                g_xe.cur_enabled = false;
+                xe_w32(XE_REG_CUR_CTL(g_xe.pipe), 0U);
+                xe_w32(XE_REG_CUR_BASE(g_xe.pipe), g_xe.cur_ggtt);
+            }
+        }
+    } else {
+        if (g_xe.info.flags & OLIVE_GPU_FLAG_BACKLIGHT) {
+            u32 ctl = g_xe.blc_saved_ctl ? g_xe.blc_saved_ctl : xe_r32(g_xe.blc_base + XE_BLC_OFF_CTL);
+            xe_w32(g_xe.blc_base + XE_BLC_OFF_CTL, ctl | XE_BLC_PWM_ENABLE);
+            xe_w32(g_xe.blc_base + XE_BLC_OFF_DUTY, g_xe.blc_saved_duty);
+            (void)xe_r32(g_xe.blc_base + XE_BLC_OFF_DUTY);
+        }
+        if ((g_xe.info.flags & OLIVE_GPU_FLAG_HW_CURSOR) && g_xe.cur_saved_enabled) {
+            g_xe.cur_enabled = true;
+            xe_w32(XE_REG_CUR_CTL(g_xe.pipe), XE_CUR_MODE_64_ARGB_AX | g_xe.cur_ctl_saved);
+            xe_w32(XE_REG_CUR_POS(g_xe.pipe), xe_encode_cur_pos(g_xe.cur_x, g_xe.cur_y));
+            xe_w32(XE_REG_CUR_BASE(g_xe.pipe), g_xe.cur_ggtt);
+        }
+    }
+    spin_unlock_irqrestore(&g_xe.lock, flags);
+}
+
+bool intel_xe_is_blanked(void) {
+    return g_xe.display_blanked;
 }
 
 bool intel_xe_has_plane2(void) {

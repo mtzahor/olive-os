@@ -4,6 +4,7 @@
 
 #define IRQ_VEC_TIMER          32
 #define IRQ_VEC_GPU            40
+#define IRQ_VEC_WAKE           0xFC
 #define IRQ_VEC_TLB_SHOOTDOWN  0xFD
 #define IRQ_VEC_HALT           0xFE
 #define IRQ_VEC_SPURIOUS       0xFF

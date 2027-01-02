@@ -38,6 +38,8 @@ typedef struct {
     bool has_nx;
     bool has_1g_pages;
     bool has_syscall;
+    bool has_mwait;
+    u32  mwait_cstate_hint;
     u32  tsc_crystal_hz;
     u32  tsc_ratio_num;
     u32  tsc_ratio_den;
@@ -196,3 +198,14 @@ void cpu_init(void);
 void cpu_init_common(void);
 const CpuFeatures *cpu_features(void);
 u32 cpu_feature_flags(void);
+
+static inline void cpu_deep_idle(volatile u32 *monitor_addr) {
+    const CpuFeatures *cf = cpu_features();
+    if (cf->has_mwait && monitor_addr) {
+        u32 hint = cf->mwait_cstate_hint;
+        __asm__ volatile("monitor" :: "a"(monitor_addr), "c"(0U), "d"(0U) : "memory");
+        __asm__ volatile("sti; mwait" :: "a"(hint), "c"(0U) : "memory");
+        return;
+    }
+    __asm__ volatile("sti; hlt" ::: "memory");
+}
