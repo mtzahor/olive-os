@@ -90,14 +90,14 @@ static i32 mock_stor_list(void *ctx, u32 vol_id, const char *path, OliveDirEntry
             out[cnt].size = 128;
             cnt++;
         }
-    } else if (strcasecmp(path, "/EFI") == 0) {
+    } else if (psh_strcasecmp(path, "/EFI") == 0) {
         if (cnt < max_e) {
             memset(&out[cnt], 0, sizeof(OliveDirEntry));
             strcpy(out[cnt].name, "OLIVE");
             out[cnt].is_dir = 1;
             cnt++;
         }
-    } else if (strcasecmp(path, "/EFI/OLIVE") == 0) {
+    } else if (psh_strcasecmp(path, "/EFI/OLIVE") == 0) {
         if (cnt < max_e) {
             memset(&out[cnt], 0, sizeof(OliveDirEntry));
             strcpy(out[cnt].name, "KERNEL.ELF");
