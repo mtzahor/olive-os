@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 #include <olive/clipboard.h>
 
 static OliveClipStore *g_st = NULL;
@@ -24,10 +25,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     u32 seq = 0, cnt = 0, alen = 0, flags = 0;
 
     switch (op) {
-    case 0:
-        clip_sanitize_mime(pay, mime, sizeof(mime));
-        (void)clip_set(g_st, pay, plen, mime, (data[1] & 3U), (u32)data[0], now_ns, &seq);
+    case 0: {
+        char mime_in[64];
+        usize ml = plen < sizeof(mime_in) - 1U ? plen : sizeof(mime_in) - 1U;
+        if (ml > 0) memcpy(mime_in, pay, ml);
+        mime_in[ml] = '\0';
+        clip_sanitize_mime(mime_in, mime, sizeof(mime));
+        (void)clip_set(g_st, pay, plen, (data[1] & 4U) ? mime_in : mime,
+                       (data[1] & 3U), (u32)data[0], now_ns, &seq);
         break;
+    }
     case 1:
         (void)clip_get(g_st, (u32)(data[1] % (OLIVE_CLIP_HIST_MAX + 2U)),
                        out, sizeof(out), mime, sizeof(mime), &flags, &seq, now_ns);
