@@ -7,22 +7,37 @@ static const ManPage g_man_pages[] = {
     /* ---------- Section 1: Editors & Documentation ---------- */
     {
         "cc", "occ", 1,
-        "minimalist native x86_64 ELF64 C compiler",
-        "cc <file.c> [-o <out>]\ncc -run <file.c>\ncc -S <file.c>",
-        "Compiles freestanding C source directly into a W^X-compliant x86_64\n"
-        "ELF64 executable stored in RAMFS (or runs it immediately with -run).\n"
-        "Supports integers, pointers, 1D arrays, globals, typedef, enum, #define,\n"
-        "#include \"file.h\", recursion, if/else, while, do-while, for, break,\n"
-        "continue, return, and built-in runtime (printf, puts, putchar,\n"
-        "print_int, print_hex, strlen, strcmp, exit, time_ns, sleep_ms, syscall3).\n"
-        "Compiled binaries run in isolated Ring 3 processes with stdout piped\n"
-        "into POSIX commands.",
-        "-o path  Write ELF64 binary to path (default a.out)\n"
-        "-run     Compile and execute immediately in an isolated Ring 3 process\n"
-        "-S       Print ELF64 section sizes without writing or executing",
-        "cc /home/hello.c -o /tmp/hello && /tmp/hello\n"
-        "/tmp/hello | grep fib\n"
-        "cc -run /home/hello.c",
+        "native x86_64 ELF64 C11 / C23 / C2y compiler",
+        "cc [options] <file.c> [-o <out>]\ncc -run <file.c>\ncc -S <file.c>\ncc -E <file.c>\ncc --bench <file.c>",
+        "Compiles freestanding C11, C23 (ISO/IEC 9899:2024), and accepted C2y\n"
+        "working-draft source directly into W^X-compliant x86_64 + SSE2 ELF64\n"
+        "executables with zero external dependencies and an online peephole\n"
+        "optimizer. Includes O(1) hashed symbol/macro tables and on-demand\n"
+        "runtime linking.\n\n"
+        "Language support includes structs, unions, bitfields, anonymous\n"
+        "members, designated and empty ({}) initializers, compound literals,\n"
+        "multi-dim arrays, function pointers, VLAs, float/double (SSE2),\n"
+        "_Generic, _Static_assert/static_assert, _Alignas/_Alignof, offsetof,\n"
+        "_Atomic + lock-free ops, <threads.h> SMP threads, constexpr, auto,\n"
+        "typeof/typeof_unqual, nullptr, _BitInt(N), 0b/0o literals, digit\n"
+        "separators, [[attributes]], #elifdef, __VA_OPT__, #embed, <stdckdint.h>,\n"
+        "<stdbit.h>, defer, _Countof/countof, named loops, if/switch decls,\n"
+        "and case lo ... hi: ranges.",
+        "-std=c11|c23|c2y  Select ISO C standard mode (default c2y)\n"
+        "-O0|-O1|-O2       Select peephole optimization level (default -O1)\n"
+        "-DNAME[=VAL]      Predefine object-like macro\n"
+        "-UNAME            Undefine macro\n"
+        "-I<dir>           Add #include search directory\n"
+        "-E                Preprocess only and write result to stdout\n"
+        "-S                Print ELF64 stats, compile time, and peephole savings\n"
+        "-Wall / -Werror   Enable warnings / treat warnings as errors\n"
+        "-o path           Write ELF64 binary to path (default a.out)\n"
+        "-run              Compile and execute in an isolated Ring 3 process\n"
+        "--bench           Run 50 compile iterations and report throughput",
+        "cc -run /home/hello.c\n"
+        "cc -run /home/c11_suite.c\n"
+        "cc -run /home/c23_c2y.c\n"
+        "cc --bench /home/c23_c2y.c",
         "vi(1), sh(1), man(1)"
     },
     {

@@ -73,6 +73,9 @@ jobs:
       - name: Run POSIX shell autocomplete host test suite
         run: make shell-test
 
+      - name: Run C11/C23/C2y compiler host test suite
+        run: make occ-test
+
       - name: Run time, date & time zone host test suite
         run: make time-test
 

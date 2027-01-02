@@ -147,6 +147,9 @@ REQUIRED_MARKERS = [
     "Generated Ed25519 key: /home/.ssh/id_ed25519",
     "ssh-ed25519 ",
     "[FILES] Selftest PASS",
+    "[OCC-C11] PASS",
+    "[OCC-C23-C2Y] PASS",
+    "[OCC-BENCH]",
     "Shutting down...",
 ]
 
@@ -244,7 +247,7 @@ def main() -> int:
         "/tmp/hello | grep fib | tr a-z A-Z",
         "printf 'int main(){int a[4];int *p=a;int i=0;while(i<4){p[i]=(i+1)*10;i++;}printf(\"arr=%%d\\\\n\",a[0]+a[3]);return 0;}\\n' > /tmp/arr.c",
         "cc -run /tmp/arr.c",
-        "printf 'int main(){int a[4];int *p=a,*q=a;uint8_t u=200;p+=3;unsigned long x=10;x/=2;printf(\"occ-fix=%%d,%%d,%%d,%%d,%%d\\\\n\",(int)sizeof(a),(int)u,u>100,(int)(p-q),(int)x+4);return 0;}\\n' > /tmp/fix.c",
+        "printf '#include <stdint.h>\\nint main(){int a[4];int *p=a,*q=a;uint8_t u=200;p+=3;unsigned long x=10;x/=2;printf(\"occ-fix=%%d,%%d,%%d,%%d,%%d\\\\n\",(int)sizeof(a),(int)u,u>100,(int)(p-q),(int)x+4);return 0;}\\n' > /tmp/fix.c",
         "cc -run /tmp/fix.c",
         "case foo in foo|bar) echo case-ok ;; esac",
         "echo shr=$((-8 >> 1))",
@@ -282,6 +285,10 @@ def main() -> int:
         "ssh-keygen -f /home/.ssh/id_ed25519",
         "ls -la /home/.ssh",
         "open files selftest; sleep 4; kill files",
+        "cc -run /home/c11_suite.c",
+        "cc -run /home/c23_c2y.c",
+        "cc -S /home/c23_c2y.c",
+        "cc --bench /home/c23_c2y.c",
         "open calc; open monitor; open wifi selftest; sleep 1; ls -la /etc; cat /etc/wifi.conf; cat /etc//wifi.conf; chmod 0644 /etc/wifi.conf; rm /etc/wifi.conf; echo hacked > /etc/wifi.conf; kill wifi",
         "open browser selftest; sleep 1; kill browser; open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown",
     ]
@@ -328,8 +335,17 @@ def main() -> int:
             if sent_cmds and cmd_idx < len(commands) and (time.monotonic() - last_send) > 0.38:
                 cmd_str = commands[cmd_idx]
                 waited = time.monotonic() - last_send
-                if cmd_str.startswith("open calc; open monitor; open wifi selftest"):
+                if cmd_str == "cc -run /home/c11_suite.c":
                     if not (("[FILES] Selftest PASS" in full and waited > 4.5) or waited > 20.0):
+                        continue
+                if cmd_str == "cc -run /home/c23_c2y.c":
+                    if not (("[OCC-C11]" in full and waited > 0.8) or waited > 15.0):
+                        continue
+                if cmd_str == "cc -S /home/c23_c2y.c":
+                    if not (("[OCC-C23-C2Y]" in full and waited > 0.8) or waited > 15.0):
+                        continue
+                if cmd_str.startswith("open calc; open monitor; open wifi selftest"):
+                    if not (("[OCC-BENCH]" in full and waited > 0.8) or waited > 15.0):
                         continue
                 if cmd_str == "open browser selftest; sleep 1; kill browser; open bench3d sdf; sleep 6; kill bench3d; kill calc; shutdown":
                     if not (("[WIFI] Selftest saved /etc/wifi.conf" in full and waited > 1.8) or waited > 15.0):

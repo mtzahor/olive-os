@@ -41,6 +41,8 @@ ANALYZER_TARGETS = [
     ("user/lib/man_pages.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/vi_editor.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/occ.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/lib/occ_pp.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
+    ("user/lib/occ_codegen.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/web_html.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/web_css.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
     ("user/lib/web_layout.c", ["-Iinclude", "-Iuser", "-Iuser/lib"]),
@@ -275,15 +277,18 @@ def check_unsafe_c_apis(findings: list[dict]) -> None:
                 if re.search(r"\b(a_strcpy|u_strcpy|n_strcpy_lim|strcpy_s)\s*\(", line):
                     continue
                 if bad_re.search(line):
-                    # Ignore function declarations/comments
+                    # Ignore function declarations/comments and embedded C stdlib header/runtime strings in occ
                     stripped = line.strip()
+                    rel = str(p.relative_to(ROOT))
                     if stripped.startswith("/*") or stripped.startswith("*") or stripped.startswith("//"):
+                        continue
+                    if rel in ("user/lib/occ_pp.c", "user/lib/occ_codegen.c") and stripped.startswith('"'):
                         continue
                     findings.append({
                         "ruleId": "OLIVE-SEC-UNSAFE-API",
                         "level": "error",
                         "message": f"Unsafe C API call: {stripped}",
-                        "file": str(p.relative_to(ROOT)),
+                        "file": rel,
                         "line": lineno,
                     })
 

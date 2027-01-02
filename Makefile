@@ -168,6 +168,8 @@ SHELL_OBJS := \
 	$(BUILD)/user/lib/man_pages.o \
 	$(BUILD)/user/lib/vi_editor.o \
 	$(BUILD)/user/lib/occ.o \
+	$(BUILD)/user/lib/occ_pp.o \
+	$(BUILD)/user/lib/occ_codegen.o \
 	$(BUILD)/user/shell.o
 
 RAMFS_OBJS := \
@@ -216,6 +218,8 @@ APPS_OBJS := \
 	$(BUILD)/user/lib/man_pages.o \
 	$(BUILD)/user/lib/vi_editor.o \
 	$(BUILD)/user/lib/occ.o \
+	$(BUILD)/user/lib/occ_pp.o \
+	$(BUILD)/user/lib/occ_codegen.o \
 	$(BUILD)/user/lib/web_html.o \
 	$(BUILD)/user/lib/web_css.o \
 	$(BUILD)/user/lib/web_layout.o \
@@ -460,10 +464,21 @@ shell-test:
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
 		-Iinclude -Iuser/lib -Itests/fuzz/mocks \
 		tests/test_posix_complete.c user/lib/posix_sh.c user/lib/posix_cmds.c user/lib/posix_complete.c \
-		user/lib/man_pages.c user/lib/vi_editor.c user/lib/occ.c \
+		user/lib/man_pages.c user/lib/vi_editor.c user/lib/occ.c user/lib/occ_pp.c user/lib/occ_codegen.c \
 		-o $(BUILD)/tests/test_posix_complete
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
 		$(BUILD)/tests/test_posix_complete
+
+occ-test:
+	@mkdir -p $(BUILD)/tests
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-Iinclude -Iuser/lib -Itests/fuzz/mocks \
+		tests/test_occ.c user/lib/occ.c user/lib/occ_pp.c user/lib/occ_codegen.c \
+		user/lib/posix_sh.c user/lib/posix_cmds.c user/lib/posix_complete.c \
+		user/lib/man_pages.c user/lib/vi_editor.c \
+		-o $(BUILD)/tests/test_occ
+	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
+		$(BUILD)/tests/test_occ
 
 ssh-test:
 	@mkdir -p $(BUILD)/tests
