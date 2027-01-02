@@ -26,6 +26,16 @@ int main(void) {
             sys_exit(4);
         }
         u_print("[DESKTOP] MMIO create right absent (OLIVE_ERR_ACCESS verified)\n");
+        OliveAcpiEcIndexRegReq ec_reg = { 1, 0, 1, 0, 0, 0x0250ULL };
+        OliveAcpiEcMapReq ec_map = { 0xFE000000ULL, 0x0100U, 0U };
+        if ((sys_st.rights & RIGHT_EC_CONFIG) != 0 ||
+            sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)(uintptr_t)&ec_reg, 0) != OLIVE_ERR_ACCESS ||
+            sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&ec_map, 0) != OLIVE_ERR_ACCESS ||
+            sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_LOCK, 0, 0) != OLIVE_ERR_ACCESS) {
+            u_print("[DESKTOP] ERROR: desktop unexpectedly has EC config right!\n");
+            sys_exit(5);
+        }
+        u_print("[DESKTOP] EC config right absent (OLIVE_ERR_ACCESS verified)\n");
     }
     g_boot_ns = sys_get_time_ns();
 

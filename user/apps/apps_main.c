@@ -1,4 +1,5 @@
 #include "app_sdk.h"
+#include "../lib/acpi_user.h"
 
 OliveAppShm *g_shm = NULL;
 u32 *g_px = NULL;
@@ -910,6 +911,75 @@ static void iokill_selftest_child(void) {
     }
 }
 
+NORETURN static void ec_selftest_child(void) {
+    OliveCapStat st;
+    if (sys_cap_stat(APP_CAP_SYSINFO, &st) != OLIVE_OK || (st.rights & RIGHT_EC_CONFIG) != 0) {
+        sys_exit(10);
+    }
+    static char s_pci[4096];
+    a_memset(s_pci, 0, sizeof(s_pci));
+    i64 pn = sys_diag_text(APP_CAP_SYSINFO, OLIVE_DIAG_PCI, s_pci, sizeof(s_pci) - 1);
+    u64 pci_bar = 0;
+    for (i64 i = 0; i + 7 < pn; i++) {
+        if (s_pci[i] == 'b' && s_pci[i + 1] == 'a' && s_pci[i + 2] == 'r' &&
+            s_pci[i + 3] == '0' && s_pci[i + 4] == '=' && s_pci[i + 5] == '0' &&
+            s_pci[i + 6] == 'x') {
+            u64 v = 0;
+            i64 p = i + 7;
+            while (p < pn) {
+                char c = s_pci[p];
+                u64 d;
+                if (c >= '0' && c <= '9') d = (u64)(c - '0');
+                else if (c >= 'a' && c <= 'f') d = (u64)(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') d = (u64)(c - 'A' + 10);
+                else break;
+                v = (v << 4) | d;
+                p++;
+            }
+            if (v >= 0x100000ULL) { pci_bar = v; break; }
+        }
+    }
+    if (pci_bar == 0) sys_exit(11);
+
+    static OliveAcpiInfo s_ai;
+    a_memset(&s_ai, 0, sizeof(s_ai));
+    if (sys_acpi_info(APP_CAP_SYSINFO, &s_ai) != OLIVE_OK || !s_ai.valid) sys_exit(12);
+    u64 mcfg_base = 0;
+    bool has_mcfg = uacpi_find_mcfg_base(APP_CAP_SYSINFO, &s_ai, &mcfg_base);
+
+    /* 1. Try another port (0x0260) */
+    OliveAcpiEcIndexReq rd_port = { 1, 0, 1, 0xE0, 4, 0x0260ULL };
+    u32 val = 0;
+    i64 rc = sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)(uintptr_t)&rd_port, (u64)(uintptr_t)&val);
+    if (rc != OLIVE_ERR_ACCESS && rc != OLIVE_ERR_NOTFOUND) sys_exit(13);
+    OliveAcpiEcIndexRegReq reg_port = { 1, 0, 1, 0, 0, 0x0260ULL };
+    if (sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)(uintptr_t)&reg_port, 0) != OLIVE_ERR_ACCESS) sys_exit(14);
+
+    /* 2. Try a PCI device BAR (read, index reg, mem map) */
+    OliveAcpiEcIndexReq rd_bar = { 0, 0, 1, 0xE0, 4, pci_bar };
+    rc = sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)(uintptr_t)&rd_bar, (u64)(uintptr_t)&val);
+    if (rc != OLIVE_ERR_ACCESS && rc != OLIVE_ERR_NOTFOUND) sys_exit(15);
+    OliveAcpiEcIndexRegReq reg_bar = { 0, 0, 1, 0, 0, pci_bar };
+    if (sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)(uintptr_t)&reg_bar, 0) != OLIVE_ERR_ACCESS) sys_exit(16);
+    OliveAcpiEcMapReq map_bar = { pci_bar, 256U, 0U };
+    if (sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&map_bar, 0) != OLIVE_ERR_ACCESS) sys_exit(17);
+
+    /* 3. Try PCIe MCFG window if present */
+    if (has_mcfg) {
+        OliveAcpiEcMapReq map_mcfg = { mcfg_base, 256U, 0U };
+        if (sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&map_mcfg, 0) != OLIVE_ERR_ACCESS) sys_exit(18);
+    }
+
+    /* 4. Try second registration & lock */
+    OliveAcpiEcIndexRegReq reg_dup = { 1, 0, 1, 0, 0, 0x0250ULL };
+    if (sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)(uintptr_t)&reg_dup, 0) != OLIVE_ERR_ACCESS) sys_exit(19);
+    OliveAcpiEcMapReq map_dup = { 0xFE000000ULL, 256U, 0U };
+    if (sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&map_dup, 0) != OLIVE_ERR_ACCESS) sys_exit(20);
+    if (sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_LOCK, 0, 0) != OLIVE_ERR_ACCESS) sys_exit(21);
+
+    sys_exit(0);
+}
+
 int main(u64 app_id) {
     /* Automated Ring 3 crash-isolation self-test entrypoints */
     if (app_id == APP_ARG_SELFTEST_PF) {
@@ -932,6 +1002,9 @@ int main(u64 app_id) {
     }
     if (app_id == APP_ARG_SELFTEST_IOKILL) {
         iokill_selftest_child();
+    }
+    if (app_id == APP_ARG_SELFTEST_EC) {
+        ec_selftest_child();
     }
     if (app_id == APP_ARG_SELFTEST_KPROBE) {
         volatile const u64 *kptr = (volatile const u64 *)0xFFFFFFFF80000000ULL;

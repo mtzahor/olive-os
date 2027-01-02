@@ -359,6 +359,8 @@ NORETURN void kmain(const OliveBootInfo *bi) {
     ufs_init();
     nvme_init();
     net_hw_init(bi->rtw_fw_phys_base, bi->rtw_fw_size);
+    kassert(acpi_post_pci_selftest());
+    kprintf("[TEST] ACPI post-PCI BAR/MCFG exclusion self-test: PASS\n");
     kbd_init();
     input_init(bi->fb.width, bi->fb.height);
     ps2_init();
@@ -376,7 +378,8 @@ NORETURN void kmain(const OliveBootInfo *bi) {
                                 RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE | RIGHT_GRANT));
     kassert(cap_table_insert_at(&init_proc->caps, INIT_CAP_SYSINFO, &g_cap_sysinfo,
                                 RIGHT_READ | RIGHT_WRITE | RIGHT_SEND | RIGHT_RECV |
-                                RIGHT_MAP | RIGHT_MMIO | RIGHT_DUPLICATE | RIGHT_GRANT));
+                                RIGHT_MAP | RIGHT_MMIO | RIGHT_EC_CONFIG |
+                                RIGHT_DUPLICATE | RIGHT_GRANT));
     cap_obj_ref(&init_proc->header);
     kassert(cap_table_insert_at(&init_proc->caps, INIT_CAP_SELF, &init_proc->header,
                                 RIGHT_READ | RIGHT_DUPLICATE));

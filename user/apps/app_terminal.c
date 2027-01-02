@@ -733,6 +733,8 @@ static void sectest_tlb_worker(u64 arg) {
     sys_exit(0);
 }
 
+static u32 cmd_ecsectest(void);
+
 static void cmd_sectest(void) {
     u32 fails = 0;
     term_println_c("Running Ring 3 adversarial security self-test...", 3);
@@ -875,13 +877,22 @@ static void cmd_sectest(void) {
                        "RO sysinfo rejects acpi_ctl power action", &fails);
             sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_CLEAR_PM1_STS, 0, 0) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects acpi_ctl clear_pm1_sts", &fails);
-            OliveAcpiEcIndexReq ec_idx_dummy; a_memset(&ec_idx_dummy, 0, sizeof(ec_idx_dummy));
+            OliveAcpiEcIndexReq ec_idx_dummy = { 1, 0, 1, 0xE0, 4, 0x0260ULL };
             u32 ec_idx_val = 0;
-            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)(uintptr_t)&ec_idx_dummy, (u64)(uintptr_t)&ec_idx_val) == OLIVE_ERR_ACCESS,
-                       "RO sysinfo rejects acpi_ctl ec_index_read", &fails);
-            OliveAcpiEcMapReq ec_map_dummy; a_memset(&ec_map_dummy, 0, sizeof(ec_map_dummy));
-            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&ec_map_dummy, 0) == OLIVE_ERR_ACCESS,
+            i64 ec_rd_rc = sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_EC_INDEX_READ,
+                                        (u64)(uintptr_t)&ec_idx_dummy, (u64)(uintptr_t)&ec_idx_val);
+            sec_expect(ec_rd_rc == OLIVE_ERR_ACCESS || ec_rd_rc == OLIVE_ERR_NOTFOUND,
+                       "RO sysinfo rejects acpi_ctl ec_index_read on unregistered port", &fails);
+            OliveAcpiEcIndexRegReq ec_reg_dummy = { 1, 0, 1, 0, 0, 0x0250ULL };
+            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_EC_INDEX_REG,
+                                    (u64)(uintptr_t)&ec_reg_dummy, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects acpi_ctl ec_index_reg", &fails);
+            OliveAcpiEcMapReq ec_map_dummy = { 0xFE000000ULL, 256U, 0U };
+            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_EC_MEM_MAP,
+                                    (u64)(uintptr_t)&ec_map_dummy, 0) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects acpi_ctl ec_mem_map", &fails);
+            sec_expect(sys_acpi_ctl((u32)ro_sys, OLIVE_ACPI_OP_EC_LOCK, 0, 0) == OLIVE_ERR_ACCESS,
+                       "RO sysinfo rejects acpi_ctl ec_lock", &fails);
             OliveFbMapInfo fb_dummy; a_memset(&fb_dummy, 0, sizeof(fb_dummy));
             sec_expect(sys_fb_map((u32)ro_sys, &fb_dummy) == OLIVE_ERR_ACCESS,
                        "RO sysinfo rejects fb_map", &fails);
@@ -992,6 +1003,9 @@ static void cmd_sectest(void) {
     }
 
     if (fails == 0) {
+        fails += cmd_ecsectest();
+    }
+    if (fails == 0) {
         term_println_c("[SECTEST] PASS: All Ring 3 kernel boundary, capability, and ELF W^X checks passed", 1);
     } else {
         char msg[80]; usize p = 0;
@@ -1000,6 +1014,99 @@ static void cmd_sectest(void) {
         a_append(msg, &p, sizeof(msg), " check(s) failed");
         term_println_c(msg, 5);
     }
+}
+
+static bool term_find_pci_mmio_bar(u64 *out_bar) {
+    static char s_pci[4096];
+    a_memset(s_pci, 0, sizeof(s_pci));
+    i64 pn = sys_diag_text(APP_CAP_SYSINFO, OLIVE_DIAG_PCI, s_pci, sizeof(s_pci) - 1);
+    for (i64 i = 0; i + 7 < pn; i++) {
+        if (s_pci[i] == 'b' && s_pci[i + 1] == 'a' && s_pci[i + 2] == 'r' &&
+            s_pci[i + 3] == '0' && s_pci[i + 4] == '=' && s_pci[i + 5] == '0' &&
+            s_pci[i + 6] == 'x') {
+            u64 v = 0;
+            i64 p = i + 7;
+            while (p < pn) {
+                char ch = s_pci[p];
+                u64 d;
+                if (ch >= '0' && ch <= '9') d = (u64)(ch - '0');
+                else if (ch >= 'a' && ch <= 'f') d = (u64)(ch - 'a' + 10);
+                else if (ch >= 'A' && ch <= 'F') d = (u64)(ch - 'A' + 10);
+                else break;
+                v = (v << 4) | d;
+                p++;
+            }
+            if (v >= 0x100000ULL) { *out_bar = v; return true; }
+        }
+    }
+    return false;
+}
+
+static u32 cmd_ecsectest(void) {
+    u32 fails = 0;
+    if (!g_shm->has_sysinfo) {
+        term_println_c("[ECSECTEST] FAIL: no sysinfo cap", 5);
+        return 1;
+    }
+    OliveCapStat st;
+    a_memset(&st, 0, sizeof(st));
+    sec_expect(sys_cap_stat(APP_CAP_SYSINFO, &st) == OLIVE_OK && (st.rights & RIGHT_EC_CONFIG) == 0,
+               "shell lacks RIGHT_EC_CONFIG", &fails);
+    u64 pci_bar = 0;
+    sec_expect(term_find_pci_mmio_bar(&pci_bar), "found real PCI MMIO BAR0", &fails);
+    static OliveAcpiInfo s_ai;
+    a_memset(&s_ai, 0, sizeof(s_ai));
+    sec_expect(sys_acpi_info(APP_CAP_SYSINFO, &s_ai) == OLIVE_OK && s_ai.valid, "acpi_info ok", &fails);
+    u64 mcfg_base = 0;
+    bool has_mcfg = uacpi_find_mcfg_base(APP_CAP_SYSINFO, &s_ai, &mcfg_base);
+
+    /* Try another port */
+    OliveAcpiEcIndexReq rd_port = { 1, 0, 1, 0xE0, 4, 0x0260ULL };
+    u32 val = 0;
+    i64 rc = sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)(uintptr_t)&rd_port, (u64)(uintptr_t)&val);
+    sec_expect(rc == OLIVE_ERR_ACCESS || rc == OLIVE_ERR_NOTFOUND,
+               "shell refused EC_INDEX_READ on another port (0x0260)", &fails);
+    OliveAcpiEcIndexRegReq reg_port = { 1, 0, 1, 0, 0, 0x0260ULL };
+    sec_expect(sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)(uintptr_t)&reg_port, 0) == OLIVE_ERR_ACCESS,
+               "shell refused EC_INDEX_REG on another port (0x0260)", &fails);
+
+    /* Try real PCI device BAR */
+    if (pci_bar != 0) {
+        OliveAcpiEcIndexReq rd_bar = { 0, 0, 1, 0xE0, 4, pci_bar };
+        rc = sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)(uintptr_t)&rd_bar, (u64)(uintptr_t)&val);
+        sec_expect(rc == OLIVE_ERR_ACCESS || rc == OLIVE_ERR_NOTFOUND,
+                   "shell refused EC_INDEX_READ on PCI device BAR", &fails);
+        OliveAcpiEcIndexRegReq reg_bar = { 0, 0, 1, 0, 0, pci_bar };
+        sec_expect(sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)(uintptr_t)&reg_bar, 0) == OLIVE_ERR_ACCESS,
+                   "shell refused EC_INDEX_REG on PCI device BAR", &fails);
+        OliveAcpiEcMapReq map_bar = { pci_bar, 256U, 0U };
+        sec_expect(sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&map_bar, 0) == OLIVE_ERR_ACCESS,
+                   "shell refused EC_MEM_MAP on PCI device BAR", &fails);
+    }
+
+    /* Try PCIe MCFG configuration window */
+    if (has_mcfg) {
+        OliveAcpiEcMapReq map_mcfg = { mcfg_base, 256U, 0U };
+        sec_expect(sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&map_mcfg, 0) == OLIVE_ERR_ACCESS,
+                   "shell refused EC_MEM_MAP on PCIe MCFG", &fails);
+    }
+
+    /* Try second registration & lock */
+    OliveAcpiEcIndexRegReq reg_dup = { 1, 0, 1, 0, 0, 0x0250ULL };
+    sec_expect(sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)(uintptr_t)&reg_dup, 0) == OLIVE_ERR_ACCESS,
+               "shell refused second EC_INDEX_REG", &fails);
+    OliveAcpiEcMapReq map_dup = { 0xFE000000ULL, 256U, 0U };
+    sec_expect(sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&map_dup, 0) == OLIVE_ERR_ACCESS,
+               "shell refused second EC_MEM_MAP", &fails);
+    sec_expect(sys_acpi_ctl(APP_CAP_SYSINFO, OLIVE_ACPI_OP_EC_LOCK, 0, 0) == OLIVE_ERR_ACCESS,
+               "shell refused EC_LOCK", &fails);
+
+    if (fails == 0) {
+        term_println_c("[ECSECTEST] PASS: shell refused another port, PCI device BAR, PCIe MCFG, and second registration", 1);
+    } else {
+        term_println_c("[ECSECTEST] FAIL: one or more EC boundary checks failed", 5);
+    }
+    return fails;
 }
 
 static void cmd_faultstorm(void) {
@@ -1380,7 +1487,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
             term_println_c("POSIX:    sh  ls  cd  pwd  mkdir  cp  mv  rm  cat  grep  sed  awk  sort  wc  find  base64", 1);
             term_println_c("Hardware: lspci  lsusb  gpu  gpubench  bench3d  brightness  audio  volume  beep  chime  acpi", 0);
             term_println_c("Storage:  lsblk  diskls [vol] [path]  diskcat <vol> <path>  (/mnt/vol0 in POSIX)", 0);
-            term_println_c("Diag:     input  klog  bootlog  savelog  ipcbench  fputest  sectest  faultstorm", 0);
+            term_println_c("Diag:     input  klog  bootlog  savelog  ipcbench  fputest  sectest  ecsectest  faultstorm", 0);
             term_println_c("Apps:     open <name>  kill <name>  crash [pf|div0|ud]", 0);
             term_println_c("Desktop:  theme <0-3>  wallpaper <0-8>  bootsplash  fps  clear", 0);
             term_println_c("Network:  net  wifi [scan|connect|disconnect]  ping  nslookup  curl", 0);
@@ -1511,6 +1618,8 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
         else if (argc >= 3 && u_strcmp(argv[2], "upgrade") == 0) mode = 0x200;
         else if (argc >= 3 && u_strcmp(argv[2], "flush") == 0) mode = 0x300;
         else if (argc >= 3 && u_strcmp(argv[2], "killio") == 0) mode = 0x400;
+        else if (argc >= 3 && u_strcmp(argv[2], "filldisk") == 0) mode = 0x500;
+        else if (argc >= 3 && u_strcmp(argv[2], "filldisk2") == 0) mode = 0x600;
         term_println_c("Running brokered dual-boot storage verification...", 1);
         app_send_action(ACT_STOR_TEST, dev_id | mode, NULL);
     } else if (u_strcmp(c, "storguardtest") == 0) {
@@ -1522,6 +1631,7 @@ static i32 term_native_hook(void *ctx, const char *raw_cmd, int argc, char **arg
     else if (u_strcmp(c, "ipcbench") == 0) cmd_ipcbench();
     else if (u_strcmp(c, "fputest") == 0) cmd_fputest();
     else if (u_strcmp(c, "sectest") == 0) cmd_sectest();
+    else if (u_strcmp(c, "ecsectest") == 0) (void)cmd_ecsectest();
     else if (u_strcmp(c, "faultstorm") == 0) cmd_faultstorm();
     else if (u_strcmp(c, "net") == 0) cmd_net();
     else if (u_strcmp(c, "ping") == 0) cmd_ping(argc >= 2 ? argv[1] : "");

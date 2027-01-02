@@ -1477,7 +1477,7 @@ static void pe_scan_pass4_bat_opreg(const u8 *aml, usize len, UAcpiEcMmioScan *s
 }
 
 static void pe_finalize_scan(UAcpiEcMmioScan *sc, u32 sysinfo_cap,
-                             const OliveAcpiInfo *info, UAcpiEcMmio *out) {
+                             const OliveAcpiInfo *info, bool allow_map, UAcpiEcMmio *out) {
     ua_memset(out, 0, sizeof(*out));
     out->pecm_space = sc->found_pecm_opreg ? sc->pecm_space : 0xFF;
     out->pecm_addr = sc->found_pecm_opreg ? sc->pecm_addr : 0ULL;
@@ -1494,7 +1494,7 @@ static void pe_finalize_scan(UAcpiEcMmioScan *sc, u32 sysinfo_cap,
         return;
     }
 
-    if (sc->found_bat_opreg && sc->bat_phys_ok && sysinfo_cap != 0) {
+    if (allow_map && sc->found_bat_opreg && sc->bat_phys_ok && sysinfo_cap != 0) {
         OliveAcpiEcMapReq mreq;
         ua_memset(&mreq, 0, sizeof(mreq));
         mreq.phys_addr = sc->bat_phys;
@@ -1523,24 +1523,32 @@ void uacpi_discover_ec_mmio_aml(const u8 *aml, usize len, u32 sysinfo_cap, UAcpi
     pe_scan_pass3_pecm_opreg(aml, len, &s_sc);
 
     if (s_sc.found_pecm_opreg && sysinfo_cap != 0) {
-        OliveAcpiEcIndexReq ireq;
-        ua_memset(&ireq, 0, sizeof(ireq));
-        ireq.space = s_sc.pecm_space;
-        ireq.eind_off = (u8)s_sc.eind_off;
-        ireq.edat_off = (u8)s_sc.edat_off;
-        ireq.reg_off = (u8)s_sc.ramb_off;
-        ireq.count = 4U;
-        ireq.base_addr = s_sc.pecm_addr;
-        u32 ramb_val = 0;
-        if (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)&ireq, (u64)&ramb_val) == OLIVE_OK) {
-            s_sc.ramb_val = ramb_val;
-            s_sc.ramb_valid = (ramb_val >= 0x100000U && ramb_val != 0xFFFFFFFFU) ? 1 : 0;
+        OliveAcpiEcIndexRegReq rreq;
+        ua_memset(&rreq, 0, sizeof(rreq));
+        rreq.space = s_sc.pecm_space;
+        rreq.eind_off = (u8)s_sc.eind_off;
+        rreq.edat_off = (u8)s_sc.edat_off;
+        rreq.base_addr = s_sc.pecm_addr;
+        if (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)&rreq, 0) == OLIVE_OK) {
+            OliveAcpiEcIndexReq ireq;
+            ua_memset(&ireq, 0, sizeof(ireq));
+            ireq.space = s_sc.pecm_space;
+            ireq.eind_off = (u8)s_sc.eind_off;
+            ireq.edat_off = (u8)s_sc.edat_off;
+            ireq.reg_off = (u8)s_sc.ramb_off;
+            ireq.count = 4U;
+            ireq.base_addr = s_sc.pecm_addr;
+            u32 ramb_val = 0;
+            if (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)&ireq, (u64)&ramb_val) == OLIVE_OK) {
+                s_sc.ramb_val = ramb_val;
+                s_sc.ramb_valid = (ramb_val >= 0x100000U && ramb_val != 0xFFFFFFFFU) ? 1 : 0;
+            }
         }
     }
 
     pe_scan_bat_cands(aml, len, &s_sc);
     pe_scan_pass4_bat_opreg(aml, len, &s_sc);
-    pe_finalize_scan(&s_sc, sysinfo_cap, NULL, out);
+    pe_finalize_scan(&s_sc, sysinfo_cap, NULL, true, out);
 }
 
 static bool uacpi_load_table_aml(u32 sysinfo_cap, u32 t_idx, u32 aml_len, i64 *out_vmo, u64 *out_va, i64 *out_got) {
@@ -1564,24 +1572,14 @@ static bool uacpi_load_table_aml(u32 sysinfo_cap, u32 t_idx, u32 aml_len, i64 *o
     return true;
 }
 
-bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
-    if (!out) return false;
-    ua_memset(out, 0, sizeof(*out));
-    out->ec_mmio.pecm_space = 0xFF;
-    init_bat_map_once(&out->aml);
-    if (sys_acpi_info(sysinfo_cap, &out->info) != OLIVE_OK || !out->info.valid) {
-        return false;
-    }
-    (void)sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_TELEMETRY, (u64)&out->tel, 0);
-
-    /* Pass 0: Discover PECM / RAMB / ECW1 across DSDT + SSDTs in userspace;
-     * kernel only validates and maps the requested range. */
+static void uacpi_scan_ec_tables(u32 sysinfo_cap, const OliveAcpiInfo *info,
+                                 bool allow_reg, UAcpiEcMmio *out) {
     static UAcpiEcMmioScan s_ec_scan;
     ua_memset(&s_ec_scan, 0, sizeof(s_ec_scan));
     s_ec_scan.pecm_space = 0xFF;
 
-    for (u32 t = 0; t < out->info.table_count; t++) {
-        const OliveAcpiTableDesc *d = &out->info.tables[t];
+    for (u32 t = 0; t < info->table_count; t++) {
+        const OliveAcpiTableDesc *d = &info->tables[t];
         if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
         if (d->length <= 36 || d->length > OLIVE_ACPI_MAX_TABLE_READ) continue;
         u32 aml_len = d->length - 36;
@@ -1597,8 +1595,8 @@ bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
     }
 
     if (s_ec_scan.found_ramb) {
-        for (u32 t = 0; t < out->info.table_count && !s_ec_scan.found_pecm_field; t++) {
-            const OliveAcpiTableDesc *d = &out->info.tables[t];
+        for (u32 t = 0; t < info->table_count && !s_ec_scan.found_pecm_field; t++) {
+            const OliveAcpiTableDesc *d = &info->tables[t];
             if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
             if (d->length <= 36 || d->length > OLIVE_ACPI_MAX_TABLE_READ) continue;
             u32 aml_len = d->length - 36;
@@ -1612,8 +1610,8 @@ bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
     }
 
     if (s_ec_scan.found_pecm_field) {
-        for (u32 t = 0; t < out->info.table_count && !s_ec_scan.found_pecm_opreg; t++) {
-            const OliveAcpiTableDesc *d = &out->info.tables[t];
+        for (u32 t = 0; t < info->table_count && !s_ec_scan.found_pecm_opreg; t++) {
+            const OliveAcpiTableDesc *d = &info->tables[t];
             if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
             if (d->length <= 36 || d->length > OLIVE_ACPI_MAX_TABLE_READ) continue;
             u32 aml_len = d->length - 36;
@@ -1626,25 +1624,45 @@ bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
         }
     }
 
-    if (s_ec_scan.found_pecm_opreg && !out->info.ec_mmio_present) {
-        OliveAcpiEcIndexReq ireq;
-        ua_memset(&ireq, 0, sizeof(ireq));
-        ireq.space = s_ec_scan.pecm_space;
-        ireq.eind_off = (u8)s_ec_scan.eind_off;
-        ireq.edat_off = (u8)s_ec_scan.edat_off;
-        ireq.reg_off = (u8)s_ec_scan.ramb_off;
-        ireq.count = 4U;
-        ireq.base_addr = s_ec_scan.pecm_addr;
-        u32 ramb_val = 0;
-        if (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)&ireq, (u64)&ramb_val) == OLIVE_OK) {
-            s_ec_scan.ramb_val = ramb_val;
-            s_ec_scan.ramb_valid = (ramb_val >= 0x100000U && ramb_val != 0xFFFFFFFFU) ? 1 : 0;
+    if (s_ec_scan.found_pecm_opreg) {
+        bool can_read = false;
+        if (allow_reg && !info->ec_index_present) {
+            OliveAcpiEcIndexRegReq rreq;
+            ua_memset(&rreq, 0, sizeof(rreq));
+            rreq.space = s_ec_scan.pecm_space;
+            rreq.eind_off = (u8)s_ec_scan.eind_off;
+            rreq.edat_off = (u8)s_ec_scan.edat_off;
+            rreq.base_addr = s_ec_scan.pecm_addr;
+            if (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)&rreq, 0) == OLIVE_OK) {
+                can_read = true;
+            }
+        } else if (info->ec_index_present &&
+                   info->ec_index_space == s_ec_scan.pecm_space &&
+                   info->ec_index_base == s_ec_scan.pecm_addr &&
+                   info->ec_index_eind_off == (u8)s_ec_scan.eind_off &&
+                   info->ec_index_edat_off == (u8)s_ec_scan.edat_off) {
+            can_read = true;
+        }
+        if (can_read) {
+            OliveAcpiEcIndexReq ireq;
+            ua_memset(&ireq, 0, sizeof(ireq));
+            ireq.space = s_ec_scan.pecm_space;
+            ireq.eind_off = (u8)s_ec_scan.eind_off;
+            ireq.edat_off = (u8)s_ec_scan.edat_off;
+            ireq.reg_off = (u8)s_ec_scan.ramb_off;
+            ireq.count = 4U;
+            ireq.base_addr = s_ec_scan.pecm_addr;
+            u32 ramb_val = 0;
+            if (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)&ireq, (u64)&ramb_val) == OLIVE_OK) {
+                s_ec_scan.ramb_val = ramb_val;
+                s_ec_scan.ramb_valid = (ramb_val >= 0x100000U && ramb_val != 0xFFFFFFFFU) ? 1 : 0;
+            }
         }
     }
 
     if (s_ec_scan.ncands > 0) {
-        for (u32 t = 0; t < out->info.table_count; t++) {
-            const OliveAcpiTableDesc *d = &out->info.tables[t];
+        for (u32 t = 0; t < info->table_count; t++) {
+            const OliveAcpiTableDesc *d = &info->tables[t];
             if (!d->is_dsdt && !ua_eq(d->signature, "SSDT")) continue;
             if (d->length <= 36 || d->length > OLIVE_ACPI_MAX_TABLE_READ) continue;
             u32 aml_len = d->length - 36;
@@ -1657,7 +1675,59 @@ bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
         }
     }
 
-    pe_finalize_scan(&s_ec_scan, sysinfo_cap, &out->info, &out->ec_mmio);
+    pe_finalize_scan(&s_ec_scan, sysinfo_cap, info, allow_reg, out);
+}
+
+bool uacpi_find_mcfg_base(u32 sysinfo_cap, const OliveAcpiInfo *info, u64 *out_base) {
+    if (!info || !out_base) return false;
+    *out_base = 0;
+    for (u32 t = 0; t < info->table_count; t++) {
+        const OliveAcpiTableDesc *d = &info->tables[t];
+        if (!ua_eq(d->signature, "MCFG") || d->length < 60) continue;
+        u8 buf[60];
+        ua_memset(buf, 0, sizeof(buf));
+        OliveAcpiReadReq req = { .offset = 0, .max_len = sizeof(buf), .buf_ptr = (u64)buf };
+        if (sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_READ_TABLE, t, (u64)&req) == (i64)sizeof(buf)) {
+            u64 base = 0;
+            for (u32 k = 0; k < 8; k++) base |= (u64)buf[44 + k] << (k * 8U);
+            if (base != 0) {
+                *out_base = base;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool uacpi_init_register_ec(u32 sysinfo_cap, UAcpiEcMmio *out) {
+    static OliveAcpiInfo s_info;
+    UAcpiEcMmio local;
+    UAcpiEcMmio *dst = out ? out : &local;
+    ua_memset(dst, 0, sizeof(*dst));
+    dst->pecm_space = 0xFF;
+
+    bool ok = false;
+    if (sys_acpi_info(sysinfo_cap, &s_info) == OLIVE_OK && s_info.valid) {
+        uacpi_scan_ec_tables(sysinfo_cap, &s_info, true, dst);
+        ok = true;
+    }
+    /* Permanently seal boot-time EC registration even if no PECM/ECW1 exists. */
+    (void)sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_EC_LOCK, 0, 0);
+    return ok;
+}
+
+bool uacpi_query(u32 sysinfo_cap, UAcpiState *out) {
+    if (!out) return false;
+    ua_memset(out, 0, sizeof(*out));
+    out->ec_mmio.pecm_space = 0xFF;
+    init_bat_map_once(&out->aml);
+    if (sys_acpi_info(sysinfo_cap, &out->info) != OLIVE_OK || !out->info.valid) {
+        return false;
+    }
+    (void)sys_acpi_ctl(sysinfo_cap, OLIVE_ACPI_OP_TELEMETRY, (u64)&out->tel, 0);
+
+    /* Read-only metadata scan: never registers or maps EC ports/MMIO here. */
+    uacpi_scan_ec_tables(sysinfo_cap, &out->info, false, &out->ec_mmio);
     if (out->ec_mmio.present && out->ec_mmio.region[0] != 0) {
         uacpi_aml_register_mmio_region(&out->aml, out->ec_mmio.region);
     }

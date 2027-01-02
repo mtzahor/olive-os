@@ -1,7 +1,38 @@
 #include "olive.h"
+#include "lib/acpi_user.h"
 #include <olive/ramfs.h>
 #include <olive/net.h>
 #include <olive/wm_proto.h>
+
+static bool init_find_pci_mmio_bar(u32 sysinfo_cap, u64 *out_bar) {
+    static char s_pci[4096];
+    for (usize i = 0; i < sizeof(s_pci); i++) s_pci[i] = 0;
+    i64 n = sys_diag_text(sysinfo_cap, OLIVE_DIAG_PCI, s_pci, sizeof(s_pci) - 1);
+    if (n <= 0) return false;
+    for (i64 i = 0; i + 7 < n; i++) {
+        if (s_pci[i] == 'b' && s_pci[i + 1] == 'a' && s_pci[i + 2] == 'r' &&
+            s_pci[i + 3] == '0' && s_pci[i + 4] == '=' && s_pci[i + 5] == '0' &&
+            s_pci[i + 6] == 'x') {
+            u64 v = 0;
+            i64 p = i + 7;
+            while (p < n) {
+                char c = s_pci[p];
+                u64 d;
+                if (c >= '0' && c <= '9') d = (u64)(c - '0');
+                else if (c >= 'a' && c <= 'f') d = (u64)(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') d = (u64)(c - 'A' + 10);
+                else break;
+                v = (v << 4) | d;
+                p++;
+            }
+            if (v >= 0x100000ULL) {
+                *out_bar = v;
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 static u8 g_worker_stack[16384] __attribute__((aligned(16)));
 static u8 g_server_stack[16384] __attribute__((aligned(16)));
@@ -244,29 +275,85 @@ int main(void) {
         check(sys_cap_close((u32)no_mmio) == OLIVE_OK, "close no_mmio");
         check(sys_mmio_create(INIT_CAP_SYSINFO, 0x200000ULL, 4096) == OLIVE_ERR_INVAL,
               "full sysinfo still denied mapping physical RAM");
-        /* Verify kernel rejects invalid EC MMIO/IO ranges (no valid range mapped here) */
+        /* Verify EC config requires RIGHT_EC_CONFIG, rejects PCI BAR/MCFG,
+         * and seals permanently after init registers once at boot. */
+        static OliveAcpiInfo s_acpi_info;
+        check(sys_acpi_info(INIT_CAP_SYSINFO, &s_acpi_info) == OLIVE_OK && s_acpi_info.valid,
+              "acpi_info for init EC checks");
+        u64 pci_bar = 0;
+        check(init_find_pci_mmio_bar(INIT_CAP_SYSINFO, &pci_bar), "find real PCI MMIO BAR0");
+        u64 mcfg_base = 0;
+        bool has_mcfg = uacpi_find_mcfg_base(INIT_CAP_SYSINFO, &s_acpi_info, &mcfg_base);
+
+        i64 no_ec = sys_cap_dup(INIT_CAP_SYSINFO,
+                                RIGHT_READ | RIGHT_WRITE | RIGHT_MAP | RIGHT_MMIO |
+                                RIGHT_DUPLICATE | RIGHT_GRANT);
+        check(no_ec > 0, "cap_dup attenuate sysinfo without RIGHT_EC_CONFIG");
+        OliveAcpiEcIndexRegReq valid_io_reg = { 1, 0, 1, 0, 0, 0x0250ULL };
+        OliveAcpiEcMapReq valid_mmio_map = { 0xFE000000ULL, 0x0100U, 0U };
+        check(sys_acpi_ctl((u32)no_ec, OLIVE_ACPI_OP_EC_INDEX_REG,
+                           (u64)(uintptr_t)&valid_io_reg, 0) == OLIVE_ERR_ACCESS,
+              "SYSINFO without RIGHT_EC_CONFIG denied EC_INDEX_REG");
+        check(sys_acpi_ctl((u32)no_ec, OLIVE_ACPI_OP_EC_MEM_MAP,
+                           (u64)(uintptr_t)&valid_mmio_map, 0) == OLIVE_ERR_ACCESS,
+              "SYSINFO without RIGHT_EC_CONFIG denied EC_MEM_MAP");
+        check(sys_acpi_ctl((u32)no_ec, OLIVE_ACPI_OP_EC_LOCK, 0, 0) == OLIVE_ERR_ACCESS,
+              "SYSINFO without RIGHT_EC_CONFIG denied EC_LOCK");
+        check(sys_cap_close((u32)no_ec) == OLIVE_OK, "close no_ec");
+
+        /* Full init cap (pre-lock): invalid RAM, low, PCI BAR, PCIe MCFG, I/O ranges rejected */
         OliveAcpiEcMapReq bad_maps[] = {
-            { 0x200000ULL, 4096U, 0U },  /* usable RAM */
-            { 0x1000ULL, 256U, 0U },     /* < 1 MiB */
-            { 0xFE000000ULL, 0U, 0U },   /* zero length */
-            { 0xFE000000ULL, 8192U, 0U },/* > 4096 */
+            { 0x200000ULL, 4096U, 0U },   /* usable RAM */
+            { 0x1000ULL, 256U, 0U },      /* < 1 MiB */
+            { 0xFE000000ULL, 0U, 0U },    /* zero length */
+            { 0xFE000000ULL, 8192U, 0U }, /* > 4096 */
+            { pci_bar, 256U, 0U },        /* real PCI device BAR */
+            { has_mcfg ? mcfg_base : 0xB0000000ULL, 256U, 0U }, /* PCIe MCFG (when present) */
         };
-        for (usize i = 0; i < sizeof(bad_maps) / sizeof(bad_maps[0]); i++) {
+        usize n_bad_maps = has_mcfg ? 6U : 5U;
+        for (usize i = 0; i < n_bad_maps; i++) {
             check(sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP,
                                (u64)(uintptr_t)&bad_maps[i], 0) == OLIVE_ERR_INVAL,
-                  "EC_MEM_MAP rejects invalid range");
+                  "EC_MEM_MAP rejects invalid/BAR/MCFG range");
         }
+        OliveAcpiEcIndexRegReq bad_regs[] = {
+            { 1, 0, 1, 0, 0, 0x0060ULL },   /* IO < 0x100 */
+            { 1, 0, 1, 0, 0, 0x0CF8ULL },   /* PCI CFG/reset */
+            { 1, 0, 1, 0, 0, 0x03F8ULL },   /* COM1 */
+            { 0, 0, 1, 0, 0, 0x200000ULL }, /* usable RAM */
+            { 0, 0, 1, 0, 0, pci_bar },     /* real PCI device BAR */
+            { 0, 0, 1, 0, 0, has_mcfg ? mcfg_base : 0xB0000000ULL }, /* PCIe MCFG */
+        };
+        usize n_bad_regs = has_mcfg ? 6U : 5U;
+        for (usize i = 0; i < n_bad_regs; i++) {
+            check(sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_REG,
+                               (u64)(uintptr_t)&bad_regs[i], 0) == OLIVE_ERR_INVAL,
+                  "EC_INDEX_REG rejects invalid/BAR/MCFG range");
+        }
+
+        /* Register real firmware EC once at boot (if present) and permanently lock */
+        UAcpiEcMmio ec_mmio;
+        (void)uacpi_init_register_ec(INIT_CAP_SYSINFO, &ec_mmio);
+
+        /* Even init itself (holding RIGHT_EC_CONFIG) cannot register again after lock */
+        check(sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_REG,
+                           (u64)(uintptr_t)&valid_io_reg, 0) == OLIVE_ERR_BUSY,
+              "post-lock EC_INDEX_REG refused even for init");
+        check(sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP,
+                           (u64)(uintptr_t)&valid_mmio_map, 0) == OLIVE_ERR_BUSY,
+              "post-lock EC_MEM_MAP refused even for init");
         OliveAcpiEcIndexReq bad_idx[] = {
-            { 1, 0, 1, 0xE0, 4, 0x0060ULL },   /* IO < 0x100 */
-            { 1, 0, 1, 0xE0, 4, 0x0CF8ULL },   /* PCI CFG/reset */
-            { 0, 0, 1, 0xE0, 4, 0x200000ULL }, /* usable RAM */
+            { 1, 0, 1, 0xE0, 4, 0x0260ULL },
+            { 0, 0, 1, 0xE0, 4, pci_bar },
         };
         for (usize i = 0; i < sizeof(bad_idx) / sizeof(bad_idx[0]); i++) {
             u32 dummy = 0;
-            check(sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_READ,
-                               (u64)(uintptr_t)&bad_idx[i], (u64)(uintptr_t)&dummy) == OLIVE_ERR_INVAL,
-                  "EC_INDEX_READ rejects invalid range");
+            i64 r = sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_READ,
+                                 (u64)(uintptr_t)&bad_idx[i], (u64)(uintptr_t)&dummy);
+            check(r == OLIVE_ERR_NOTFOUND || r == OLIVE_ERR_ACCESS,
+                  "EC_INDEX_READ refuses unregistered port/BAR");
         }
+        u_print("[INIT] PASS: EC registration init-only, locked once at boot, PCI BAR & MCFG rejected\n");
         u_print("[INIT] PASS: SYSINFO rights enforcement & physical RAM exclusion\n");
     }
 
@@ -457,6 +544,40 @@ int main(void) {
             check(init_ramfs_remove(fs_cli_ch, "etc/wifi.conf"), "cleanup etc/wifi.conf");
             check(init_ramfs_remove(fs_cli_ch, "tmp/secret0600.txt"), "cleanup tmp/secret0600.txt");
             u_print("[INIT] PASS: RAMFS caller identity & mode 0600 isolation (unrelated process denied)\n");
+
+            /* 7a-ec. Isolated child with exact shell.elf rights (no RIGHT_EC_CONFIG) */
+            i64 e_vmo = sys_vmo_create((usize)apps_sz);
+            check(e_vmo > 0, "vmo_create apps ec test");
+            u64 e_va = 0;
+            check(sys_vmo_map((u32)e_vmo, 0, VMO_PROT_READ | VMO_PROT_WRITE, &e_va) == OLIVE_OK,
+                  "vmo_map apps ec test");
+            check(sys_boot_mod_read(INIT_CAP_SYSINFO, OLIVE_MOD_APPS, (void *)e_va, (usize)apps_sz)
+                      == (i64)apps_sz, "boot_mod_read apps ec test");
+            u32 ep = 0, et = 0;
+            u64 eentry = 0;
+            check(sys_proc_create("selftest-ec", &ep) > 1 && ep > 0, "proc_create selftest-ec");
+            check(sys_proc_load_elf(ep, (const void *)e_va, (usize)apps_sz, &eentry) == OLIVE_OK,
+                  "proc_load_elf selftest-ec");
+            check(sys_proc_grant_cap(ep, INIT_CAP_CONSOLE, APP_CAP_CONSOLE,
+                                     RIGHT_WRITE) == OLIVE_OK,
+                  "grant write-only console to selftest-ec");
+            check(sys_proc_grant_cap(ep, INIT_CAP_SYSINFO, APP_CAP_SYSINFO,
+                                     RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE) == OLIVE_OK,
+                  "grant shell-level sysinfo to selftest-ec");
+            check(sys_proc_start(ep, eentry, APP_ARG_SELFTEST_EC, &et) == OLIVE_OK,
+                  "proc_start selftest-ec");
+            i64 ecode = sys_thread_join(et);
+            sys_cap_close(et);
+            sys_cap_close(ep);
+            sys_vmo_unmap(e_va, (usize)apps_sz);
+            sys_cap_close((u32)e_vmo);
+            if (ecode != 0) {
+                u_print("[INIT] FAIL: selftest-ec exited with code ");
+                u_print_u64((u64)(ecode < 0 ? -ecode : ecode));
+                u_print("\n");
+                sys_exit(1);
+            }
+            u_print("[INIT] PASS: Shell-privilege child refused EC port/BAR/MCFG/re-registration\n");
         }
     }
 

@@ -9,6 +9,11 @@
 static u8 g_ec[256];
 static u8 g_ec_mmio[256];
 static u32 g_mock_ramb = 0;
+static u32 g_reg_calls = 0;
+static u8  g_mock_reg = 0;
+static u8  g_mock_locked = 0;
+static u8  g_mock_mapped = 0;
+static OliveAcpiEcIndexRegReq g_last_reg_req;
 static u32 g_idx_calls = 0;
 static OliveAcpiEcIndexReq g_last_idx_req;
 static u32 g_map_calls = 0;
@@ -16,6 +21,19 @@ static OliveAcpiEcMapReq g_last_map_req;
 static i64 g_mock_map_rc = OLIVE_OK;
 static int g_pass = 0;
 static int g_fail = 0;
+
+static void mock_ec_reset(void) {
+    g_reg_calls = 0;
+    g_mock_reg = 0;
+    g_mock_locked = 0;
+    g_mock_mapped = 0;
+    memset(&g_last_reg_req, 0, sizeof(g_last_reg_req));
+    g_idx_calls = 0;
+    memset(&g_last_idx_req, 0, sizeof(g_last_idx_req));
+    g_map_calls = 0;
+    memset(&g_last_map_req, 0, sizeof(g_last_map_req));
+    g_mock_map_rc = OLIVE_OK;
+}
 
 static void check(int cond, const char *name) {
     if (cond) {
@@ -39,17 +57,39 @@ i64 sys_acpi_ctl(u32 cap, u32 op, u64 a1, u64 a2) {
         *(u8 *)(uintptr_t)a2 = g_ec_mmio[a1];
         return OLIVE_OK;
     }
+    if (op == OLIVE_ACPI_OP_EC_INDEX_REG) {
+        if (!a1) return OLIVE_ERR_INVAL;
+        if (g_mock_locked || g_mock_reg) return OLIVE_ERR_BUSY;
+        g_reg_calls++;
+        memcpy(&g_last_reg_req, (const void *)(uintptr_t)a1, sizeof(g_last_reg_req));
+        g_mock_reg = 1;
+        return OLIVE_OK;
+    }
+    if (op == OLIVE_ACPI_OP_EC_LOCK) {
+        g_mock_locked = 1;
+        return OLIVE_OK;
+    }
     if (op == OLIVE_ACPI_OP_EC_INDEX_READ) {
         if (!a1 || !a2) return OLIVE_ERR_INVAL;
+        if (!g_mock_reg) return OLIVE_ERR_NOTFOUND;
+        const OliveAcpiEcIndexReq *rq = (const OliveAcpiEcIndexReq *)(uintptr_t)a1;
+        if (rq->space != g_last_reg_req.space ||
+            rq->base_addr != g_last_reg_req.base_addr ||
+            rq->eind_off != g_last_reg_req.eind_off ||
+            rq->edat_off != g_last_reg_req.edat_off) {
+            return OLIVE_ERR_ACCESS;
+        }
         g_idx_calls++;
-        memcpy(&g_last_idx_req, (const void *)(uintptr_t)a1, sizeof(g_last_idx_req));
+        memcpy(&g_last_idx_req, rq, sizeof(g_last_idx_req));
         *(u32 *)(uintptr_t)a2 = g_mock_ramb;
         return OLIVE_OK;
     }
     if (op == OLIVE_ACPI_OP_EC_MEM_MAP) {
         if (!a1) return OLIVE_ERR_INVAL;
+        if (g_mock_locked || g_mock_mapped) return OLIVE_ERR_BUSY;
         g_map_calls++;
         memcpy(&g_last_map_req, (const void *)(uintptr_t)a1, sizeof(g_last_map_req));
+        if (g_mock_map_rc == OLIVE_OK) g_mock_mapped = 1;
         return g_mock_map_rc;
     }
     return OLIVE_ERR_NOTFOUND;
@@ -832,11 +872,11 @@ static void test_userspace_pecm_discovery(void) {
         'B', '0', 'C', 'C', 0x10
     };
     g_mock_ramb = 0xFE000000U;
-    g_idx_calls = 0;
-    g_map_calls = 0;
-    g_mock_map_rc = OLIVE_OK;
+    mock_ec_reset();
     UAcpiEcMmio res;
     uacpi_discover_ec_mmio_aml(k_io_pecm_aml, sizeof(k_io_pecm_aml), 1, &res);
+    check(g_reg_calls == 1 && g_last_reg_req.space == 1 &&
+          g_last_reg_req.base_addr == 0x0250ULL, "pecm io registered before read");
     check(g_idx_calls == 1, "pecm io invoked EC_INDEX_READ once");
     check(g_last_idx_req.space == 1 && g_last_idx_req.base_addr == 0x0250ULL &&
           g_last_idx_req.eind_off == 0 && g_last_idx_req.edat_off == 1 &&
@@ -846,6 +886,21 @@ static void test_userspace_pecm_discovery(void) {
           g_last_map_req.length == 0x0100U, "pecm io invoked EC_MEM_MAP with resolved range");
     check(res.present == 1 && strcmp(res.region, "ECW1") == 0 &&
           res.phys == 0xFE000000ULL && res.len == 0x0100U, "pecm io discovered ECW1");
+
+    /* Verify second registration, mismatched port read, and post-lock map are refused */
+    {
+        OliveAcpiEcIndexRegReq r2 = { 1, 0, 1, 0, 0, 0x0260ULL };
+        check(sys_acpi_ctl(1, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)(uintptr_t)&r2, 0) == OLIVE_ERR_BUSY,
+              "second EC_INDEX_REG refused");
+        OliveAcpiEcIndexReq bad_rd = { 1, 0, 1, 0xE0, 4, 0x0260ULL };
+        u32 tmp = 0;
+        check(sys_acpi_ctl(1, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)(uintptr_t)&bad_rd, (u64)(uintptr_t)&tmp) == OLIVE_ERR_ACCESS,
+              "mismatched port EC_INDEX_READ refused");
+        check(sys_acpi_ctl(1, OLIVE_ACPI_OP_EC_LOCK, 0, 0) == OLIVE_OK, "EC_LOCK ok");
+        OliveAcpiEcMapReq m2 = { 0xFE001000ULL, 0x0100U, 0U };
+        check(sys_acpi_ctl(1, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&m2, 0) == OLIVE_ERR_BUSY,
+              "post-lock EC_MEM_MAP refused");
+    }
 
     /* 2. SystemMemory PECM (0xFE010000) -> Add(RAMB, 0x40, Zero) */
     static const u8 k_mem_pecm_aml[] = {
@@ -864,9 +919,10 @@ static void test_userspace_pecm_discovery(void) {
         0x5B, 0x81, 0x10, 'E', 'C', 'W', '1', 0x11,
         'B', '0', 'R', 'C', 0x10, 'B', '0', 'F', 'C', 0x10
     };
-    g_idx_calls = 0;
-    g_map_calls = 0;
+    mock_ec_reset();
     uacpi_discover_ec_mmio_aml(k_mem_pecm_aml, sizeof(k_mem_pecm_aml), 1, &res);
+    check(g_reg_calls == 1 && g_last_reg_req.space == 0 &&
+          g_last_reg_req.base_addr == 0xFE010000ULL, "pecm mem registered before read");
     check(g_idx_calls == 1 && g_last_idx_req.space == 0 &&
           g_last_idx_req.base_addr == 0xFE010000ULL, "pecm mem invoked EC_INDEX_READ");
     check(g_map_calls == 1 && g_last_map_req.phys_addr == 0xFE000040ULL,
@@ -874,10 +930,11 @@ static void test_userspace_pecm_discovery(void) {
     check(res.present == 1 && res.phys == 0xFE000040ULL, "pecm mem discovered ECW1");
 
     /* 3. Kernel map rejection -> present stays 0 */
+    mock_ec_reset();
     g_mock_map_rc = OLIVE_ERR_INVAL;
     uacpi_discover_ec_mmio_aml(k_io_pecm_aml, sizeof(k_io_pecm_aml), 1, &res);
     check(res.present == 0, "pecm map rejection leaves present=0");
-    g_mock_map_rc = OLIVE_OK;
+    mock_ec_reset();
 }
 
 int main(void) {

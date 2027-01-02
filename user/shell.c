@@ -787,6 +787,66 @@ static i32 shell_native_hook(void *ctx, const char *raw_cmd, int argc, char **ar
         }
     } else if (u_strcmp(c, "ipcbench") == 0) cmd_ipcbench();
     else if (u_strcmp(c, "fputest") == 0) cmd_fputest();
+    else if (u_strcmp(c, "ecsectest") == 0) {
+        OliveCapStat st;
+        sh_zero(&st, sizeof(st));
+        bool ok = (sys_cap_stat(INIT_CAP_SYSINFO, &st) == OLIVE_OK &&
+                   (st.rights & RIGHT_EC_CONFIG) == 0);
+        i64 pn = sys_diag_text(INIT_CAP_SYSINFO, OLIVE_DIAG_PCI, g_diag, sizeof(g_diag) - 1);
+        u64 pci_bar = 0;
+        for (i64 i = 0; i + 7 < pn; i++) {
+            if (g_diag[i] == 'b' && g_diag[i + 1] == 'a' && g_diag[i + 2] == 'r' &&
+                g_diag[i + 3] == '0' && g_diag[i + 4] == '=' && g_diag[i + 5] == '0' &&
+                g_diag[i + 6] == 'x') {
+                u64 v = 0;
+                i64 p = i + 7;
+                while (p < pn) {
+                    char ch = g_diag[p];
+                    u64 d;
+                    if (ch >= '0' && ch <= '9') d = (u64)(ch - '0');
+                    else if (ch >= 'a' && ch <= 'f') d = (u64)(ch - 'a' + 10);
+                    else if (ch >= 'A' && ch <= 'F') d = (u64)(ch - 'A' + 10);
+                    else break;
+                    v = (v << 4) | d;
+                    p++;
+                }
+                if (v >= 0x100000ULL) { pci_bar = v; break; }
+            }
+        }
+        static OliveAcpiInfo s_ai;
+        sh_zero(&s_ai, sizeof(s_ai));
+        u64 mcfg_base = 0;
+        bool has_mcfg = (sys_acpi_info(INIT_CAP_SYSINFO, &s_ai) == OLIVE_OK && s_ai.valid &&
+                         uacpi_find_mcfg_base(INIT_CAP_SYSINFO, &s_ai, &mcfg_base));
+        u32 val = 0;
+        OliveAcpiEcIndexReq rd_port = { 1, 0, 1, 0xE0, 4, 0x0260ULL };
+        i64 rc = sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)(uintptr_t)&rd_port, (u64)(uintptr_t)&val);
+        ok = ok && (rc == OLIVE_ERR_ACCESS || rc == OLIVE_ERR_NOTFOUND);
+        OliveAcpiEcIndexRegReq reg_port = { 1, 0, 1, 0, 0, 0x0260ULL };
+        ok = ok && (sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)(uintptr_t)&reg_port, 0) == OLIVE_ERR_ACCESS);
+        if (pci_bar != 0) {
+            OliveAcpiEcIndexReq rd_bar = { 0, 0, 1, 0xE0, 4, pci_bar };
+            rc = sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_READ, (u64)(uintptr_t)&rd_bar, (u64)(uintptr_t)&val);
+            ok = ok && (rc == OLIVE_ERR_ACCESS || rc == OLIVE_ERR_NOTFOUND);
+            OliveAcpiEcIndexRegReq reg_bar = { 0, 0, 1, 0, 0, pci_bar };
+            ok = ok && (sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)(uintptr_t)&reg_bar, 0) == OLIVE_ERR_ACCESS);
+            OliveAcpiEcMapReq map_bar = { pci_bar, 256U, 0U };
+            ok = ok && (sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&map_bar, 0) == OLIVE_ERR_ACCESS);
+        } else {
+            ok = false;
+        }
+        if (has_mcfg) {
+            OliveAcpiEcMapReq map_mcfg = { mcfg_base, 256U, 0U };
+            ok = ok && (sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&map_mcfg, 0) == OLIVE_ERR_ACCESS);
+        }
+        OliveAcpiEcIndexRegReq reg_dup = { 1, 0, 1, 0, 0, 0x0250ULL };
+        OliveAcpiEcMapReq map_dup = { 0xFE000000ULL, 256U, 0U };
+        ok = ok && (sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_INDEX_REG, (u64)(uintptr_t)&reg_dup, 0) == OLIVE_ERR_ACCESS);
+        ok = ok && (sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_MEM_MAP, (u64)(uintptr_t)&map_dup, 0) == OLIVE_ERR_ACCESS);
+        ok = ok && (sys_acpi_ctl(INIT_CAP_SYSINFO, OLIVE_ACPI_OP_EC_LOCK, 0, 0) == OLIVE_ERR_ACCESS);
+        sout(ok ? "[ECSECTEST] PASS: shell refused another port, PCI device BAR, PCIe MCFG, and second registration\n"
+                : "[ECSECTEST] FAIL: shell EC boundary check failed\n");
+    }
     else handled = false;
 
     g_hook_out = po; g_hook_err = pe;

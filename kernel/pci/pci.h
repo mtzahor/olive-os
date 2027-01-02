@@ -46,5 +46,7 @@ void pci_set_power_d0(const PciDevice *d);
 void pci_set_fb_range(u64 phys, u64 size);
 u64  pci_assign_bar0(const PciDevice *d, bool prefer_gap);
 bool pci_is_valid_mmio_bar(u64 phys, usize size);
+bool pci_overlaps_mmio_bar(u64 phys, usize len);
+bool pci_overlaps_io_bar(u64 base, u64 len);
 u32  pci_snapshot_text(char *buf, usize max_len);
 const char *pci_class_name(u8 class_code, u8 subclass, u8 prog_if);

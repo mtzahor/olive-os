@@ -179,6 +179,48 @@ class LfnFat32Builder(mkimage.Fat32Builder):
         self.dir_entries[parent].append(mkimage.make_dir_entry(short, 0x10, found, 0))
         return found
 
+    def add_zero_filler_leaving(self, leave_free: int) -> None:
+        """Consume all free data clusters except `leave_free` using sparse-friendly zero files."""
+        self._pack_directories()
+        avail = self.total_clusters - (len(self.fat) - 2)
+        if leave_free < 0 or leave_free > avail:
+            raise ValueError(f"leave_free={leave_free} out of range (avail={avail})")
+        need = avail - leave_free
+        idx = 0
+        while need > 0:
+            chunk = min(need, 45000)
+            first_c = len(self.fat)
+            for k in range(chunk):
+                c = first_c + k
+                if c >= self.total_clusters + 2:
+                    raise RuntimeError("FAT32 filler out of space")
+                self.fat.append(0x0FFFFFFF if k + 1 == chunk else c + 1)
+            short = f"FILLER{idx} BIN".encode("ascii")
+            self.dir_entries[self.root_cluster].append(
+                mkimage.make_dir_entry(short, 0x20, first_c, chunk * self.bytes_per_cluster)
+            )
+            need -= chunk
+            idx += 1
+
+    def _pack_directories(self) -> None:
+        # Handle already-packed directories idempotently when add_zero_filler_leaving ran
+        if getattr(self, "_olive_packed", False):
+            # Only append newly added root entries into free slots of root cluster
+            rc = self.root_cluster
+            buf = self.clusters[rc]
+            existing_slots = 0
+            while existing_slots < self.bytes_per_cluster // 32 and buf[existing_slots * 32] != 0:
+                existing_slots += 1
+            for ent in self.dir_entries[rc][existing_slots:]:
+                off = existing_slots * 32
+                if off + 32 > self.bytes_per_cluster:
+                    raise RuntimeError("Root directory full during filler append")
+                buf[off : off + 32] = ent
+                existing_slots += 1
+            return
+        super()._pack_directories()
+        self._olive_packed = True
+
 
 def create_simulated_linux_disk(
     path: Path,
@@ -187,6 +229,7 @@ def create_simulated_linux_disk(
     corrupt_gpt_entries: bool = False,
     esp_extra_files: dict[str, bytes] | None = None,
     data_files: dict[str, bytes] | None = None,
+    data_leave_free_clusters: int | None = None,
 ) -> dict[str, object]:
     """Create a 256 MiB simulated Linux GPT disk with ESP, ext4 canary, optional Olive Data, and free tail gap."""
     total_lbas = (DISK_MIB * 1024 * 1024) // SECTOR_SIZE
@@ -236,6 +279,8 @@ def create_simulated_linux_disk(
         dfat = LfnFat32Builder(P3_SECTORS, volume_label="OLIVE-DATA")
         for fp, data in data_files.items():
             dfat.add_file_any(fp, data)
+        if data_leave_free_clusters is not None:
+            dfat.add_zero_filler_leaving(data_leave_free_clusters)
         p3_bytes = dfat.build()
         struct.pack_into("<I", p3_bytes, 28, P3_START)
         struct.pack_into("<I", p3_bytes, 6 * SECTOR_SIZE + 28, P3_START)
@@ -436,6 +481,15 @@ def structural_fat32_check(part: bytes, label: str) -> tuple[bool, str]:
             return False, f"{label}: truncated chain for {who} ({cnt * fs.clus_bytes} < {expect_min_bytes})", 0
         return True, "", cnt
 
+    def claim_file_chain(start_c: int, who: str, size_bytes: int) -> tuple[bool, str]:
+        ok, msg, cnt = claim_chain(start_c, who, size_bytes)
+        if not ok:
+            return False, msg
+        want_clus = (size_bytes + fs.clus_bytes - 1) // fs.clus_bytes if size_bytes > 0 else 0
+        if cnt != want_clus:
+            return False, f"{label}: cluster count mismatch for {who} (got {cnt}, want {want_clus} for {size_bytes}B)"
+        return True, ""
+
     def walk_dir(dir_c: int, dpath: str) -> tuple[bool, str]:
         if dir_c in visited_dirs:
             return True, ""
@@ -486,7 +540,7 @@ def structural_fat32_check(part: bytes, label: str) -> tuple[bool, str]:
                 if not ok:
                     return False, msg
             else:
-                ok, msg, _ = claim_chain(clus, child, size)
+                ok, msg = claim_file_chain(clus, child, size)
                 if not ok:
                     return False, msg
         return True, ""
@@ -509,6 +563,11 @@ def structural_fat32_check(part: bytes, label: str) -> tuple[bool, str]:
         fsi_free = struct.unpack_from("<I", part, fsi_off + 488)[0]
         if fsi_free != 0xFFFFFFFF and fsi_free != free_actual:
             return False, f"{label}: FSInfo free_clusters mismatch ({fsi_free} != {free_actual})"
+        bk_boot = struct.unpack_from("<H", part, 50)[0]
+        if bk_boot > 0 and bk_boot + 1 < fs.resv:
+            bk_fsi_off = (bk_boot + 1) * fs.bps
+            if part[bk_fsi_off : bk_fsi_off + 512] != part[fsi_off : fsi_off + 512]:
+                return False, f"{label}: backup FSInfo does not match primary FSInfo"
     return True, "ok"
 
 
@@ -629,7 +688,11 @@ def run_qemu(ovmf: str, boot_img: Path, target_img: Path, cmds: list[str], timeo
                         continue
                     if prev.endswith(" killio") and "[STORTEST-KILLIO]" not in full:
                         continue
-                    if prev.startswith("stortest") and not prev.endswith(" repair") and not prev.endswith(" upgrade") and not prev.endswith(" flush") and not prev.endswith(" killio") and "[STORTEST]" not in full:
+                    if prev.endswith(" filldisk2") and "[STORTEST-FILLDISK2]" not in full:
+                        continue
+                    if prev.endswith(" filldisk") and "[STORTEST-FILLDISK]" not in full:
+                        continue
+                    if prev.startswith("stortest") and not prev.endswith(" repair") and not prev.endswith(" upgrade") and not prev.endswith(" flush") and not prev.endswith(" killio") and not prev.endswith(" filldisk") and not prev.endswith(" filldisk2") and "[STORTEST]" not in full:
                         continue
                     if prev.startswith("storguardtest") and "[STORGUARD]" not in full:
                         continue
@@ -1003,7 +1066,89 @@ def main() -> int:
         if not ok_f8:
             return fail(msg_f8)
 
-    print("[INSTALLER TEST] PASS: all 8 scenarios verified (refusal, guards, corrupt GPT CRC, 4-core concurrent RW + fsck + reboot, repair, upgrade, immediate poweroff flush, kill during I/O + rescan)!")
+        # ---- Scenario 9: Fill-the-disk FAT32 out-of-space rollback + fsck.fat ----
+        print("[INSTALLER TEST] 9/9 Fill-the-disk FAT32 out-of-space rollback (new, append, overwrite, mkdir) + fsck...")
+        fill_img = d / "filldisk.img"
+        m9 = create_simulated_linux_disk(
+            fill_img,
+            INSTALL_SENTINEL_PATH,
+            INSTALL_SENTINEL_BODY,
+            data_files={"OLIVEOS.TAG": b"OLIVE_OS_DATA_PARTITION\n"},
+            data_leave_free_clusters=20,
+        )
+        out9a, ok9a = run_qemu(args.ovmf, Path(args.image), fill_img, ["stortest 0 filldisk", "shutdown"], timeout=150.0)
+        if not ok9a or "[STORTEST-FILLDISK] PASS" not in out9a:
+            return fail("Scenario 9a (filldisk) failed", out9a)
+        raw9a = fill_img.read_bytes()
+        if hashlib.sha256(raw9a[P2_START * SECTOR_SIZE : (P2_END + 1) * SECTOR_SIZE]).hexdigest() != str(m9["ext4_sha256"]):
+            return fail("Scenario 9a: LINUX EXT4 PARTITION WAS MODIFIED!")
+        gok9a, gmsg9a, parts9a = parse_gpt(raw9a)
+        if not gok9a or len(parts9a) != 3:
+            return fail(f"Scenario 9a: GPT validation failed: {gmsg9a} parts={len(parts9a)}")
+        p3_9a = raw9a[int(parts9a[2]["first"]) * SECTOR_SIZE : (int(parts9a[2]["last"]) + 1) * SECTOR_SIZE]
+        fs9a = Fat32Reader(p3_9a)
+        if fs9a.read_file("/FillDir/AppendTarget.bin") != bytes([0xA1]) * 1500:
+            return fail("Scenario 9a: AppendTarget.bin corrupted")
+        if fs9a.read_file("/FillDir/EmptyTarget.bin") != b"":
+            return fail("Scenario 9a: EmptyTarget.bin corrupted")
+        if fs9a.read_file("/FillDir/OverwriteTarget.bin") != bytes([0xC3]) * 1000:
+            return fail("Scenario 9a: OverwriteTarget.bin mismatch after shrink")
+        if fs9a.read_file("/FillDir/AFTER/OK.TXT") != bytes([0xD4]) * 512:
+            return fail("Scenario 9a: AFTER/OK.TXT mismatch")
+        for bad_path in (
+            "/FillDir/TooBigNewFile.bin",
+            "/FillDir/NoSpaceFile.bin",
+            "/FillDir/FullSubDir/NeedGrow.bin",
+            "/FillDir/FullSubDir/NeedsTwoClusters",
+            "/FillDir/NoSpaceDir",
+            "/FillDir/AFTER/FullAgain",
+        ):
+            comps = [c.lower() for c in bad_path.strip("/").split("/")]
+            cur = fs9a.root_clus
+            exists = True
+            for ci, comp in enumerate(comps):
+                ents = fs9a._list(cur)
+                if comp not in ents:
+                    exists = False
+                    break
+                is_dir, clus, _ = ents[comp]
+                if ci + 1 < len(comps):
+                    if not is_dir:
+                        exists = False
+                        break
+                    cur = clus
+            if exists:
+                return fail(f"Scenario 9a: failed entry should not exist: {bad_path}")
+        fsi9a = struct.unpack_from("<I", p3_9a, fs9a.fsinfo_sec * fs9a.bps + 488)[0]
+        if fsi9a != 0:
+            return fail(f"Scenario 9a: expected FSInfo free_clusters == 0, got {fsi9a}")
+        ok_f9a, msg_f9a = verify_fat32_fsck(p3_9a, "filldisk-0free-p3", args.require_fsck_fat)
+        if not ok_f9a:
+            return fail(msg_f9a)
+
+        out9b, ok9b = run_qemu(args.ovmf, Path(args.image), fill_img, ["stortest 0 filldisk2", "shutdown"], timeout=150.0)
+        if not ok9b or "[STORTEST-FILLDISK2] PASS" not in out9b:
+            return fail("Scenario 9b (filldisk2) failed", out9b)
+        raw9b = fill_img.read_bytes()
+        if hashlib.sha256(raw9b[P2_START * SECTOR_SIZE : (P2_END + 1) * SECTOR_SIZE]).hexdigest() != str(m9["ext4_sha256"]):
+            return fail("Scenario 9b: LINUX EXT4 PARTITION WAS MODIFIED!")
+        gok9b, gmsg9b, parts9b = parse_gpt(raw9b)
+        if not gok9b or len(parts9b) != 3:
+            return fail(f"Scenario 9b: GPT validation failed: {gmsg9b} parts={len(parts9b)}")
+        p3_9b = raw9b[int(parts9b[2]["first"]) * SECTOR_SIZE : (int(parts9b[2]["last"]) + 1) * SECTOR_SIZE]
+        fs9b = Fat32Reader(p3_9b)
+        if fs9b.read_file("/FillDir/AppendTarget.bin") != bytes([0xA1]) * 1500:
+            return fail("Scenario 9b: AppendTarget.bin corrupted")
+        if fs9b.read_file("/FillDir/OverwriteTarget.bin") != bytes([0xC3]) * 1000:
+            return fail("Scenario 9b: OverwriteTarget.bin corrupted")
+        fsi9b = struct.unpack_from("<I", p3_9b, fs9b.fsinfo_sec * fs9b.bps + 488)[0]
+        if fsi9b != 10:
+            return fail(f"Scenario 9b: expected FSInfo free_clusters == 10, got {fsi9b}")
+        ok_f9b, msg_f9b = verify_fat32_fsck(p3_9b, "filldisk-10free-p3", args.require_fsck_fat)
+        if not ok_f9b:
+            return fail(msg_f9b)
+
+    print("[INSTALLER TEST] PASS: all 9 scenarios verified (refusal, guards, corrupt GPT CRC, 4-core concurrent RW + fsck + reboot, repair, upgrade, immediate poweroff flush, kill during I/O + rescan, fill-the-disk rollback + fsck)!")
     return 0
 
 

@@ -37,6 +37,7 @@ typedef enum {
 #define APP_ARG_SELFTEST_KPROBE 0xDEAD0004ULL
 #define APP_ARG_SELFTEST_RAMFS  0xDEAD0005ULL
 #define APP_ARG_SELFTEST_IOKILL 0xDEAD0006ULL
+#define APP_ARG_SELFTEST_EC     0xDEAD0007ULL
 
 /* Shared status block for APP_ARG_SELFTEST_IOKILL child processes */
 typedef struct {

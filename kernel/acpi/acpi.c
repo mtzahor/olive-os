@@ -3,6 +3,7 @@
 #include "arch/x86_64/cpu.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
+#include "pci/pci.h"
 #include "time/timer.h"
 #include "sync/spinlock.h"
 #include "lib/string.h"
@@ -580,6 +581,47 @@ bool acpi_validate_ec_mmio_range(u64 phys, usize len) {
             return false;
         }
     }
+    /* Reject every PCIe MCFG/ECAM configuration window */
+    for (u32 i = 0; i < g_acpi.mcfg_count; i++) {
+        u64 mcfg_base = g_acpi.mcfg[i].base_addr;
+        if (mcfg_base == 0) continue;
+        u64 n_buses = (g_acpi.mcfg[i].end_bus >= g_acpi.mcfg[i].start_bus)
+                          ? ((u64)g_acpi.mcfg[i].end_bus - (u64)g_acpi.mcfg[i].start_bus + 1ULL)
+                          : 256ULL;
+        u64 mcfg_len = n_buses << 20;
+        if (ranges_overlap(phys, (u64)len, mcfg_base, mcfg_len)) {
+            return false;
+        }
+    }
+    /* Reject PCI device MMIO BARs and GOP framebuffer */
+    if (pci_overlaps_mmio_bar(phys, len)) {
+        return false;
+    }
+    /* Reject ACPI MMIO registers */
+    if (g_acpi.pm1a_evt_mmio && g_acpi.pm1a_evt_addr != 0 &&
+        ranges_overlap(phys, (u64)len, g_acpi.pm1a_evt_addr, g_acpi.pm1_evt_len ? g_acpi.pm1_evt_len : 4ULL)) {
+        return false;
+    }
+    if (g_acpi.pm1a_cnt_mmio && g_acpi.pm1a_cnt_addr != 0 &&
+        ranges_overlap(phys, (u64)len, g_acpi.pm1a_cnt_addr, 4ULL)) {
+        return false;
+    }
+    if (g_acpi.pm1b_cnt_mmio && g_acpi.pm1b_cnt_addr != 0 &&
+        ranges_overlap(phys, (u64)len, g_acpi.pm1b_cnt_addr, 4ULL)) {
+        return false;
+    }
+    if (g_acpi.pm_tmr_mmio && g_acpi.pm_tmr_addr != 0 &&
+        ranges_overlap(phys, (u64)len, g_acpi.pm_tmr_addr, 4ULL)) {
+        return false;
+    }
+    if (g_acpi.has_reset_reg && g_acpi.reset_addr_space == 0U && g_acpi.reset_addr != 0 &&
+        ranges_overlap(phys, (u64)len, g_acpi.reset_addr, 4ULL)) {
+        return false;
+    }
+    if (g_acpi.has_sleep_ctrl && g_acpi.sleep_ctrl_space == 0U && g_acpi.sleep_ctrl_addr != 0 &&
+        ranges_overlap(phys, (u64)len, g_acpi.sleep_ctrl_addr, 4ULL)) {
+        return false;
+    }
     return true;
 }
 
@@ -590,12 +632,26 @@ bool acpi_validate_ec_io_range(u64 base, u32 max_off) {
     /* Reject PCI config/reset (0xCF8..0xCFF) and COM1 (0x3F8..0x3FF) */
     if (ranges_overlap(base, len, 0xCF8ULL, 8ULL)) return false;
     if (ranges_overlap(base, len, 0x3F8ULL, 8ULL)) return false;
+    if (g_acpi.pm1a_evt_addr != 0 && !g_acpi.pm1a_evt_mmio &&
+        ranges_overlap(base, len, g_acpi.pm1a_evt_addr, g_acpi.pm1_evt_len ? g_acpi.pm1_evt_len : 4ULL)) {
+        return false;
+    }
     if (g_acpi.pm1a_cnt_addr != 0 && !g_acpi.pm1a_cnt_mmio &&
         ranges_overlap(base, len, g_acpi.pm1a_cnt_addr, 2ULL)) {
         return false;
     }
+    if (g_acpi.pm_tmr_addr != 0 && !g_acpi.pm_tmr_mmio &&
+        ranges_overlap(base, len, g_acpi.pm_tmr_addr, 4ULL)) {
+        return false;
+    }
+    if (g_acpi.smi_cmd != 0 && ranges_overlap(base, len, (u64)g_acpi.smi_cmd, 1ULL)) {
+        return false;
+    }
     if (g_acpi.has_reset_reg && g_acpi.reset_addr_space == 1U && g_acpi.reset_addr != 0 &&
         ranges_overlap(base, len, g_acpi.reset_addr, 1ULL)) {
+        return false;
+    }
+    if (pci_overlaps_io_bar(base, len)) {
         return false;
     }
     return true;
@@ -731,8 +787,14 @@ void acpi_get_user_info(OliveAcpiInfo *out) {
     out->ec_cmd_port = g_acpi.ec_cmd_port;
     out->ec_data_port = g_acpi.ec_data_port;
     out->ec_mmio_present = g_acpi.ec_mmio_present ? 1U : 0U;
+    out->ec_index_present = g_acpi.ec_index_registered ? 1U : 0U;
     out->ec_mmio_len = g_acpi.ec_mmio_len;
     out->ec_mmio_phys = g_acpi.ec_mmio_phys;
+    out->ec_index_space = g_acpi.ec_index_space;
+    out->ec_index_eind_off = g_acpi.ec_index_eind_off;
+    out->ec_index_edat_off = g_acpi.ec_index_edat_off;
+    out->ec_config_locked = g_acpi.ec_config_locked ? 1U : 0U;
+    out->ec_index_base = g_acpi.ec_index_base;
 
     for (u32 i = 0; i < g_acpi.table_count && i < OLIVE_ACPI_MAX_TABLES; i++) {
         const AcpiTableEntry *src = &g_acpi.tables[i];
@@ -913,54 +975,94 @@ i64 acpi_ec_mem_read_byte(u32 offset, u8 *out_val) {
     return OLIVE_OK;
 }
 
-i64 acpi_ec_index_read(const OliveAcpiEcIndexReq *req, u32 *out_val) {
-    if (!req || !out_val) return OLIVE_ERR_INVAL;
-    if (req->count == 0 || req->count > 4U) return OLIVE_ERR_INVAL;
-    if ((u32)req->reg_off + req->count > 256U) return OLIVE_ERR_INVAL;
-
+i64 acpi_ec_index_reg(const OliveAcpiEcIndexRegReq *req) {
+    if (!req || req->eind_off == req->edat_off) return OLIVE_ERR_INVAL;
     u32 max_off = (req->eind_off > req->edat_off) ? (u32)req->eind_off : (u32)req->edat_off;
-    u32 val = 0;
     u64 flags = spin_lock_irqsave(&g_ec_lock);
+    if (g_acpi.ec_config_locked || g_acpi.ec_index_registered) {
+        spin_unlock_irqrestore(&g_ec_lock, flags);
+        return OLIVE_ERR_BUSY;
+    }
     if (req->space == 1U) { /* SystemIO */
         if (!acpi_validate_ec_io_range(req->base_addr, max_off)) {
             spin_unlock_irqrestore(&g_ec_lock, flags);
             return OLIVE_ERR_INVAL;
         }
-        u16 base = (u16)req->base_addr;
-        for (u32 k = 0; k < req->count; k++) {
-            outb((u16)(base + req->eind_off), (u8)(req->reg_off + k));
-            u8 b = inb((u16)(base + req->edat_off));
-            val |= (u32)b << (k * 8U);
-        }
+        g_acpi.ec_index_space = 1U;
+        g_acpi.ec_index_base = req->base_addr;
+        g_acpi.ec_index_eind_off = req->eind_off;
+        g_acpi.ec_index_edat_off = req->edat_off;
+        g_acpi.ec_index_registered = true;
     } else if (req->space == 0U) { /* SystemMemory */
         u32 plen = max_off + 1U;
         if (!acpi_validate_ec_mmio_range(req->base_addr, plen)) {
             spin_unlock_irqrestore(&g_ec_lock, flags);
             return OLIVE_ERR_INVAL;
         }
-        if (g_acpi.pecm_mmio_virt != NULL) {
-            if (g_acpi.pecm_mmio_phys != req->base_addr || g_acpi.pecm_mmio_len != plen) {
-                spin_unlock_irqrestore(&g_ec_lock, flags);
-                return OLIVE_ERR_BUSY;
-            }
-        } else {
-            volatile u8 *va = (volatile u8 *)vmm_map_mmio(req->base_addr, plen);
-            if (!va) {
-                spin_unlock_irqrestore(&g_ec_lock, flags);
-                return OLIVE_ERR_NOMEM;
-            }
-            g_acpi.pecm_mmio_phys = req->base_addr;
-            g_acpi.pecm_mmio_len = plen;
-            g_acpi.pecm_mmio_virt = va;
+        volatile u8 *va = (volatile u8 *)vmm_map_mmio(req->base_addr, plen);
+        if (!va) {
+            spin_unlock_irqrestore(&g_ec_lock, flags);
+            return OLIVE_ERR_NOMEM;
         }
+        g_acpi.pecm_mmio_phys = req->base_addr;
+        g_acpi.pecm_mmio_len = plen;
+        g_acpi.pecm_mmio_virt = va;
+        g_acpi.ec_index_space = 0U;
+        g_acpi.ec_index_base = req->base_addr;
+        g_acpi.ec_index_eind_off = req->eind_off;
+        g_acpi.ec_index_edat_off = req->edat_off;
+        g_acpi.ec_index_registered = true;
+    } else {
+        spin_unlock_irqrestore(&g_ec_lock, flags);
+        return OLIVE_ERR_INVAL;
+    }
+    spin_unlock_irqrestore(&g_ec_lock, flags);
+    kprintf("[ACPI] EC index registered space=%u base=0x%lx eind=%u edat=%u\n",
+            (u32)req->space, req->base_addr, (u32)req->eind_off, (u32)req->edat_off);
+    return OLIVE_OK;
+}
+
+i64 acpi_ec_lock(void) {
+    u64 flags = spin_lock_irqsave(&g_ec_lock);
+    g_acpi.ec_config_locked = true;
+    spin_unlock_irqrestore(&g_ec_lock, flags);
+    return OLIVE_OK;
+}
+
+i64 acpi_ec_index_read(const OliveAcpiEcIndexReq *req, u32 *out_val) {
+    if (!req || !out_val) return OLIVE_ERR_INVAL;
+    if (req->count == 0 || req->count > 4U) return OLIVE_ERR_INVAL;
+    if ((u32)req->reg_off + req->count > 256U) return OLIVE_ERR_INVAL;
+
+    u32 val = 0;
+    u64 flags = spin_lock_irqsave(&g_ec_lock);
+    if (!g_acpi.ec_index_registered) {
+        spin_unlock_irqrestore(&g_ec_lock, flags);
+        return OLIVE_ERR_NOTFOUND;
+    }
+    if (req->space != g_acpi.ec_index_space ||
+        req->base_addr != g_acpi.ec_index_base ||
+        req->eind_off != g_acpi.ec_index_eind_off ||
+        req->edat_off != g_acpi.ec_index_edat_off) {
+        spin_unlock_irqrestore(&g_ec_lock, flags);
+        return OLIVE_ERR_ACCESS;
+    }
+    if (g_acpi.ec_index_space == 1U) { /* SystemIO */
+        u16 base = (u16)g_acpi.ec_index_base;
         for (u32 k = 0; k < req->count; k++) {
-            g_acpi.pecm_mmio_virt[req->eind_off] = (u8)(req->reg_off + k);
-            u8 b = g_acpi.pecm_mmio_virt[req->edat_off];
+            outb((u16)(base + g_acpi.ec_index_eind_off), (u8)(req->reg_off + k));
+            u8 b = inb((u16)(base + g_acpi.ec_index_edat_off));
+            val |= (u32)b << (k * 8U);
+        }
+    } else if (g_acpi.ec_index_space == 0U && g_acpi.pecm_mmio_virt != NULL) { /* SystemMemory */
+        for (u32 k = 0; k < req->count; k++) {
+            g_acpi.pecm_mmio_virt[g_acpi.ec_index_eind_off] = (u8)(req->reg_off + k);
+            u8 b = g_acpi.pecm_mmio_virt[g_acpi.ec_index_edat_off];
             val |= (u32)b << (k * 8U);
         }
     } else {
         spin_unlock_irqrestore(&g_ec_lock, flags);
-        return OLIVE_ERR_INVAL;
+        return OLIVE_ERR_NOTFOUND;
     }
     spin_unlock_irqrestore(&g_ec_lock, flags);
     *out_val = val;
@@ -968,15 +1070,14 @@ i64 acpi_ec_index_read(const OliveAcpiEcIndexReq *req, u32 *out_val) {
 }
 
 i64 acpi_ec_mem_map(u64 phys, u32 length) {
-    if (!acpi_validate_ec_mmio_range(phys, length)) return OLIVE_ERR_INVAL;
     u64 flags = spin_lock_irqsave(&g_ec_lock);
-    if (g_acpi.ec_mmio_present) {
-        if (g_acpi.ec_mmio_phys == phys && g_acpi.ec_mmio_len == (u16)length) {
-            spin_unlock_irqrestore(&g_ec_lock, flags);
-            return OLIVE_OK;
-        }
+    if (g_acpi.ec_config_locked || g_acpi.ec_mmio_present) {
         spin_unlock_irqrestore(&g_ec_lock, flags);
         return OLIVE_ERR_BUSY;
+    }
+    if (!acpi_validate_ec_mmio_range(phys, length)) {
+        spin_unlock_irqrestore(&g_ec_lock, flags);
+        return OLIVE_ERR_INVAL;
     }
     volatile u8 *va = (volatile u8 *)vmm_map_mmio(phys, length);
     if (!va) {
@@ -1099,7 +1200,75 @@ bool acpi_selftest(void) {
     if (acpi_validate_ec_io_range(0xFFFFULL, 1U)) return false;                 /* overflow */
     if (!acpi_validate_ec_io_range(0x0250ULL, 1U)) return false;                /* valid I/O */
 
+    /* Synthetic PCIe MCFG/ECAM window must be rejected */
+    g_acpi.mcfg_count = 1U;
+    g_acpi.mcfg[0].base_addr = 0xB0000000ULL;
+    g_acpi.mcfg[0].start_bus = 0U;
+    g_acpi.mcfg[0].end_bus = 255U;
+    bool mcfg_ok = !acpi_validate_ec_mmio_range(0xB0000000ULL, 0x0100U) &&
+                   !acpi_validate_ec_mmio_range(0xB0010000ULL, 0x0100U);
+    g_acpi.mcfg_count = 0U;
+    memset(&g_acpi.mcfg[0], 0, sizeof(g_acpi.mcfg[0]));
+    if (!mcfg_ok) return false;
+
+    /* EC index registration state machine (no hardware I/O performed) */
+    OliveAcpiEcIndexReq rd_req = { .space = 1U, .eind_off = 0U, .edat_off = 1U, .reg_off = 0xE0U, .count = 4U, .base_addr = 0x0250ULL };
+    u32 dummy_val = 0;
+    bool sm_ok = true;
+    if (acpi_ec_index_read(&rd_req, &dummy_val) != OLIVE_ERR_NOTFOUND) sm_ok = false;
+
+    OliveAcpiEcIndexRegReq reg_req = { .space = 1U, .eind_off = 0U, .edat_off = 1U, .pad0 = 0U, .pad1 = 0U, .base_addr = 0x0250ULL };
+    if (acpi_ec_index_reg(&reg_req) != OLIVE_OK) sm_ok = false;
+    if (acpi_ec_index_reg(&reg_req) != OLIVE_ERR_BUSY) sm_ok = false;
+    OliveAcpiEcIndexRegReq reg_other = reg_req;
+    reg_other.base_addr = 0x0260ULL;
+    if (acpi_ec_index_reg(&reg_other) != OLIVE_ERR_BUSY) sm_ok = false;
+
+    OliveAcpiEcIndexReq rd_other = rd_req;
+    rd_other.base_addr = 0x0260ULL;
+    if (acpi_ec_index_read(&rd_other, &dummy_val) != OLIVE_ERR_ACCESS) sm_ok = false;
+    OliveAcpiEcIndexReq rd_swap = rd_req;
+    rd_swap.eind_off = 1U;
+    rd_swap.edat_off = 0U;
+    if (acpi_ec_index_read(&rd_swap, &dummy_val) != OLIVE_ERR_ACCESS) sm_ok = false;
+    OliveAcpiEcIndexReq rd_mmio = rd_req;
+    rd_mmio.space = 0U;
+    rd_mmio.base_addr = 0xFE000000ULL;
+    if (acpi_ec_index_read(&rd_mmio, &dummy_val) != OLIVE_ERR_ACCESS) sm_ok = false;
+
+    if (acpi_ec_lock() != OLIVE_OK) sm_ok = false;
+    if (acpi_ec_mem_map(0xFE000000ULL, 0x0100U) != OLIVE_ERR_BUSY) sm_ok = false;
+    memset(&g_acpi, 0, sizeof(g_acpi));
+    if (!sm_ok) return false;
+
     OliveAcpiTelemetry tel;
     acpi_get_telemetry(&tel);
     return tel.pm_timer_hz == 3579545U;
+}
+
+bool acpi_post_pci_selftest(void) {
+    u32 count = pci_device_count();
+    for (u32 i = 0; i < count; i++) {
+        const PciDevice *d = pci_device(i);
+        if (!d) continue;
+        for (int b = 0; b < 6; b++) {
+            if (d->bar[b] == 0) continue;
+            if (d->bar_is_io[b]) {
+                if (acpi_validate_ec_io_range(d->bar[b], 1U)) return false;
+            } else {
+                if (acpi_validate_ec_mmio_range(d->bar[b], 256U)) return false;
+                if (d->bar_size[b] >= 8192U &&
+                    acpi_validate_ec_mmio_range(d->bar[b] + 4096ULL, 256U)) {
+                    return false;
+                }
+            }
+        }
+    }
+    for (u32 i = 0; i < g_acpi.mcfg_count; i++) {
+        u64 mcfg_base = g_acpi.mcfg[i].base_addr;
+        if (mcfg_base == 0) continue;
+        if (acpi_validate_ec_mmio_range(mcfg_base, 256U)) return false;
+        if (acpi_validate_ec_mmio_range(mcfg_base + 0x10000ULL, 256U)) return false;
+    }
+    return true;
 }

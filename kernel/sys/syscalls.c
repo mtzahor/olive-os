@@ -1503,16 +1503,15 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
     case SYS_ACPI_CTL: {
         CapSlot s;
         u32 op = (u32)a1;
-        u32 req_rights = RIGHT_WRITE;
-        if (op == OLIVE_ACPI_OP_READ_TABLE ||
-            op == OLIVE_ACPI_OP_TELEMETRY ||
-            op == OLIVE_ACPI_OP_EC_READ ||
-            op == OLIVE_ACPI_OP_EC_MEM_READ) {
-            req_rights = RIGHT_READ;
-        } else if (op != OLIVE_ACPI_OP_CLEAR_PM1_STS &&
-                   op != OLIVE_ACPI_OP_POWER_ACTION &&
-                   op != OLIVE_ACPI_OP_EC_INDEX_READ &&
-                   op != OLIVE_ACPI_OP_EC_MEM_MAP) {
+        u32 req_rights = RIGHT_READ;
+        if (op == OLIVE_ACPI_OP_EC_INDEX_REG ||
+            op == OLIVE_ACPI_OP_EC_MEM_MAP ||
+            op == OLIVE_ACPI_OP_EC_LOCK) {
+            req_rights = RIGHT_EC_CONFIG;
+        } else if (op == OLIVE_ACPI_OP_CLEAR_PM1_STS ||
+                   op == OLIVE_ACPI_OP_POWER_ACTION) {
+            req_rights = RIGHT_WRITE;
+        } else {
             req_rights = RIGHT_READ;
         }
         i64 rc = cap_table_lookup(&proc->caps, (u32)a0, CAP_SYSINFO, req_rights, &s);
@@ -1578,11 +1577,18 @@ static i64 syscall_dispatch_inner(SyscallFrame *f, Thread *cur, Process *proc) {
             if (!copy_to_user(proc, a3, &val, sizeof(val))) return OLIVE_ERR_FAULT;
             return OLIVE_OK;
         }
+        case OLIVE_ACPI_OP_EC_INDEX_REG: {
+            OliveAcpiEcIndexRegReq req;
+            if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
+            return acpi_ec_index_reg(&req);
+        }
         case OLIVE_ACPI_OP_EC_MEM_MAP: {
             OliveAcpiEcMapReq req;
             if (!copy_from_user(proc, &req, a2, sizeof(req))) return OLIVE_ERR_FAULT;
             return acpi_ec_mem_map(req.phys_addr, req.length);
         }
+        case OLIVE_ACPI_OP_EC_LOCK:
+            return acpi_ec_lock();
         case OLIVE_ACPI_OP_POWER_ACTION:
             if (a2 == OLIVE_ACPI_ACT_POWEROFF) do_acpi_poweroff();
             if (a2 == OLIVE_ACPI_ACT_REBOOT) do_acpi_reboot();

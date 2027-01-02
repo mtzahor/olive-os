@@ -132,6 +132,13 @@ typedef struct {
     u64  ec_mmio_phys;
     volatile u8 *ec_mmio_virt;
 
+    bool ec_config_locked;
+    bool ec_index_registered;
+    u8   ec_index_space;
+    u8   ec_index_eind_off;
+    u8   ec_index_edat_off;
+    u64  ec_index_base;
+
     u64  pecm_mmio_phys;
     u32  pecm_mmio_len;
     volatile u8 *pecm_mmio_virt;
@@ -147,8 +154,11 @@ i64  acpi_ec_read_byte(u8 reg, u8 *out_val);
 i64  acpi_ec_mem_read_byte(u32 offset, u8 *out_val);
 bool acpi_validate_ec_mmio_range(u64 phys, usize len);
 bool acpi_validate_ec_io_range(u64 base, u32 max_off);
+i64  acpi_ec_index_reg(const OliveAcpiEcIndexRegReq *req);
 i64  acpi_ec_index_read(const OliveAcpiEcIndexReq *req, u32 *out_val);
 i64  acpi_ec_mem_map(u64 phys, u32 length);
+i64  acpi_ec_lock(void);
 i64  acpi_enable_sci(void);
 u32  acpi_status_text(char *buf, usize max_len);
 bool acpi_selftest(void);
+bool acpi_post_pci_selftest(void);

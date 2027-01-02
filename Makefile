@@ -156,6 +156,7 @@ KERNEL_OBJS := \
 
 USER_OBJS := \
 	$(BUILD)/user/crt0.o \
+	$(BUILD)/user/lib/acpi_user.o \
 	$(BUILD)/user/init.o
 
 SHELL_OBJS := \
@@ -298,6 +299,10 @@ $(BUILD)/kernel/%.S.o: kernel/%.S
 $(KERNEL_OUT): $(KERNEL_OBJS) kernel/linker.ld
 	@mkdir -p $(dir $@)
 	$(LD) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS)
+
+$(BUILD)/user/init.o: user/init.c user/olive.h user/lib/acpi_user.h include/olive/acpi.h include/olive/ramfs.h include/olive/net.h include/olive/wm_proto.h include/olive/syscall.h include/olive/types.h
+	@mkdir -p $(dir $@)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
 
 $(BUILD)/user/shell.o: user/shell.c user/olive.h user/lib/acpi_user.h user/lib/posix_sh.h user/lib/man_pages.h user/lib/vi_editor.h user/lib/occ.h include/olive/ramfs.h include/olive/syscall.h include/olive/time_tz.h include/olive/gpu.h include/olive/audio.h include/olive/storage.h include/olive/acpi.h include/olive/types.h
 	@mkdir -p $(dir $@)

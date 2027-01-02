@@ -14,7 +14,9 @@
 #define OLIVE_ACPI_OP_POWER_ACTION  5U /* arg1 = OLIVE_ACPI_ACT_*, arg2 = 0 */
 #define OLIVE_ACPI_OP_EC_MEM_READ   6U /* arg1 = byte_off (0..ec_mmio_len-1), arg2 = u8 *val_out */
 #define OLIVE_ACPI_OP_EC_INDEX_READ 7U /* arg1 = OliveAcpiEcIndexReq *, arg2 = u32 *val_out */
-#define OLIVE_ACPI_OP_EC_MEM_MAP    8U /* arg1 = OliveAcpiEcMapReq *, arg2 = 0 */
+#define OLIVE_ACPI_OP_EC_MEM_MAP    8U /* arg1 = OliveAcpiEcMapReq *, arg2 = 0 (init-only, RIGHT_EC_CONFIG, once at boot) */
+#define OLIVE_ACPI_OP_EC_INDEX_REG  9U /* arg1 = const OliveAcpiEcIndexRegReq *, arg2 = 0 (init-only, RIGHT_EC_CONFIG, once at boot) */
+#define OLIVE_ACPI_OP_EC_LOCK      10U /* arg1 = 0, arg2 = 0 (init-only, RIGHT_EC_CONFIG, seals EC boot registration) */
 
 /* Power actions for OLIVE_ACPI_OP_POWER_ACTION */
 #define OLIVE_ACPI_ACT_POWEROFF   1U
@@ -83,9 +85,15 @@ typedef struct {
     u16  ec_cmd_port;
     u16  ec_data_port;
     u8   ec_mmio_present;
-    u8   pad_ec;
+    u8   ec_index_present;
     u16  ec_mmio_len;       /* mapped length in bytes (0..4096) */
     u64  ec_mmio_phys;      /* kernel-validated/mapped EC MMIO physical base */
+    u8   ec_index_space;    /* 0 = SystemMemory, 1 = SystemIO */
+    u8   ec_index_eind_off;
+    u8   ec_index_edat_off;
+    u8   ec_config_locked;  /* 1 once init sealed EC boot registration */
+    u32  pad_ec2;
+    u64  ec_index_base;
     OliveAcpiTableDesc tables[OLIVE_ACPI_MAX_TABLES];
 } OliveAcpiInfo;
 
@@ -97,6 +105,15 @@ typedef struct {
     u32 count;     /* bytes to read (1..4) */
     u64 base_addr; /* physical MMIO or SystemIO base address */
 } OliveAcpiEcIndexReq;
+
+typedef struct {
+    u8  space;     /* 0 = SystemMemory, 1 = SystemIO */
+    u8  eind_off;  /* index register byte offset (0..255) */
+    u8  edat_off;  /* data register byte offset (0..255) */
+    u8  pad0;
+    u32 pad1;
+    u64 base_addr; /* physical MMIO or SystemIO base address */
+} OliveAcpiEcIndexRegReq;
 
 typedef struct {
     u64 phys_addr;

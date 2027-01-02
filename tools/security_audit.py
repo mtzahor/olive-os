@@ -210,6 +210,34 @@ def check_storage_safety_guards(findings: list[dict]) -> None:
                 })
 
 
+def check_acpi_ec_guards(findings: list[dict]) -> None:
+    """Verify EC registration/map/lock require RIGHT_EC_CONFIG and exclude PCI BARs & MCFG."""
+    sys_p = ROOT / "kernel/sys/syscalls.c"
+    acpi_p = ROOT / "kernel/acpi/acpi.c"
+    if sys_p.is_file():
+        st = sys_p.read_text(encoding="utf-8")
+        for tok in ("OLIVE_ACPI_OP_EC_INDEX_REG", "OLIVE_ACPI_OP_EC_MEM_MAP", "OLIVE_ACPI_OP_EC_LOCK", "RIGHT_EC_CONFIG"):
+            if tok not in st:
+                findings.append({
+                    "ruleId": "OLIVE-SEC-EC-RIGHTS",
+                    "level": "error",
+                    "message": f"kernel/sys/syscalls.c missing EC config gating token: {tok}",
+                    "file": "kernel/sys/syscalls.c",
+                    "line": 1,
+                })
+    if acpi_p.is_file():
+        at = acpi_p.read_text(encoding="utf-8")
+        for tok in ("pci_overlaps_mmio_bar", "pci_overlaps_io_bar", "g_acpi.mcfg", "ec_config_locked"):
+            if tok not in at:
+                findings.append({
+                    "ruleId": "OLIVE-SEC-EC-BOUNDS",
+                    "level": "error",
+                    "message": f"kernel/acpi/acpi.c missing EC validation token: {tok}",
+                    "file": "kernel/acpi/acpi.c",
+                    "line": 1,
+                })
+
+
 def check_ramfs_mode_enforcement(findings: list[dict]) -> None:
     """Verify ramfs enforces owner_uid, sender_pid, and mode checks generically."""
     ramfs_p = ROOT / "user/ramfs.c"
@@ -376,6 +404,7 @@ def main() -> int:
     elfs_checked = check_elf_wx_nx(findings)
     fpu_checked = check_ring0_no_fpu_sse(findings)
     check_storage_safety_guards(findings)
+    check_acpi_ec_guards(findings)
     check_ramfs_mode_enforcement(findings)
     check_unsafe_c_apis(findings)
     check_firmware_not_tracked(findings)

@@ -2550,6 +2550,242 @@ static void run_stortest_killio_disposable(u32 dev_id) {
     u_print(msg);
 }
 
+static i64 fill_wr(u32 vol_id, const char *path, u32 off, const void *buf, u32 len, u32 flags) {
+    OliveStorWriteReq wr;
+    g_memset(&wr, 0, sizeof(wr));
+    wr.vol_id = vol_id;
+    wr.offset = off;
+    wr.len = len;
+    wr.flags = flags;
+    wr.buf_ptr = (u64)(uintptr_t)buf;
+    g_strcpy_lim(wr.path, path, sizeof(wr.path));
+    return sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_WRITE, (u64)(uintptr_t)&wr);
+}
+
+static i64 fill_rd(u32 vol_id, const char *path, u32 off, void *buf, u32 max_len) {
+    OliveStorReadReq rr;
+    g_memset(&rr, 0, sizeof(rr));
+    rr.vol_id = vol_id;
+    rr.offset = off;
+    rr.max_len = max_len;
+    rr.buf_ptr = (u64)(uintptr_t)buf;
+    g_strcpy_lim(rr.path, path, sizeof(rr.path));
+    return sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_READ, (u64)(uintptr_t)&rr);
+}
+
+static i64 fill_mk(u32 vol_id, const char *path) {
+    OliveStorPathReq pr;
+    g_memset(&pr, 0, sizeof(pr));
+    pr.vol_id = vol_id;
+    g_strcpy_lim(pr.path, path, sizeof(pr.path));
+    return sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_MKDIR, (u64)(uintptr_t)&pr);
+}
+
+static i64 fill_ul(u32 vol_id, const char *path) {
+    OliveStorPathReq pr;
+    g_memset(&pr, 0, sizeof(pr));
+    pr.vol_id = vol_id;
+    g_strcpy_lim(pr.path, path, sizeof(pr.path));
+    return sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_UNLINK, (u64)(uintptr_t)&pr);
+}
+
+static i64 fill_st(u32 vol_id, const char *path, OliveDirEntry *out) {
+    OliveStorStatReq sr;
+    g_memset(&sr, 0, sizeof(sr));
+    sr.vol_id = vol_id;
+    sr.entry_ptr = (u64)(uintptr_t)out;
+    g_strcpy_lim(sr.path, path, sizeof(sr.path));
+    return sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_STAT, (u64)(uintptr_t)&sr);
+}
+
+static bool fill_check_bytes(u32 vol_id, const char *path, u32 want_len, u8 pat) {
+    static u8 s_chk[4096];
+    OliveDirEntry st;
+    g_memset(&st, 0, sizeof(st));
+    if (fill_st(vol_id, path, &st) != OLIVE_OK || st.is_dir || st.size != want_len) return false;
+    if (want_len == 0) return true;
+    i64 got = fill_rd(vol_id, path, 0, s_chk, sizeof(s_chk));
+    if (got != (i64)want_len) return false;
+    for (u32 i = 0; i < want_len; i++) {
+        if (s_chk[i] != pat) return false;
+    }
+    return true;
+}
+
+static void run_stortest_filldisk_disposable(u32 dev_id, bool phase2) {
+    const char *pfx = phase2 ? "[STORTEST-FILLDISK2]" : "[STORTEST-FILLDISK]";
+    u32 esp_vol = 0xFFFFFFFFU;
+    if (!is_disposable_qemu_disk(dev_id, "/OLIVE_DISPOSABLE_TEST_DISK.TAG",
+                                 "OLIVE_QEMU_DISPOSABLE_TEST_IMAGE\n", &esp_vol, pfx)) {
+        return;
+    }
+    u32 data_vol = find_olive_data_vol(dev_id);
+    if (data_vol == 0xFFFFFFFFU) {
+        u_print(pfx); u_print(" FAIL: no writable OLIVE-DATA volume found\n");
+        return;
+    }
+
+    static u8 s_buf[10240];
+    OliveDirEntry st;
+
+    if (!phase2) {
+        /* Starts with 20 free clusters @ 512 B/cluster */
+        if (fill_mk(data_vol, "/FillDir") != OLIVE_OK) {
+            u_print("[STORTEST-FILLDISK] FAIL: mkdir /FillDir\n"); return;
+        }
+        g_memset(s_buf, 0xA1, 1500);
+        if (fill_wr(data_vol, "/FillDir/AppendTarget.bin", 0, s_buf, 1500, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != 1500) {
+            u_print("[STORTEST-FILLDISK] FAIL: create AppendTarget.bin\n"); return;
+        }
+        g_memset(s_buf, 0xB2, 2000);
+        if (fill_wr(data_vol, "/FillDir/OverwriteTarget.bin", 0, s_buf, 2000, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != 2000) {
+            u_print("[STORTEST-FILLDISK] FAIL: create OverwriteTarget.bin\n"); return;
+        }
+        if (fill_wr(data_vol, "/FillDir/EmptyTarget.bin", 0, NULL, 0, OLIVE_WRITE_CREATE) != 0) {
+            u_print("[STORTEST-FILLDISK] FAIL: create EmptyTarget.bin\n"); return;
+        }
+        if (fill_mk(data_vol, "/FillDir/FullSubDir") != OLIVE_OK) {
+            u_print("[STORTEST-FILLDISK] FAIL: mkdir /FillDir/FullSubDir\n"); return;
+        }
+        for (int i = 1; i <= 14; i++) {
+            char p[40];
+            g_strcpy_lim(p, "/FillDir/FullSubDir/D00.TXT", sizeof(p));
+            p[21] = (char)('0' + (i / 10));
+            p[22] = (char)('0' + (i % 10));
+            if (fill_wr(data_vol, p, 0, NULL, 0, OLIVE_WRITE_CREATE) != 0) {
+                u_print("[STORTEST-FILLDISK] FAIL: populate FullSubDir\n"); return;
+            }
+        }
+        /* Now 11 free clusters remain */
+
+        /* 2. New file ENOSPC (partial alloc rollback) */
+        g_memset(s_buf, 0xEE, 8192);
+        if (fill_wr(data_vol, "/FillDir/TooBigNewFile.bin", 0, s_buf, 8192, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != OLIVE_ERR_FULL ||
+            fill_st(data_vol, "/FillDir/TooBigNewFile.bin", &st) != OLIVE_ERR_NOTFOUND) {
+            u_print("[STORTEST-FILLDISK] FAIL: new file ENOSPC rollback\n"); return;
+        }
+        g_memset(s_buf, 0x55, 3072);
+        if (fill_wr(data_vol, "/FillDir/RECL.BIN", 0, s_buf, 3072, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != 3072 ||
+            fill_ul(data_vol, "/FillDir/RECL.BIN") != OLIVE_OK) {
+            u_print("[STORTEST-FILLDISK] FAIL: reclaim after new-file ENOSPC\n"); return;
+        }
+
+        /* 3. Append & extend ENOSPC */
+        g_memset(s_buf, 0x77, 8192);
+        if (fill_wr(data_vol, "/FillDir/AppendTarget.bin", 1500, s_buf, 7680, 0) != OLIVE_ERR_FULL ||
+            !fill_check_bytes(data_vol, "/FillDir/AppendTarget.bin", 1500, 0xA1)) {
+            u_print("[STORTEST-FILLDISK] FAIL: append ENOSPC rollback\n"); return;
+        }
+        if (fill_wr(data_vol, "/FillDir/EmptyTarget.bin", 0, s_buf, 7680, 0) != OLIVE_ERR_FULL ||
+            !fill_check_bytes(data_vol, "/FillDir/EmptyTarget.bin", 0, 0)) {
+            u_print("[STORTEST-FILLDISK] FAIL: empty append ENOSPC rollback\n"); return;
+        }
+        if (fill_wr(data_vol, "/FillDir/AppendTarget.bin", 500, s_buf, 8192, 0) != OLIVE_ERR_FULL ||
+            !fill_check_bytes(data_vol, "/FillDir/AppendTarget.bin", 1500, 0xA1)) {
+            u_print("[STORTEST-FILLDISK] FAIL: extending overwrite ENOSPC rollback\n"); return;
+        }
+        if (fill_wr(data_vol, "/FillDir/CHK10.BIN", 0, s_buf, 5120, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != 5120 ||
+            fill_ul(data_vol, "/FillDir/CHK10.BIN") != OLIVE_OK) {
+            u_print("[STORTEST-FILLDISK] FAIL: reclaim after append ENOSPC\n"); return;
+        }
+
+        /* 4. Overwrite (TRUNC) ENOSPC */
+        g_memset(s_buf, 0x99, 10240);
+        if (fill_wr(data_vol, "/FillDir/OverwriteTarget.bin", 0, s_buf, 10240, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != OLIVE_ERR_FULL ||
+            !fill_check_bytes(data_vol, "/FillDir/OverwriteTarget.bin", 2000, 0xB2)) {
+            u_print("[STORTEST-FILLDISK] FAIL: overwrite ENOSPC rollback\n"); return;
+        }
+
+        /* 5. Parent dir growth ENOSPC (1 free cluster left) */
+        g_memset(s_buf, 0x33, 5120);
+        if (fill_wr(data_vol, "/FillDir/FILL10.BIN", 0, s_buf, 5120, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != 5120) {
+            u_print("[STORTEST-FILLDISK] FAIL: FILL10.BIN\n"); return;
+        }
+        if (fill_mk(data_vol, "/FillDir/FullSubDir/NeedsTwoClusters") != OLIVE_ERR_FULL ||
+            fill_st(data_vol, "/FillDir/FullSubDir/NeedsTwoClusters", &st) != OLIVE_ERR_NOTFOUND) {
+            u_print("[STORTEST-FILLDISK] FAIL: mkdir parent-grow ENOSPC\n"); return;
+        }
+        if (fill_wr(data_vol, "/FillDir/FullSubDir/NeedGrow.bin", 0, s_buf, 512, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != OLIVE_ERR_FULL ||
+            fill_st(data_vol, "/FillDir/FullSubDir/NeedGrow.bin", &st) != OLIVE_ERR_NOTFOUND) {
+            u_print("[STORTEST-FILLDISK] FAIL: file parent-grow ENOSPC\n"); return;
+        }
+        if (fill_wr(data_vol, "/FillDir/LAST.BIN", 0, s_buf, 512, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != 512) {
+            u_print("[STORTEST-FILLDISK] FAIL: LAST.BIN\n"); return;
+        }
+
+        /* 6. At 0 free clusters */
+        if (fill_wr(data_vol, "/FillDir/NoSpaceFile.bin", 0, s_buf, 512, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != OLIVE_ERR_FULL ||
+            fill_st(data_vol, "/FillDir/NoSpaceFile.bin", &st) != OLIVE_ERR_NOTFOUND) {
+            u_print("[STORTEST-FILLDISK] FAIL: NoSpaceFile.bin\n"); return;
+        }
+        if (fill_wr(data_vol, "/FillDir/AppendTarget.bin", 1500, s_buf, 512, 0) != OLIVE_ERR_FULL ||
+            !fill_check_bytes(data_vol, "/FillDir/AppendTarget.bin", 1500, 0xA1)) {
+            u_print("[STORTEST-FILLDISK] FAIL: 0-free append\n"); return;
+        }
+        if (fill_wr(data_vol, "/FillDir/OverwriteTarget.bin", 0, s_buf, 2560, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != OLIVE_ERR_FULL ||
+            !fill_check_bytes(data_vol, "/FillDir/OverwriteTarget.bin", 2000, 0xB2)) {
+            u_print("[STORTEST-FILLDISK] FAIL: 0-free overwrite grow\n"); return;
+        }
+        if (fill_mk(data_vol, "/FillDir/NoSpaceDir") != OLIVE_ERR_FULL ||
+            fill_st(data_vol, "/FillDir/NoSpaceDir", &st) != OLIVE_ERR_NOTFOUND) {
+            u_print("[STORTEST-FILLDISK] FAIL: 0-free mkdir\n"); return;
+        }
+
+        /* Shrinking overwrite at 0 free frees 2 clusters */
+        g_memset(s_buf, 0xC3, 1000);
+        if (fill_wr(data_vol, "/FillDir/OverwriteTarget.bin", 0, s_buf, 1000, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != 1000 ||
+            !fill_check_bytes(data_vol, "/FillDir/OverwriteTarget.bin", 1000, 0xC3)) {
+            u_print("[STORTEST-FILLDISK] FAIL: shrinking overwrite at 0 free\n"); return;
+        }
+        if (fill_mk(data_vol, "/FillDir/AFTER") != OLIVE_OK) {
+            u_print("[STORTEST-FILLDISK] FAIL: mkdir AFTER\n"); return;
+        }
+        g_memset(s_buf, 0xD4, 512);
+        if (fill_wr(data_vol, "/FillDir/AFTER/OK.TXT", 0, s_buf, 512, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != 512) {
+            u_print("[STORTEST-FILLDISK] FAIL: write AFTER/OK.TXT\n"); return;
+        }
+        if (fill_mk(data_vol, "/FillDir/AFTER/FullAgain") != OLIVE_ERR_FULL ||
+            fill_st(data_vol, "/FillDir/AFTER/FullAgain", &st) != OLIVE_ERR_NOTFOUND) {
+            u_print("[STORTEST-FILLDISK] FAIL: FullAgain mkdir\n"); return;
+        }
+
+        OliveStorSyncReq sy = { .vol_id = data_vol, .dev_id = dev_id };
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_SYNC, (u64)(uintptr_t)&sy) != OLIVE_OK) {
+            u_print("[STORTEST-FILLDISK] FAIL: sync\n"); return;
+        }
+        u_print("[STORTEST-FILLDISK] PASS: all ENOSPC rollbacks and 0-free checks ok\n");
+    } else {
+        /* Phase 2: free 10 clusters, exercise ENOSPC rollbacks again, verify 10 free on disk */
+        if (fill_ul(data_vol, "/FillDir/FILL10.BIN") != OLIVE_OK) {
+            u_print("[STORTEST-FILLDISK2] FAIL: unlink FILL10.BIN\n"); return;
+        }
+        g_memset(s_buf, 0x66, 8192);
+        if (fill_wr(data_vol, "/FillDir/PartialNew2.bin", 0, s_buf, 8192, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != OLIVE_ERR_FULL ||
+            fill_st(data_vol, "/FillDir/PartialNew2.bin", &st) != OLIVE_ERR_NOTFOUND) {
+            u_print("[STORTEST-FILLDISK2] FAIL: PartialNew2.bin\n"); return;
+        }
+        if (fill_wr(data_vol, "/FillDir/AppendTarget.bin", 1500, s_buf, 7680, 0) != OLIVE_ERR_FULL ||
+            !fill_check_bytes(data_vol, "/FillDir/AppendTarget.bin", 1500, 0xA1)) {
+            u_print("[STORTEST-FILLDISK2] FAIL: AppendTarget2\n"); return;
+        }
+        if (fill_wr(data_vol, "/FillDir/OverwriteTarget.bin", 0, s_buf, 7680, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != OLIVE_ERR_FULL ||
+            !fill_check_bytes(data_vol, "/FillDir/OverwriteTarget.bin", 1000, 0xC3)) {
+            u_print("[STORTEST-FILLDISK2] FAIL: OverwriteTarget2\n"); return;
+        }
+        if (fill_wr(data_vol, "/FillDir/FILL9.BIN", 0, s_buf, 4608, OLIVE_WRITE_CREATE | OLIVE_WRITE_TRUNC) != 4608 ||
+            fill_mk(data_vol, "/FillDir/FullSubDir/FailDir2") != OLIVE_ERR_FULL ||
+            fill_st(data_vol, "/FillDir/FullSubDir/FailDir2", &st) != OLIVE_ERR_NOTFOUND ||
+            fill_ul(data_vol, "/FillDir/FILL9.BIN") != OLIVE_OK) {
+            u_print("[STORTEST-FILLDISK2] FAIL: FailDir2 parent-grow rollback\n"); return;
+        }
+        OliveStorSyncReq sy = { .vol_id = data_vol, .dev_id = dev_id };
+        if (sys_storage_ctl(INIT_CAP_SYSINFO, OLIVE_STOR_OP_SYNC, (u64)(uintptr_t)&sy) != OLIVE_OK) {
+            u_print("[STORTEST-FILLDISK2] FAIL: sync\n"); return;
+        }
+        u_print("[STORTEST-FILLDISK2] PASS: post-reboot ENOSPC rollbacks left 10 free clusters\n");
+    }
+}
+
 static void run_stortest_repair_upgrade_disposable(u32 dev_id, bool is_upgrade) {
     const char *pfx = is_upgrade ? "[STORTEST-UPGRADE]" : "[STORTEST-REPAIR]";
     u32 esp_vol = 0xFFFFFFFFU;
@@ -2850,6 +3086,8 @@ static void handle_app_action(AppId id, const AppActionPayload *act) {
             else if (mode == 0x200) run_stortest_repair_upgrade_disposable(dev_id, true);
             else if (mode == 0x300) run_stortest_flush_poweroff_disposable(dev_id);
             else if (mode == 0x400) run_stortest_killio_disposable(dev_id);
+            else if (mode == 0x500) run_stortest_filldisk_disposable(dev_id, false);
+            else if (mode == 0x600) run_stortest_filldisk_disposable(dev_id, true);
             else run_stortest_disposable(dev_id);
         }
         break;

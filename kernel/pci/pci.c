@@ -411,10 +411,22 @@ static void probe_function(u8 bus, u8 dev, u8 func) {
         for (int b = 0; b < 6; b++) {
             u16 off = (u16)(0x10 + b * 4);
             u32 raw = pci_cfg_read32(bus, dev, func, off);
-            if (raw == 0) continue;
+            if (raw == 0 || raw == 0xFFFFFFFFU) continue;
             if (raw & 1U) {
                 d->bar_is_io[b] = true;
                 d->bar[b] = raw & ~0x3ULL;
+                if (!is_display) {
+                    pci_cfg_write16(bus, dev, func, 0x04, orig_cmd & ~0x3U);
+                    pci_cfg_write32(bus, dev, func, off, 0xFFFFFFFFU);
+                    u32 sz_lo = pci_cfg_read32(bus, dev, func, off);
+                    pci_cfg_write32(bus, dev, func, off, raw);
+                    pci_cfg_write16(bus, dev, func, 0x04, orig_cmd);
+                    u32 masked = sz_lo & ~0x3U;
+                    if (masked != 0 && masked != 0xFFFFFFFCU) {
+                        u32 sz = (~masked + 1U) & 0xFFFFU;
+                        if (sz != 0) d->bar_size[b] = sz;
+                    }
+                }
             } else {
                 u32 mem_type = (raw >> 1) & 0x3;
                 u64 addr = raw & ~0xFULL;
@@ -526,6 +538,51 @@ bool pci_is_valid_mmio_bar(u64 phys, usize size) {
             if (d->bar_size[b] > (~0ULL) - d->bar[b]) continue;
             u64 b_end = d->bar[b] + d->bar_size[b];
             if (phys >= d->bar[b] && end <= b_end) return true;
+        }
+    }
+    return false;
+}
+
+bool pci_overlaps_mmio_bar(u64 phys, usize len) {
+    if (len == 0) return true;
+    u64 end = ((u64)len > (~0ULL) - phys) ? (~0ULL) : (phys + (u64)len);
+
+    if (g_fb_phys != 0 && g_fb_size != 0) {
+        u64 fb_end = (g_fb_size > (~0ULL) - g_fb_phys) ? (~0ULL) : (g_fb_phys + g_fb_size);
+        if (phys < fb_end && end > g_fb_phys) return true;
+    }
+
+    for (u32 i = 0; i < g_dev_count; i++) {
+        const PciDevice *d = &g_devs[i];
+        for (int b = 0; b < 6; b++) {
+            if (d->bar_is_io[b] || d->bar[b] == 0) continue;
+            u64 osz = d->bar_size[b];
+            if (osz == 0) {
+                if (d->class_code == 0x03) {
+                    osz = (b == 0) ? 0x01000000ULL : 0x10000000ULL;
+                } else {
+                    osz = 0x10000ULL;
+                }
+            }
+            u64 ob = d->bar[b];
+            u64 oe = (osz > (~0ULL) - ob) ? (~0ULL) : (ob + osz);
+            if (phys < oe && end > ob) return true;
+        }
+    }
+    return false;
+}
+
+bool pci_overlaps_io_bar(u64 base, u64 len) {
+    if (len == 0) return true;
+    u64 end = (len > (~0ULL) - base) ? (~0ULL) : (base + len);
+    for (u32 i = 0; i < g_dev_count; i++) {
+        const PciDevice *d = &g_devs[i];
+        for (int b = 0; b < 6; b++) {
+            if (!d->bar_is_io[b] || d->bar[b] == 0) continue;
+            u64 bsz = d->bar_size[b] ? d->bar_size[b] : 0x20ULL;
+            u64 ob = d->bar[b];
+            u64 oe = (bsz > (~0ULL) - ob) ? (~0ULL) : (ob + bsz);
+            if (base < oe && end > ob) return true;
         }
     }
     return false;

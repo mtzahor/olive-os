@@ -45,7 +45,8 @@ typedef enum {
 #define RIGHT_WAIT      (1U << 8)
 #define RIGHT_MAP       (1U << 9)
 #define RIGHT_MMIO      (1U << 10)
-#define RIGHT_ALL       0x07FFU
+#define RIGHT_EC_CONFIG (1U << 11)
+#define RIGHT_ALL       0x0FFFU
 
 /* Well-known initial capabilities installed in the root init process */
 #define INIT_CAP_CONSOLE  1
